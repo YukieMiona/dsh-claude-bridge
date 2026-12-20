@@ -13,6 +13,7 @@ import {
   type SDKUserMessage,
   type Settings as ClaudeSettings,
   type SlashCommand,
+  USAGE_LIMIT_ERROR_PREFIXES,
 } from '@anthropic-ai/claude-agent-sdk'
 import type { SavedLoop } from './loop-store.ts'
 import { DSH_TOOL_BRIDGE_SERVER } from './dsh-tool-bridge.ts'
@@ -751,6 +752,17 @@ function usageSummary(usage: ClaudeUsage): string {
     ? ''
     : ` · $${usage.cumulativeCostUsd.toFixed(4)} cumulative`
   return `${input} input / ${output} output tokens${cost}`
+}
+
+/** Whether a usage limit ended a failed turn: the `blocking_limit` reason, or a
+ *  line that starts with one of the CLI's limit texts, such as `You've hit your
+ *  limit` or `You've reached your Fable limit for this week`. */
+function usageLimitReached(terminalReason: string | undefined, texts: readonly (string | undefined)[]): boolean {
+  if (terminalReason === 'blocking_limit') return true
+  return texts.some(text => text?.split('\n').some(line => {
+    const head = line.trim().replaceAll('’', "'")
+    return USAGE_LIMIT_ERROR_PREFIXES.some(prefix => head.startsWith(prefix))
+  }))
 }
 
 function errorSummary(error: unknown): string {
@@ -1631,7 +1643,12 @@ export class ClaudeSupervisor {
     const entry = this.#entries.get(sessionId)
     const active = entry?.active
     if (entry === undefined || active === undefined || !this.canSteer(sessionId)) return 'unavailable'
-    // Keep the message in DSH. The old CLI can discard unread input on a limit.
+    // The owner picked a gateway model during this turn: keep the message in
+    // DSH for the next turn. A limit is known only when the turn ends, and the
+    // old CLI can discard unread input on a limit. After a limit the resume
+    // starts the kept message on the gateway model; after a success DSH starts
+    // it; after another error it waits in the queue, as DSH keeps any queued
+    // input after a failed turn.
     const target = active.agent.model?.current()
     if (messageIds.length && target && isClaudeProvider(target.provider) && isGatewayModel(target.model)
       && !isGatewayModel(claudeModelValue(entry.model))) {
@@ -3848,10 +3865,12 @@ export class ClaudeSupervisor {
     const settled = agent.session.snapshotEvents()
     const end = settled.findLast(event => event.type === 'turn/end')?.data as { turn?: number; reason?: { kind?: string } } | undefined
     if (latestTurnStarted(settled) !== cursor.turn || end?.turn !== cursor.turn || end.reason?.kind !== 'error') return
-    // Waking an idle driver needs a send. Requeue the tail to preserve order.
+    // Queued input, kept here or queued by the owner, opens the resumed turn:
+    // DSH starts no queued input after a failed turn. Waking an idle driver
+    // needs a send. Requeue the tail to preserve order.
     const tail = agent.inbox.nextTurn.at(-1)
     if (tail) {
-      if (!active.deferredForGateway?.has(tail.id) || !agent.inbox.remove(tail.id)) return
+      if (!agent.inbox.remove(tail.id)) return
       try {
         agent.followup(tail)
       } catch (error) {
@@ -3924,7 +3943,7 @@ export class ClaudeSupervisor {
       this.#writeSegment(active)
       active.rows?.settle('Claude Code failed the turn')
       active.steps?.settle('Claude Code failed the turn')
-      if (result.terminalReason === 'rate_limit' || /you['’]ve hit your 5-hour limit/iu.test(message)) {
+      if (usageLimitReached(result.terminalReason, [message, result.failureDetail])) {
         void this.#resumeAfterLimit(entry, active).catch(error => {
           this.#logger?.warn(`dsh-claude: cannot resume after a model switch: ${String(error)}`)
         })
