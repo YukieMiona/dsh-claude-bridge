@@ -1,8 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { isClaudePermissionMode, type ClaudePermissionMode } from './permission-mode.ts'
-import { chmod, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
-import { existsSync } from 'node:fs'
+import { chmod, link, mkdir, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { existsSync, type BigIntStats } from 'node:fs'
+import type { FileHandle } from 'node:fs/promises'
+import { hostname } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
@@ -85,6 +87,8 @@ export type ClaudeSidecarNotification = ClaudeSidecarDelta & { readonly seq: num
 export interface ClaudeSidecarRepositoryOptions {
   readonly root?: string
   readonly legacyRoot?: string
+  /** How long a write waits while another Host holds the session lock. */
+  readonly lockTimeoutMs?: number
 }
 
 function emptyProjection(): ClaudeSidecarProjection {
@@ -374,15 +378,133 @@ function historyPath(target: string, slot: 0 | 1): string {
   return join(dirname(target), `${digestOf(basename(target))}.${slot}.history`)
 }
 
-// The Host owns one writer. Reject overlapping repositories and stale cached generations.
+/** The stamp and digest of the head this repository last read or wrote. */
+interface HeadGeneration {
+  readonly stamp: string
+  readonly digest: string
+}
+
+function missing(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException).code === 'ENOENT'
+}
+
+function stampOf(info: BigIntStats): string {
+  return `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}`
+}
+
+// One module instance writes each session at a time. Reject overlapping repositories.
 const publishing = new Set<string>()
 async function stamp(path: string): Promise<string | undefined> {
   try {
-    const info = await stat(path, { bigint: true })
-    return `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}`
+    return stampOf(await stat(path, { bigint: true }))
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+    if (missing(error)) return undefined
     throw error
+  }
+}
+
+/** Read the bytes and the stamp of one file, so a concurrent rename cannot pair new bytes with an old stamp. */
+async function readStamped(path: string): Promise<{ readonly data: string, readonly info: BigIntStats } | undefined> {
+  let handle: FileHandle
+  try {
+    handle = await open(path, 'r')
+  } catch (error) {
+    if (missing(error)) return undefined
+    throw error
+  }
+  try {
+    const info = await handle.stat({ bigint: true })
+    return { data: await handle.readFile('utf8'), info }
+  } finally {
+    await handle.close()
+  }
+}
+
+// Hosts of several DSH profiles can share one sessions directory. A lock file per session
+// serializes their writers. A crashed writer leaves its lock, so a lock becomes stale when its
+// process no longer exists on this machine, or when it is older than any write can take.
+const LOCK_TIMEOUT_MS = 5_000
+const LOCK_STALE_MS = 10 * 60_000
+const UNWRITTEN_LOCK_STALE_MS = 10_000
+
+interface SessionLock {
+  readonly path: string
+  readonly owner: string
+}
+
+function processExists(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM'
+  }
+}
+
+function staleLock(text: string, age: number): boolean {
+  if (age > LOCK_STALE_MS) return true
+  const [host, pid] = text.split('\n')
+  const id = Number(pid)
+  // Creating the file and writing its owner are two steps.
+  if (!host || !Number.isSafeInteger(id) || id <= 0) return age > UNWRITTEN_LOCK_STALE_MS
+  return host === hostname() && !processExists(id)
+}
+
+/** Another writer can replace a stale lock between the check and this rename. Put back a lock that was moved by mistake. */
+async function removeStaleLock(path: string, observed: string): Promise<void> {
+  const moved = `${path}.${process.pid}.${randomUUID()}.stale`
+  try {
+    await rename(path, moved)
+  } catch (error) {
+    if (missing(error)) return
+    throw error
+  }
+  try {
+    if (await readFile(moved, 'utf8') !== observed) await link(moved, path).catch(() => undefined)
+  } finally {
+    await rm(moved, { force: true }).catch(() => undefined)
+  }
+}
+
+async function lockSession(target: string, timeoutMs: number): Promise<SessionLock> {
+  const path = `${target}.lock`
+  const owner = `${hostname()}\n${process.pid}\n${randomUUID()}\n`
+  const deadline = Date.now() + timeoutMs
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await writeFile(path, owner, { mode: 0o600, flag: 'wx' })
+      return { path, owner }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+    }
+    const holder = await readStamped(path)
+    if (holder === undefined) continue
+    if (staleLock(holder.data, Date.now() - Number(holder.info.mtimeMs))) {
+      await removeStaleLock(path, holder.data)
+      continue
+    }
+    if (Date.now() >= deadline) {
+      const [host, pid] = holder.data.split('\n')
+      throw new Error(`dsh-claude: sidecar lock ${path} is held by process ${pid || '?'} on ${host || '?'}`)
+    }
+    await new Promise(resolve => setTimeout(resolve, Math.min(5 * 2 ** attempt, 100)))
+  }
+}
+
+async function assertLocked(lock: SessionLock): Promise<void> {
+  const text = await readFile(lock.path, 'utf8').catch(error => {
+    if (missing(error)) return undefined
+    throw error
+  })
+  if (text !== lock.owner) throw new Error('dsh-claude: another writer took the sidecar lock')
+}
+
+/** Runs after the write settled, so it never turns a committed write into a failure. */
+async function unlockSession(lock: SessionLock): Promise<void> {
+  try {
+    if (await readFile(lock.path, 'utf8') === lock.owner) await rm(lock.path, { force: true })
+  } catch {
+    // A lock left here becomes stale with this process or after LOCK_STALE_MS.
   }
 }
 
@@ -408,7 +530,8 @@ export class ClaudeSidecarRepository {
   /** Latest durable projection per session; disk is read once and written through. */
   readonly #latest = new Map<string, Promise<ClaudeSidecarProjection>>()
   readonly #history = new Map<string, ActivityHistory>()
-  readonly #generation = new Map<string, string>()
+  readonly #generation = new Map<string, HeadGeneration>()
+  readonly #lockTimeoutMs: number
   readonly #listeners = new Map<string, Set<(delta: ClaudeSidecarNotification) => void>>()
   /** Notifications published per session, so a reader can spot a hole. */
   readonly #seq = new Map<string, number>()
@@ -422,6 +545,7 @@ export class ClaudeSidecarRepository {
     this.root = options.root ?? dshHomePath('plugins', 'dsh-claude', 'sessions')
     this.legacyRoot = options.legacyRoot
       ?? (options.root === undefined ? dshHomePath('plugins', 'dsh-claude-code', 'sessions') : undefined)
+    this.#lockTimeoutMs = options.lockTimeoutMs ?? LOCK_TIMEOUT_MS
   }
 
   async read(sessionId: string): Promise<ClaudeSidecarProjection> {
@@ -732,21 +856,28 @@ export class ClaudeSidecarRepository {
 
   async #readNow(sessionId: string, retry = true): Promise<ClaudeSidecarProjection> {
     const target = this.#path(sessionId)
-    const generation = await stamp(target)
-    if (!generation) {
+    const file = await readStamped(target)
+    if (file === undefined) {
       if (!retry) throw new Error('dsh-claude: missing sidecar head')
       this.#generation.delete(sessionId)
+      this.#history.delete(sessionId)
       if (this.legacyRoot === undefined) return emptyProjection()
       try {
         return parseClaudeSidecar(JSON.parse(await readFile(this.#path(sessionId, this.legacyRoot), 'utf8')))
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return emptyProjection()
+        if (missing(error)) return emptyProjection()
         throw error
       }
     }
-    this.#generation.set(sessionId, generation)
-    const head = record(JSON.parse(await readFile(target, 'utf8')))
-    if (head?.schemaVersion !== SPLIT_SCHEMA_VERSION) return parseClaudeSidecar(head)
+    // Record the generation of the bytes that were parsed, and only after they were accepted.
+    const generation: HeadGeneration = { stamp: stampOf(file.info), digest: digestOf(file.data) }
+    const head = record(JSON.parse(file.data))
+    if (head?.schemaVersion !== SPLIT_SCHEMA_VERSION) {
+      const projection = parseClaudeSidecar(head)
+      this.#generation.set(sessionId, generation)
+      this.#history.delete(sessionId)
+      return projection
+    }
     const { history: digest, slot } = head
     if (typeof digest !== 'string' || !/^[a-f0-9]{64}$/.test(digest)) throw new Error('dsh-claude: invalid history digest')
     if ((slot !== 0 && slot !== 1) || !Array.isArray(head.activities)) throw new Error('dsh-claude: invalid split sidecar')
@@ -758,7 +889,7 @@ export class ClaudeSidecarRepository {
       if (!version || digestOf(data) !== digest) throw new Error('dsh-claude: sidecar history checksum mismatch')
     } catch (error) {
       // A writer can retire this slot while a cold reader opens it. Reopen only a changed head.
-      if (retry && await stamp(target) !== generation) return this.#readNow(sessionId, false)
+      if (retry && await stamp(target) !== generation.stamp) return this.#readNow(sessionId, false)
       throw error
     }
     const prefix: unknown = JSON.parse(data)
@@ -768,6 +899,7 @@ export class ClaudeSidecarRepository {
     // If an upgrade pruned or redacted them, rebuild the history on the next write.
     const hotKeys = new Set(head.activities.map(activityKey))
     const rows = projection.activities.filter(row => !hotKeys.has(activityKey(row)))
+    this.#generation.set(sessionId, generation)
     this.#history.set(sessionId, { digest, slot, stamp: version, rows: new Set(JSON.stringify(rows) === data ? rows : []) })
     return projection
   }
@@ -779,18 +911,53 @@ export class ClaudeSidecarRepository {
     if (publishing.has(target)) throw new Error('dsh-claude: concurrent sidecar writer')
     publishing.add(target)
     try {
-      const previous = this.#history.get(sessionId)
-      if (await stamp(target) !== this.#generation.get(sessionId)
-        || (previous && await stamp(historyPath(target, previous.slot)) !== previous.stamp)) {
-        throw new Error('dsh-claude: sidecar changed outside this repository')
+      const lock = await lockSession(target, this.#lockTimeoutMs)
+      try {
+        await this.#checkGeneration(sessionId, target)
+        await this.#publishProjection(sessionId, target, projection, lock, this.#history.get(sessionId))
+      } finally {
+        await unlockSession(lock)
       }
-      await this.#publishProjection(sessionId, target, projection, previous)
     } finally {
       publishing.delete(target)
     }
   }
 
-  async #publishProjection(sessionId: string, target: string, projection: ClaudeSidecarProjection, previous?: ActivityHistory): Promise<void> {
+  /** Refuse to write over a head or history that changed since this repository read or wrote it. */
+  async #checkGeneration(sessionId: string, target: string): Promise<void> {
+    const known = this.#generation.get(sessionId)
+    const head = await stamp(target)
+    let current = head === known?.stamp
+    // A touch, restore or sync can change the stamp alone. Equal bytes are not another writer.
+    if (!current && head !== undefined && known !== undefined) {
+      const file = await readStamped(target)
+      current = file !== undefined && digestOf(file.data) === known.digest
+      if (file !== undefined && current) this.#generation.set(sessionId, { stamp: stampOf(file.info), digest: known.digest })
+    }
+    const previous = this.#history.get(sessionId)
+    if (current && previous) {
+      const path = historyPath(target, previous.slot)
+      if (await stamp(path) !== previous.stamp) {
+        const file = await readStamped(path)
+        current = file !== undefined && digestOf(file.data) === previous.digest
+        if (file !== undefined && current) this.#history.set(sessionId, { ...previous, stamp: stampOf(file.info) })
+      }
+    }
+    if (current) return
+    // Reload on the next write. Otherwise one rejection would refuse every later write of the session.
+    this.#latest.delete(sessionId)
+    this.#generation.delete(sessionId)
+    this.#history.delete(sessionId)
+    throw new Error('dsh-claude: sidecar changed outside this repository')
+  }
+
+  async #publishProjection(
+    sessionId: string,
+    target: string,
+    projection: ClaudeSidecarProjection,
+    lock: SessionLock,
+    previous?: ActivityHistory,
+  ): Promise<void> {
     const rows = projection.activities
     // Merges preserve unchanged objects. Keep late insertions and replacements in the head,
     // even when their ordinal sorts near the start of the conversation.
@@ -808,6 +975,7 @@ export class ClaudeSidecarRepository {
         const data = JSON.stringify(stable)
         const digest = digestOf(data)
         const slot = previous?.slot === 0 ? 1 : 0
+        await assertLocked(lock)
         const version = await publish(historyPath(target, slot), data)
         history = { digest, slot, stamp: version, rows: new Set(stable) }
       }
@@ -821,15 +989,12 @@ export class ClaudeSidecarRepository {
     const head = history === undefined ? projection : {
       ...projection, schemaVersion: SPLIT_SCHEMA_VERSION, history: history.digest, slot: history.slot, activities: tail,
     }
-    try {
-      const version = await publish(target, `${JSON.stringify(head)}\n`)
-      this.#generation.set(sessionId, version)
-    } catch (error) {
-      if (history && history !== previous) {
-        await rm(historyPath(target, history.slot), { force: true }).catch(() => undefined)
-      }
-      throw error
-    }
+    const body = `${JSON.stringify(head)}\n`
+    await assertLocked(lock)
+    // A failed head rename leaves a new slot unreferenced. The next rotation replaces it.
+    // Do not delete it: after a takeover of a stale lock, that slot can hold another writer's commit.
+    const version = await publish(target, body)
+    this.#generation.set(sessionId, { stamp: version, digest: digestOf(body) })
     if (history) this.#history.set(sessionId, history)
     else this.#history.delete(sessionId)
     // The old head remains recoverable until its replacement has been published.

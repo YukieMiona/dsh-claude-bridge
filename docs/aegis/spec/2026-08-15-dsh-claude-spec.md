@@ -243,11 +243,23 @@ The reader checks the digest, combines both sets of rows and validates the compl
 A missing or damaged history is an error. The reader never substitutes a partial transcript or a legacy copy.
 
 Back up and restore the entire directory with writers idle. Do not copy only the `.json` files.
-Older builds reject version 2. Before a downgrade, use `scripts/export-sidecars-v1.mts` with the source directory and a new destination.
+
+Older builds reject version 2. The npm package does not contain the exporter.
+To downgrade, check out the source at the installed version and run `pnpm install`.
+Then run `node --experimental-strip-types scripts/export-sidecars-v1.mts <sessions directory> <new destination>` with a Node release that supports this flag.
 The exporter leaves the source untouched. An interrupted export leaves a `.partial` directory.
 
-One Host owns each session directory. A process crash can leave an unused history file. The writer alternates between two slots.
-Only the head selects the current slot. Atomic replacement protects against process interruption. It does not guarantee recovery after power loss.
+Stop every Host. Move `$DSH_HOME/plugins/dsh-claude/sessions` aside, move the export to that path, then start the older build.
+
+Hosts of several DSH profiles can share one sessions directory. A `.lock` file per session serializes their writers.
+A write that finds the head or history changed since this Host last read or wrote it is rejected. The next write reloads the session.
+A change of timestamps without a change of bytes is not a conflict.
+
+A lock is stale when its process no longer exists on the same machine, or when it is older than 10 minutes. The next writer replaces a stale lock.
+A process crash or a failed write can leave an unused history file. The writer alternates between two slots.
+Only the head selects the current slot.
+
+Atomic replacement protects against process interruption. It does not guarantee recovery after power loss.
 
 DSH session logs contain only DSH-supported event types. The plugin must not mutate `KNOWN_SESSION_EVENT_TYPES` or append `claude-code/*` events: Desktop validates persisted vocabulary before plugin activation, so runtime registration cannot make custom events cold-load compatible.
 
