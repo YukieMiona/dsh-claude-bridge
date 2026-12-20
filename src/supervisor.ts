@@ -21,7 +21,8 @@ import type { ApprovalService } from '@deepseek-ai/dsh-user-approval'
 import type { UserQuestionService } from '@deepseek-ai/dsh-user-questions'
 import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import { AsyncQueue } from './async-queue.ts'
-import { API_RETRY_TITLE, CLAUDE_CODE_PROVIDER, DEFAULT_CLAUDE_RENDER_MODE, TASK_TOOL_NAMES, type ClaudeRenderMode } from './constants.ts'
+import { isGatewayModel } from './magpie.ts'
+import { isClaudeProvider, API_RETRY_TITLE, CLAUDE_CODE_PROVIDER, DEFAULT_CLAUDE_RENDER_MODE, TASK_TOOL_NAMES, type ClaudeRenderMode } from './constants.ts'
 import {
   currentClaudeActivityCursor,
   latestTurnStarted,
@@ -107,7 +108,7 @@ export const MAX_STEERED_PROMPTS_PER_TURN = 64
 const MAX_STEERED_MESSAGE_IDS = 500
 
 /** What {@link ClaudeSupervisor.deliverSteering} did with one steered message. */
-export type ClaudeSteeringOutcome = 'delivered' | 'unavailable'
+export type ClaudeSteeringOutcome = 'delivered' | 'unavailable' | 'next-turn'
 
 /** The steering entry point this package publishes on the Cordis service named
  *  by `CLAUDE_STEERING_SERVICE`. */
@@ -433,6 +434,7 @@ interface ActiveTurn {
    *  the process had open, and on 2026-12-10 that alone shut steering off,
    *  so a subagent's notice waited for a turn that a /goal kept from ending. */
   steeredCount: number
+  deferredForGateway?: Set<string>
   phase: 'primary' | 'waiting-tasks' | 'follow-up'
   sawActivity: boolean
   sawTextDelta: boolean
@@ -1629,6 +1631,14 @@ export class ClaudeSupervisor {
     const entry = this.#entries.get(sessionId)
     const active = entry?.active
     if (entry === undefined || active === undefined || !this.canSteer(sessionId)) return 'unavailable'
+    // Keep the message in DSH. The old CLI can discard unread input on a limit.
+    const target = active.agent.model?.current()
+    if (messageIds.length && target && isClaudeProvider(target.provider) && isGatewayModel(target.model)
+      && !isGatewayModel(claudeModelValue(entry.model))) {
+      const deferred = active.deferredForGateway ??= new Set<string>()
+      for (const id of messageIds) deferred.add(id)
+      return 'next-turn'
+    }
     const uuid = randomUUID()
     if (messageIds.length > 0) entry.pendingIds.set(uuid, [...messageIds])
     const goal = goalCommand(promptText(prompt))
@@ -3818,6 +3828,43 @@ export class ClaudeSupervisor {
     return { total: 0, counter: undefined }
   }
 
+  /** A running CLI keeps its original credentials until the next turn. The
+   *  Host stops its driver on error, so wait for idle before waking it. */
+  async #resumeAfterLimit(entry: SupervisorEntry, active: ActiveTurn): Promise<void> {
+    const { agent, cursor } = active
+    if (active.loopTurn || !active.promptSent || !entry.claudeSessionId || isGatewayModel(claudeModelValue(entry.model))) return
+    const target = agent.model?.current()
+    if (!target || !isClaudeProvider(target.provider) || !isGatewayModel(target.model)) return
+    const events = agent.session.snapshotEvents()
+    const start = events.findLastIndex(event => event.type === 'turn/start')
+    const pick = events.findLastIndex(event => event.type === 'model/selection')
+    if (start < 0 || pick <= start || latestTurnStarted(events) !== cursor.turn) return
+    const selected = events[pick]!.data as { provider?: string; model?: string }
+    if (selected.provider !== target.provider || selected.model !== target.model) return
+    await agent.whenIdle()
+    if (this.#hostStopping() || active.aborted || active.signal?.aborted || this.#entries.get(entry.sessionId) !== entry || entry.state !== 'idle') return
+    const current = agent.model.current()
+    if (current?.provider !== target.provider || current.model !== target.model || agent.inbox.nextStep.length) return
+    const settled = agent.session.snapshotEvents()
+    const end = settled.findLast(event => event.type === 'turn/end')?.data as { turn?: number; reason?: { kind?: string } } | undefined
+    if (latestTurnStarted(settled) !== cursor.turn || end?.turn !== cursor.turn || end.reason?.kind !== 'error') return
+    // Waking an idle driver needs a send. Requeue the tail to preserve order.
+    const tail = agent.inbox.nextTurn.at(-1)
+    if (tail) {
+      if (!active.deferredForGateway?.has(tail.id) || !agent.inbox.remove(tail.id)) return
+      try {
+        agent.followup(tail)
+      } catch (error) {
+        if (!agent.inbox.nextTurn.some(item => item.id === tail.id)) agent.inbox.append('next-turn', tail)
+        throw error
+      }
+      return
+    }
+    // A withdrawn message must not turn into an automatic continuation.
+    if (active.deferredForGateway) return
+    this.#followup(entry.sessionId, '前一模型已达限额。请按最后一条用户指令继续，避免重复操作。', 'continuing after a model switch', 'resume')
+  }
+
   async #completeTurn(
     entry: SupervisorEntry,
     active: ActiveTurn,
@@ -3877,6 +3924,11 @@ export class ClaudeSupervisor {
       this.#writeSegment(active)
       active.rows?.settle('Claude Code failed the turn')
       active.steps?.settle('Claude Code failed the turn')
+      if (result.terminalReason === 'rate_limit' || /you['’]ve hit your 5-hour limit/iu.test(message)) {
+        void this.#resumeAfterLimit(entry, active).catch(error => {
+          this.#logger?.warn(`dsh-claude: cannot resume after a model switch: ${String(error)}`)
+        })
+      }
       active.output.fail(new Error(message))
     } else {
       if (!active.sawTextDelta && active.text.length === 0 && result.text !== undefined) {

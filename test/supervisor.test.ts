@@ -1170,6 +1170,56 @@ describe('Claude supervisor', () => {
     await runtime.dispose()
   })
 
+  it.each(['switch', 'deferred', 'withdrawn', 'unchanged', 'cancelled', 'busy', 'new turn', 'gateway', 'other error', 'changed again'])('handles a subscription limit after a model selection: %s', async scenario => {
+    const transport = factory()
+    const { agent } = fakeAgent()
+    const runtime = supervisor(transport.create)
+    const followup = vi.fn()
+    const selection = { provider: 'claude:auto', model: 'auto/gpt-6.3-astra' }
+    let current = selection
+    const pending = { id: 'new-input', content: [{ type: 'text', text: 'report progress' }] }
+    const nextTurn: unknown[] = scenario === 'busy' ? [{}] : []
+    let release!: () => void
+    const idle = new Promise<void>(resolve => { release = resolve })
+    Object.assign(agent, {
+      followup, whenIdle: () => idle, model: { current: () => current },
+      inbox: { nextStep: [], nextTurn, remove: (id: string) => id === pending.id && nextTurn.pop() === pending },
+    })
+    const output = await runtime.runTurn({ agent, prompt: 'original request', model: scenario === 'gateway' ? 'auto/other' : 'opus' })
+    if (scenario !== 'unchanged') agent.session.append('model/selection', selection)
+    const query = transport.queries[0]!
+    query.push(init())
+    if (scenario === 'deferred' || scenario === 'withdrawn') {
+      await vi.waitFor(() => expect(runtime.canSteer(agent.id)).toBe(true))
+      expect(runtime.deliverSteering(agent.id, 'report progress', [pending.id])).toBe('next-turn')
+      if (scenario === 'deferred') nextTurn.push(pending)
+    }
+    const error = scenario === 'other error' ? 'API Error: 500' : "You've hit your 5-hour limit · resets 7:10am"
+    query.push({ ...result(error), is_error: true, terminal_reason: 'api_error' } as SDKMessage)
+    await expect(collect(output)).rejects.toThrow(error)
+    expect(followup).not.toHaveBeenCalled()
+    agent.session.append('turn/end', { turn: 1, reason: { kind: scenario === 'cancelled' ? 'aborted' : 'error' } } as never)
+    if (scenario === 'new turn') agent.session.append('turn/start', { turn: 2 })
+    if (scenario === 'changed again') current = { provider: 'claude', model: 'opus' }
+    release()
+    await new Promise(resolve => setImmediate(resolve))
+    const resumes = scenario === 'switch' || scenario === 'deferred'
+    expect(followup).toHaveBeenCalledTimes(resumes ? 1 : 0)
+    if (scenario === 'deferred') expect(followup).toHaveBeenCalledWith(pending)
+    if (resumes) {
+      expect(JSON.stringify(followup.mock.calls)).not.toContain('original request')
+      agent.session.append('turn/start', { turn: 2 })
+      agent.session.append('step/start', { turn: 2, step: 1 })
+      const next = await runtime.runTurn({ agent, prompt: followup.mock.calls[0]![0].content[0].text, model: selection.model })
+      expect(transport.queries).toHaveLength(2)
+      expect(transport.queries[1]!.options).toMatchObject({ resume: 'claude-session-1', model: selection.model })
+      transport.queries[1]!.push(init())
+      transport.queries[1]!.push(result('continued'))
+      await collect(next)
+    }
+    await runtime.dispose()
+  })
+
   it('surfaces the terminal reason for an is_error failure result', async () => {
     const transport = factory()
     const owner = fakeAgent()
