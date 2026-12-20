@@ -1737,11 +1737,14 @@ export class ClaudeSupervisor {
   /** Native steps: the Host started the next step of `agent`'s running
    *  turn. Moves the turn's cursor to that step and lets the pump go on.
    *  Returns false when no native-step turn is running for the agent. */
-  continueTurn(agent: Agent): boolean {
-    const active = this.#entries.get(agent.id as string)?.active
+  continueTurn(agent: Agent, signal?: AbortSignal): boolean {
+    const sessionId = agent.id as string
+    const active = this.#entries.get(sessionId)?.active
     if (active === undefined || active.agent !== agent || active.steps === undefined) return false
+    let turn = this.#nativeTurns.get(sessionId)?.turn ?? active.cursor.turn
     try {
       const next = currentClaudeActivityCursor(agent.session.snapshotEvents())
+      turn = next.turn
       if (next.turn === active.cursor.turn && next.step !== active.cursor.step) {
         // Mutated in place: the rows and records read this object.
         active.cursor.step = next.step
@@ -1750,6 +1753,13 @@ export class ClaudeSupervisor {
     } catch {
       // No open step: keep the cursor; the rows then stay in the last step.
     }
+    // The Claude turn goes on in this DSH step, possibly of a later DSH turn
+    // after dshTurnEnded dropped the record. Its new proxied calls are
+    // answered here, and a Stop of this step refuses them.
+    this.#nativeTurns.set(sessionId, {
+      agent, turn, output: active.output, steps: active.steps,
+      ...(signal === undefined ? {} : { signal }),
+    })
     active.steps.release()
     return true
   }
@@ -1765,7 +1775,11 @@ export class ClaudeSupervisor {
 
   consumedStep(agent: Agent, events: AsyncIterable<ClaudeTurnStreamEvent>, callIds: readonly string[]): void {
     const turn = this.#nativeTurns.get(agent.id as string)
-    if (turn?.agent === agent && turn.output === events) turn.steps.consumed(callIds)
+    // After dshTurnEnded the record is gone, but the Claude turn still holds the answers.
+    const active = this.#entries.get(agent.id as string)?.active
+    const steps = turn?.agent === agent && turn.output === events ? turn.steps
+      : active?.agent === agent && active.output === events ? active.steps : undefined
+    steps?.consumed(callIds)
   }
 
   runTurn(request: ClaudeTurnRequest): Promise<AsyncIterable<ClaudeTurnStreamEvent>> {

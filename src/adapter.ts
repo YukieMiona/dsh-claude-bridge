@@ -538,7 +538,7 @@ export class ClaudeCodeAdapter extends LlmAdapter {
           fresh.flatMap(message => typeof message.id === 'string' ? [message.id] : []),
         )
       if (next !== undefined && steered !== 'unavailable') {
-        this.#supervisor.continueTurn(agent)
+        this.#supervisor.continueTurn(agent, options.signal)
         yield* this.#drain(pending.events, true, options.signal, agent)
         return
       }
@@ -549,7 +549,7 @@ export class ClaudeCodeAdapter extends LlmAdapter {
       // to show it (2026-12-10, after a restart).
       if (next !== undefined && this.#supervisor.hasRunningTurn(agentId)) {
         for (const message of fresh) if (message.role === 'user') agent.inbox.append('next-turn', message as never)
-        this.#supervisor.continueTurn(agent)
+        this.#supervisor.continueTurn(agent, options.signal)
         yield* this.#drain(pending.events, true, options.signal, agent)
         return
       }

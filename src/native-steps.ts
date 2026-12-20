@@ -151,6 +151,9 @@ export class NativeSteps {
   /** Groups with calls still unanswered; the last one is the current response. */
   readonly #groups: CallGroup[] = []
   readonly #waiters = new Map<string, Waiter>()
+  /** Every call this turn sent through the DSH loop. A committed call leaves
+   *  `#waiters` but is still drawn by the Host. */
+  readonly #drawn = new Set<string>()
   #gate: { promise: Promise<void>; open: () => void } | undefined
   #settled: string | undefined
 
@@ -166,7 +169,7 @@ export class NativeSteps {
 
   /** Whether `toolUseId` is a call the DSH loop draws. */
   owns(toolUseId: string | undefined): boolean {
-    return toolUseId !== undefined && this.#waiters.has(toolUseId)
+    return toolUseId !== undefined && this.#drawn.has(toolUseId)
   }
 
   /** Take one root tool call. Returns whether it is proxied: the caller then
@@ -189,6 +192,7 @@ export class NativeSteps {
     if (!proxied) return false
     group.proxied.push({ id: toolUseId, name: hostToolName(toolName), arguments: callArguments(input) })
     this.#waiters.set(toolUseId, waiter())
+    this.#drawn.add(toolUseId)
     return true
   }
 
