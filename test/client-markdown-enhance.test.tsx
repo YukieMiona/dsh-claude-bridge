@@ -76,6 +76,35 @@ describe('applying the theme', () => {
     expect(document.head.querySelectorAll('style[data-dsh-claude-markdown-theme]')).toHaveLength(1)
   })
 
+  it('colours native answers from a cold start without touching other chat content', () => {
+    applyClaudeMarkdownTheme('enhanced')
+    const chat = document.createElement('div')
+    chat.innerHTML = `
+      <div data-chat-flow-kind="assistant-step">
+        <div data-streaming="true"><div><strong>Live</strong></div></div>
+        <div data-text-interaction-source><h2>Final</h2><code>Inline</code></div>
+        <div data-variant="think"><div data-text-interaction-source><strong>Thought</strong></div></div>
+        <pre><code>Fenced</code></pre>
+      </div>
+      <div data-chat-flow-kind="user-message"><strong>User</strong></div>`
+    document.body.append(chat)
+    const colours = () => Array.from(chat.querySelectorAll('strong, h2, code'), node => getComputedStyle(node).color)
+    try {
+      const plain = colours()
+      document.body.setAttribute('data-dsh-claude-session', '')
+      expect(colours()).toEqual(['rgb(255, 180, 84)', 'rgb(124, 158, 255)', 'rgb(255, 122, 147)', ...plain.slice(3)])
+      document.body.removeAttribute('data-dsh-claude-session')
+      expect(colours()).toEqual(plain)
+      document.body.setAttribute('data-dsh-claude-session', '')
+      applyClaudeMarkdownTheme('plain')
+      expect(colours()).toEqual(plain)
+    } finally {
+      document.body.removeAttribute('data-dsh-claude-session')
+      chat.remove()
+      applyClaudeMarkdownTheme('plain')
+    }
+  })
+
   it('attaches the sheet when applied before anything rendered', () => {
     // Boot reads the setting before the first Markdown mounts, so apply() has
     // to stand alone rather than assume ensure() ran first.

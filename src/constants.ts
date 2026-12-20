@@ -133,9 +133,8 @@ export function isClaudeRenderMode(value: unknown): value is ClaudeRenderMode {
  *  desktop shows an answer. It is opt-in because it deliberately breaks the
  *  parity the rest of `markdown-theme.ts` exists to hold.
  *
- *  Only meaningful under {@link ClaudeRenderMode} 'plugin': the stylesheet is
- *  scoped to markup this package renders, and 'native' turns are drawn by the
- *  Host, where it has no reach. */
+ *  Both renderers use the prose palette. Only the plugin wrapper changes
+ *  the code block surface. */
 export type ClaudeProseMode = 'plain' | 'enhanced'
 export const CLAUDE_PROSE_MODES = ['plain', 'enhanced'] as const
 export const DEFAULT_CLAUDE_PROSE_MODE: ClaudeProseMode = 'plain'
