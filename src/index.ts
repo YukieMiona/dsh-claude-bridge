@@ -380,9 +380,10 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     supervisorConfig.executablePath = resolution.path
     executableResolved = true
     const defaultProvider = (ctx.get('agentDefaultModel') as { currentSelection(): { provider: string } } | undefined)?.currentSelection().provider
+    const adapter = createClaudeCodeAdapter(supervisor, ctx.agents, ctx.attachments, agent => ctx.agentPresets.composedPreset(agent.ctx), sessionId => reviewComments.drain(sessionId), () => readRenderMode(), request => summarizeSessionTitle(supervisorConfig.executablePath, request), () => probeClaudeModels(supervisorConfig.executablePath), request => answerTimelineReport(supervisorConfig.executablePath, request))
     const routes: ClaudeRouteRegistration = ctx.llm.registerAdapter(
       initialClaudeProviderRoutes(defaultProvider),
-      createClaudeCodeAdapter(supervisor, ctx.agents, ctx.attachments, agent => ctx.agentPresets.composedPreset(agent.ctx), sessionId => reviewComments.drain(sessionId), () => readRenderMode(), request => summarizeSessionTitle(supervisorConfig.executablePath, request), () => probeClaudeModels(supervisorConfig.executablePath), request => answerTimelineReport(supervisorConfig.executablePath, request)),
+      adapter,
     )
     // A gateway's upstreams each get a provider route, and they are known only
     // from the lineup: the probe below and every session start report one.
@@ -499,7 +500,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         // shadow the Host's bash, read and edit for this Claude agent only.
         // Registered before its first step, so the step declares them.
         const unproxy = dispose !== undefined && nativeStepsEnabled()
-          ? registerProxyTools(agent, (id, toolUseId, signal) => supervisor.proxyResult(id, toolUseId, signal))
+          ? registerProxyTools(agent, (caller, toolUseId, signal) => adapter.proxyResult(caller, toolUseId, signal))
           : undefined
         if (dispose !== undefined) {
           mounted.set(agent, unproxy === undefined ? dispose : async () => {

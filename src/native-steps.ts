@@ -239,6 +239,11 @@ export class NativeSteps {
     })
   }
 
+  /** DSH committed these results. Keep only the calls still awaiting dispatch. */
+  consumed(callIds: readonly string[]): void {
+    for (const id of callIds) this.#waiters.delete(id)
+  }
+
   /** What the pump waits on before it handles the next message: the next
    *  step's start, the turn's end, or STEP_GATE_TIMEOUT_MS. */
   gate(): Promise<void> | undefined {
@@ -303,7 +308,7 @@ export interface ProxyToolDefinition {
 }
 
 /** Finds the waiting result of one proxied call. */
-export type ProxyResultSource = (sessionId: string, toolUseId: string, signal: AbortSignal) => Promise<ProxyResult>
+export type ProxyResultSource = (agent: Agent, toolUseId: string, signal: AbortSignal) => Promise<ProxyResult>
 
 /** One proxy per Host card name the native steps use. Each only returns
  *  Claude's own result; an error result throws, so the Host marks the call
@@ -322,7 +327,7 @@ export function proxyToolDefinitions(source: ProxyResultSource): ProxyToolDefini
     isConcurrencySafe: () => true,
     async execute(_args, exec) {
       if (exec.agent === undefined) throw new Error('dsh-claude: a proxy call needs its agent')
-      const result = await source(exec.agent.id as string, exec.callId as string, exec.signal)
+      const result = await source(exec.agent, exec.callId, exec.signal)
       if (result.isError) throw new Error(result.text)
       return result.text
     },

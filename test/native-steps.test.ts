@@ -176,6 +176,7 @@ describe('native steps: adapter', () => {
         turns.push(turn)
         return queue
       },
+      consumedStep: () => undefined,
       continueTurn: () => {
         continued += 1
         return true

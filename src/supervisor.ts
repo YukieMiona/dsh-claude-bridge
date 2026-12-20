@@ -873,6 +873,9 @@ type LoopState = LoopSchedule & { fallback?: ReturnType<typeof setTimeout> }
 
 export class ClaudeSupervisor {
   readonly #entries = new Map<string, SupervisorEntry>()
+  // The SDK can finish before DSH drains the turn's native steps. Its process
+  // can then go idle or be evicted while DSH still owns the answers.
+  readonly #nativeTurns = new Map<string, Pick<ActiveTurn, 'agent' | 'output' | 'signal'> & { turn: number; steps: NativeSteps }>()
   readonly #interruptions = new Map<string, Promise<void>>()
   readonly #loops = new Map<string, LoopState>()
   /** The `/goal` each session is being held to, as far as the prompts and
@@ -1114,6 +1117,7 @@ export class ClaudeSupervisor {
    *  it (DSH ended it on an error while Claude worked on) stops writing rows
    *  there; Claude itself goes on. */
   dshTurnEnded(sessionId: string, turn: number): void {
+    if (this.#nativeTurns.get(sessionId)?.turn === turn) this.#nativeTurns.delete(sessionId)
     const active = this.#entries.get(sessionId)?.active
     if (active === undefined || active.cursor.turn !== turn || active.rows === undefined || !active.rows.writing) return
     active.rows.detach()
@@ -1750,11 +1754,18 @@ export class ClaudeSupervisor {
     return true
   }
 
-  /** Native steps: Claude's result for one proxied call of `sessionId`. */
-  proxyResult(sessionId: string, toolUseId: string, signal: AbortSignal): Promise<ProxyResult> {
-    const steps = this.#entries.get(sessionId)?.active?.steps
-    if (steps === undefined) return Promise.resolve({ text: 'dsh-claude: no Claude Code turn is running for this call', isError: true })
-    return steps.wait(toolUseId, signal)
+  /** Only the adapter stream that received the calls can claim their answers. */
+  proxyResult(agent: Agent, events: AsyncIterable<ClaudeTurnStreamEvent>, toolUseId: string, signal: AbortSignal): Promise<ProxyResult> {
+    const turn = this.#nativeTurns.get(agent.id as string)
+    if (turn?.agent !== agent || turn.output !== events || turn.signal?.aborted) {
+      return Promise.resolve({ text: 'dsh-claude: no Claude Code turn is running for this call', isError: true })
+    }
+    return turn.steps.wait(toolUseId, signal)
+  }
+
+  consumedStep(agent: Agent, events: AsyncIterable<ClaudeTurnStreamEvent>, callIds: readonly string[]): void {
+    const turn = this.#nativeTurns.get(agent.id as string)
+    if (turn?.agent === agent && turn.output === events) turn.steps.consumed(callIds)
   }
 
   runTurn(request: ClaudeTurnRequest): Promise<AsyncIterable<ClaudeTurnStreamEvent>> {
@@ -1977,6 +1988,7 @@ export class ClaudeSupervisor {
       throw new Error(`dsh-claude: live agent identity changed for session ${sessionId}`)
     }
     if (entry.active !== undefined || entry.state === 'interrupting') throw new ClaudeTurnBusyError(sessionId)
+    this.#nativeTurns.delete(sessionId)
     // What this turn sends, decided here: after admission, and after any
     // keeper takeover or adoption registered the entry and restored what the
     // kept Claude holds. An input counts as received only when the Claude
@@ -2172,6 +2184,10 @@ export class ClaudeSupervisor {
         active.liveText.clear()
         if (prose.length > 0) active.output.push({ type: 'blocks', blocks: prose })
         active.output.push({ type: 'tool-calls', calls })
+      })
+      this.#nativeTurns.set(sessionId, {
+        agent: active.agent, turn: cursor.turn, output: active.output, steps: active.steps,
+        ...(request.signal === undefined ? {} : { signal: request.signal }),
       })
     }
     entry.active = active
@@ -2516,6 +2532,7 @@ export class ClaudeSupervisor {
     // A disposed or reset session must not be woken by a loop it no longer has.
     this.#clearLoop(sessionId)
     this.#admittedTurns.delete(sessionId)
+    this.#nativeTurns.delete(sessionId)
     this.#keptMidTurn.delete(sessionId)
     this.#legacyKept.delete(sessionId)
     const entry = this.#entries.get(sessionId)
@@ -2541,6 +2558,7 @@ export class ClaudeSupervisor {
     // (2026-12-07), so its turn could not be reattached.
     keeperTrace(`unload: ${String(entries.length)} process(es)${entries.map(entry => ` ${entry.sessionId}=${entry.process instanceof KeeperClaudeProcess ? (entry.process.exitCode === null ? 'keeper' : 'keeper-exited') : 'direct'}${entry.active === undefined ? '' : '(mid-turn)'}`).join('')}`)
     this.#entries.clear()
+    this.#nativeTurns.clear()
     for (const sessionId of [...this.#loops.keys()]) this.#clearLoop(sessionId)
     this.#notifyCapacityChange()
     await Promise.allSettled([

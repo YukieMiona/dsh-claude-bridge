@@ -17,7 +17,7 @@ import type { AttachmentStore, ImageAttachmentRef, ImageMediaType } from '@deeps
 import type { ModelInfo, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk'
 import { CLAUDE_CODE_PRESET_ID, CLAUDE_CODE_PROVIDER, DEFAULT_CLAUDE_RENDER_MODE, type ClaudeRenderMode } from './constants.ts'
 import type { ClaudeSupervisor, ClaudeThinkingMode, ClaudeTurnInput, ClaudeTurnStreamEvent } from './supervisor.ts'
-import { nativeStepsEnabled, proxiedClaudeTools, stepContinuation } from './native-steps.ts'
+import { nativeStepsEnabled, proxiedClaudeTools, stepContinuation, type ProxyResult } from './native-steps.ts'
 import type { ClaudeUsage } from './events.ts'
 import { claudeBrandedName, claudeModelRow, claudeModelsOf, claudeProviderName, ensureClaudeModels } from './model-catalog.ts'
 import { formatReviewComments, type ReviewComment } from './review-comments.ts'
@@ -372,9 +372,7 @@ export class ClaudeCodeAdapter extends LlmAdapter {
    *  the seed vocabulary once the CLI can answer for itself. */
   readonly #probeModels: () => Promise<readonly ModelInfo[]>
   readonly #reportTimeline: (request: TimelineReportRequest) => Promise<string>
-  /** Native steps: a turn whose last step ended on proxied tool calls, by
-   *  agent id. The next stream() of that turn drains the same events. */
-  readonly #pendingSteps = new Map<string, PendingStep>()
+  readonly #pendingSteps = new WeakMap<Agent, PendingStep>()
   /** Read per turn; a test passes its own. */
   readonly #nativeSteps: () => boolean
 
@@ -489,6 +487,12 @@ export class ClaudeCodeAdapter extends LlmAdapter {
     yield { type: 'finish', reason: { kind: 'stop' } }
   }
 
+  async proxyResult(agent: Agent, callId: string, signal: AbortSignal): Promise<ProxyResult> {
+    const pending = this.#pendingSteps.get(agent)
+    if (!pending?.callIds.includes(callId)) return { text: 'dsh-claude: no Claude Code call has this id', isError: true }
+    return this.#supervisor.proxyResult(agent, pending.events, callId, signal)
+  }
+
   override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     if (options.purpose === 'session-title') {
       yield* this.#titleStream(options)
@@ -509,9 +513,10 @@ export class ClaudeCodeAdapter extends LlmAdapter {
     }
     const thinkingMode = thinkingModeFor(options.reasoningEffort)
     const agentId = agent.id as string
-    const pending = this.#pendingSteps.get(agentId)
+    const pending = this.#pendingSteps.get(agent)
     if (pending !== undefined) {
-      this.#pendingSteps.delete(agentId)
+      this.#pendingSteps.delete(agent)
+      this.#supervisor.consumedStep(agent, pending.events, pending.callIds)
       // The loop runs the next step after the proxied calls: the same Claude
       // turn goes on. Anything else (a new prompt after a turn that ended
       // between steps) starts a turn as before.
@@ -534,7 +539,7 @@ export class ClaudeCodeAdapter extends LlmAdapter {
         )
       if (next !== undefined && steered !== 'unavailable') {
         this.#supervisor.continueTurn(agent)
-        yield* this.#drain(pending.events, true, options.signal, agentId)
+        yield* this.#drain(pending.events, true, options.signal, agent)
         return
       }
       // Refused while the Claude turn still runs (the steering bound): the
@@ -545,7 +550,7 @@ export class ClaudeCodeAdapter extends LlmAdapter {
       if (next !== undefined && this.#supervisor.hasRunningTurn(agentId)) {
         for (const message of fresh) if (message.role === 'user') agent.inbox.append('next-turn', message as never)
         this.#supervisor.continueTurn(agent)
-        yield* this.#drain(pending.events, true, options.signal, agentId)
+        yield* this.#drain(pending.events, true, options.signal, agent)
         return
       }
     }
@@ -616,7 +621,7 @@ export class ClaudeCodeAdapter extends LlmAdapter {
       ...(thinkingMode === undefined ? {} : { thinkingMode }),
       ...(options.signal === undefined ? {} : { signal: options.signal }),
     })
-    yield* this.#drain(events, native, options.signal, agentId)
+    yield* this.#drain(events, native, options.signal, agent)
   }
 
   /** Turn Claude's events into the stream of one DSH step. Ends at the turn's
@@ -626,7 +631,7 @@ export class ClaudeCodeAdapter extends LlmAdapter {
     events: AsyncIterable<ClaudeTurnStreamEvent>,
     native: boolean,
     signal: AbortSignal | undefined,
-    agentId: string,
+    agent: Agent,
   ): AsyncIterable<StreamChunk> {
     const iterator = events[Symbol.asyncIterator]()
     /** Set when the step ends on tool calls: the events stay open. */
@@ -741,7 +746,7 @@ export class ClaudeCodeAdapter extends LlmAdapter {
             blockIndex += 1
           }
           if (pendingUsage !== undefined) yield { type: 'usage', usage: pendingUsage }
-          this.#pendingSteps.set(agentId, { events, callIds: event.calls.map(call => call.id) })
+          this.#pendingSteps.set(agent, { events, callIds: event.calls.map(call => call.id) })
           paused = true
           yield { type: 'finish', reason: { kind: 'tool-calls' } }
           return
