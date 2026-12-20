@@ -19,6 +19,17 @@ const event = (type: string, data: unknown) => ({
 }) as never
 
 describe('event normalization', () => {
+  it('admits only finite nonnegative handoff durations and keeps legacy usage intact', () => {
+    const base = { turn: 1, step: 1, ordinal: 0, kind: 'usage' } as const
+    const handoff = { admissionMs: 9, snapshotMs: -2, statusMs: Infinity, readMs: 'body', path: 'private', sdkWriteMs: 0,
+      initRoundTripMs: 14.9, initSentMs: 3, permissionSwitchMs: 'mode', historyHashMs: NaN, loopLagMaxMs: 0, request_id: 'id' }
+    const item = normalizeActivity({ ...base, usage: { outputTokens: 4, handoff: handoff as never } })
+    expect(item.usage).toEqual({ outputTokens: 4, handoff: {
+      admissionMs: 9, sdkWriteMs: 0, initRoundTripMs: 15, initSentMs: 3, loopLagMaxMs: 0,
+    } })
+    expect(normalizeActivity({ ...base, usage: { outputTokens: 4 } }).usage).toEqual({ outputTokens: 4 })
+  })
+
   it('redacts credential-shaped keys recursively', () => {
     expect(redactValue({
       token: 'abc',
