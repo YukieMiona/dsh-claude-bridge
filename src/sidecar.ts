@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { isClaudePermissionMode, type ClaudePermissionMode } from './permission-mode.ts'
-import { chmod, link, mkdir, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { existsSync, type BigIntStats } from 'node:fs'
 import type { FileHandle } from 'node:fs/promises'
 import { hostname } from 'node:os'
@@ -426,6 +426,8 @@ async function readStamped(path: string): Promise<{ readonly data: string, reado
 const LOCK_TIMEOUT_MS = 5_000
 const LOCK_STALE_MS = 10 * 60_000
 const UNWRITTEN_LOCK_STALE_MS = 10_000
+// A break lock is held for one read and one delete.
+const BREAK_LOCK_STALE_MS = 30_000
 
 interface SessionLock {
   readonly path: string
@@ -441,8 +443,8 @@ function processExists(pid: number): boolean {
   }
 }
 
-function staleLock(text: string, age: number): boolean {
-  if (age > LOCK_STALE_MS) return true
+function staleLock(text: string, age: number, maxAge = LOCK_STALE_MS): boolean {
+  if (age > maxAge) return true
   const [host, pid] = text.split('\n')
   const id = Number(pid)
   // Creating the file and writing its owner are two steps.
@@ -450,19 +452,31 @@ function staleLock(text: string, age: number): boolean {
   return host === hostname() && !processExists(id)
 }
 
-/** Another writer can replace a stale lock between the check and this rename. Put back a lock that was moved by mistake. */
-async function removeStaleLock(path: string, observed: string): Promise<void> {
-  const moved = `${path}.${process.pid}.${randomUUID()}.stale`
+// A writer that read a stale lock can act after another writer replaced it. So only the holder of
+// the break lock deletes a stale lock, and it reads the lock again first: a fresh lock is never
+// moved or deleted. Two writers can both delete a stale break lock, which needs a writer that died
+// inside this function.
+/** Returns true when the stale lock is gone. */
+async function removeStaleLock(path: string): Promise<boolean> {
+  const breaker: SessionLock = { path: `${path}.break`, owner: `${hostname()}\n${process.pid}\n${randomUUID()}\n` }
   try {
-    await rename(path, moved)
+    await writeFile(breaker.path, breaker.owner, { mode: 0o600, flag: 'wx' })
   } catch (error) {
-    if (missing(error)) return
-    throw error
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+    const holder = await readStamped(breaker.path)
+    if (holder !== undefined && staleLock(holder.data, Date.now() - Number(holder.info.mtimeMs), BREAK_LOCK_STALE_MS)) {
+      await rm(breaker.path, { force: true })
+    }
+    return false
   }
   try {
-    if (await readFile(moved, 'utf8') !== observed) await link(moved, path).catch(() => undefined)
+    const holder = await readStamped(path)
+    if (holder === undefined) return true
+    if (!staleLock(holder.data, Date.now() - Number(holder.info.mtimeMs))) return false
+    await rm(path, { force: true })
+    return true
   } finally {
-    await rm(moved, { force: true }).catch(() => undefined)
+    await unlockSession(breaker)
   }
 }
 
@@ -479,10 +493,7 @@ async function lockSession(target: string, timeoutMs: number): Promise<SessionLo
     }
     const holder = await readStamped(path)
     if (holder === undefined) continue
-    if (staleLock(holder.data, Date.now() - Number(holder.info.mtimeMs))) {
-      await removeStaleLock(path, holder.data)
-      continue
-    }
+    if (staleLock(holder.data, Date.now() - Number(holder.info.mtimeMs)) && await removeStaleLock(path)) continue
     if (Date.now() >= deadline) {
       const [host, pid] = holder.data.split('\n')
       throw new Error(`dsh-claude: sidecar lock ${path} is held by process ${pid || '?'} on ${host || '?'}`)

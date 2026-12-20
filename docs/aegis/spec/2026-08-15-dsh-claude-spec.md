@@ -256,6 +256,7 @@ A write that finds the head or history changed since this Host last read or wrot
 A change of timestamps without a change of bytes is not a conflict.
 
 A lock is stale when its process no longer exists on the same machine, or when it is older than 10 minutes. The next writer replaces a stale lock.
+A writer deletes a stale lock only while it holds the `.lock.break` file, and it reads the lock again first. It never moves or deletes a fresh lock.
 A process crash or a failed write can leave an unused history file. The writer alternates between two slots.
 Only the head selects the current slot.
 

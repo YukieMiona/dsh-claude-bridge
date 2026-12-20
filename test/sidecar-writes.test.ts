@@ -11,6 +11,9 @@ const probe = vi.hoisted(() => ({
   beforeHistoryRead: undefined as (() => Promise<void>) | undefined,
   beforeHeadRead: undefined as (() => Promise<void>) | undefined,
   beforeRename: undefined as ((to: string) => Promise<void> | void) | undefined,
+  // Run after the code under test opened a session lock, or renamed or deleted one.
+  afterLockOpen: undefined as (() => Promise<void> | void) | undefined,
+  afterLockMove: undefined as (() => Promise<void> | void) | undefined,
 }))
 // Runs a hook once, before the code under test opens a sidecar head by either API.
 async function headReadHook(path: unknown) {
@@ -29,7 +32,9 @@ vi.mock('node:fs/promises', async importOriginal => {
     },
     async open(...args: Parameters<typeof fs.open>) {
       await headReadHook(args[0])
-      return fs.open(...args)
+      const handle = await fs.open(...args)
+      if (String(args[0]).endsWith('.lock')) await probe.afterLockOpen?.()
+      return handle
     },
     async readFile(...args: Parameters<typeof fs.readFile>) {
       await headReadHook(args[0])
@@ -47,7 +52,16 @@ vi.mock('node:fs/promises', async importOriginal => {
         probe.historyWrites++
       }
       if (args[1] === probe.failTarget) throw new Error('injected rename failure')
-      return fs.rename(...args)
+      await fs.rename(...args)
+      if (String(args[0]).endsWith('.lock')) await probe.afterLockMove?.()
+    },
+    async rm(...args: Parameters<typeof fs.rm>) {
+      await fs.rm(...args)
+      if (String(args[0]).endsWith('.lock')) await probe.afterLockMove?.()
+    },
+    async unlink(...args: Parameters<typeof fs.unlink>) {
+      await fs.unlink(...args)
+      if (String(args[0]).endsWith('.lock')) await probe.afterLockMove?.()
     },
   }
 })
@@ -76,6 +90,8 @@ afterEach(async () => {
   probe.beforeHistoryRead = undefined
   probe.beforeHeadRead = undefined
   probe.beforeRename = undefined
+  probe.afterLockOpen = undefined
+  probe.afterLockMove = undefined
   for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true })
 })
 
@@ -371,6 +387,106 @@ it('replaces a lock whose process exited, an unwritten lock after a pause and an
   const old = new Date(Date.now() - 11 * 60_000)
   await utimes(lock, old, old)
   expect(ordinals(await store.appendActivity(id, row(3)))).toEqual([0, 1, 2, 3])
+  expect(await lockFiles(root)).toEqual([])
+})
+
+function gate() {
+  let open!: () => void
+  const shut = new Promise<void>(resolve => { open = resolve })
+  return { shut, open }
+}
+
+// A writer that read a stale lock can resume after another writer replaced that lock. If it moved
+// the fresh lock, the lock came back after its owner released it, or a third writer took the
+// free path and two writers published from the same head.
+it.each([['two writers', false], ['a third writer', true]])('never moves a fresh lock that replaced the stale lock a writer read (%s)', async (_, third) => {
+  const { root, head, open } = await seed(1)
+  const lock = `${head}.lock`
+  const exited = spawnSync(process.execPath, ['-e', '']).pid
+  await writeFile(lock, `${hostname()}\n${exited}\nexited\n`)
+  const host = async () => {
+    vi.resetModules()
+    const { ClaudeSidecarRepository: Host } = await import('../src/sidecar.ts')
+    const store = new Host({ root, lockTimeoutMs: 2_000 })
+    await store.read(id)
+    return store
+  }
+  const [b, c, d] = [await host(), await host(), await host()]
+  const bRead = gate(), bGo = gate()
+  probe.afterLockOpen = async () => {
+    probe.afterLockOpen = undefined
+    bRead.open()
+    await bGo.shut
+  }
+  const writes = [b.appendActivity(id, row(1, 'b'))]
+  // b holds the stale lock bytes it opened.
+  await bRead.shut
+  const cAtHead = gate(), cGo = gate()
+  probe.beforeRename = async to => {
+    if (to !== head) return
+    probe.beforeRename = undefined
+    cAtHead.open()
+    await cGo.shut
+  }
+  writes.push(c.appendActivity(id, row(2, 'c')))
+  // c replaced the stale lock with its own and passed its lock check.
+  await cAtHead.shut
+  const bOn = gate(), bRestore = gate()
+  probe.afterLockMove = async () => {
+    probe.afterLockMove = undefined
+    bOn.open()
+    await bRestore.shut
+  }
+  probe.afterLockOpen = () => {
+    probe.afterLockOpen = undefined
+    bOn.open()
+  }
+  bGo.open()
+  // b moved the lock path, or opened the lock again.
+  await bOn.shut
+  probe.afterLockOpen = undefined
+  probe.afterLockMove = undefined
+  const dGo = gate()
+  if (third) {
+    const dOn = gate()
+    probe.afterLockOpen = () => {
+      probe.afterLockOpen = undefined
+      dOn.open()
+    }
+    probe.beforeRename = async to => {
+      if (to !== head) return
+      probe.beforeRename = undefined
+      dOn.open()
+      await dGo.shut
+    }
+    writes.push(d.appendActivity(id, row(3, 'd')))
+    // d waits for the lock, or it took the free path and reached its commit.
+    await dOn.shut
+    probe.afterLockOpen = undefined
+  }
+  cGo.open()
+  expect(ordinals(await writes[1]!)).toEqual([0, 2])
+  bRestore.open()
+  dGo.open()
+  const results = await Promise.allSettled(writes)
+  const acknowledged = results.flatMap((result, index) => result.status === 'fulfilled' ? [index + 1] : [])
+  const saved = await open().read(id)
+  expect(ordinals(saved)).toEqual([0, ...acknowledged])
+  expect(saved.revision).toBe(20 + acknowledged.length)
+  expect(await lockFiles(root)).toEqual([])
+  expect(ordinals(await open().appendActivity(id, row(4)))).toEqual([0, ...acknowledged, 4])
+}, 15_000)
+
+it('waits while a live writer holds the break lock and clears a break lock whose writer exited', async () => {
+  const { root, head, store } = await seed(1)
+  const lock = `${head}.lock`
+  const exited = spawnSync(process.execPath, ['-e', '']).pid
+  await writeFile(lock, `${hostname()}\n${exited}\nexited\n`)
+  await writeFile(`${lock}.break`, `${hostname()}\n${process.pid}\nbreaking\n`)
+  const waiting = new ClaudeSidecarRepository({ root, lockTimeoutMs: 50 })
+  await expect(waiting.appendActivity(id, row(1))).rejects.toThrow(`held by process ${exited}`)
+  await writeFile(`${lock}.break`, `${hostname()}\n${exited}\ndied\n`)
+  expect(ordinals(await store.appendActivity(id, row(1)))).toEqual([0, 1])
   expect(await lockFiles(root)).toEqual([])
 })
 
