@@ -4002,7 +4002,9 @@ export class ClaudeSupervisor {
   }
 
   async #flushTranscript(active: ActiveTurn): Promise<void> {
-    await this.#sidecar.flushTranscriptText(active.agent.id as string).catch(() => undefined)
+    await this.#sidecar.flushTranscriptText(active.agent.id as string).catch(() => {
+      this.#logger?.warn('dsh-claude: transcript flush failed. Pending text remains in memory.')
+    })
   }
 
   /** Hand the closing prose segment to the Host as the turn's answer.
