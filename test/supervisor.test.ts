@@ -811,6 +811,75 @@ describe('Claude supervisor', () => {
       await vi.waitFor(async () => expect(await published(runtime)).toBe(680_000))
       await runtime.dispose()
     })
+
+    it('takes the window of the later process when the clock was set back', async () => {
+      const transport = factory()
+      const runtime = supervisor(transport.create)
+      const real = Date.now
+      const older = await runtime.runTurn({ agent: fakeAgent('older').agent, prompt: 'one', model: 'opus' })
+      const clock = vi.spyOn(Date, 'now').mockImplementation(() => real() - 60_000)
+      try {
+        const newer = await runtime.runTurn({ agent: fakeAgent('newer').agent, prompt: 'two', model: 'opus' })
+        const [olderQuery, newerQuery] = [transport.queries[0]!, transport.queries[1]!]
+        olderQuery.getContextUsage.mockResolvedValue(usage('claude-opus-a', 340_000))
+        newerQuery.getContextUsage.mockResolvedValue(usage('claude-opus-a', 420_000))
+        newerQuery.push(init('newer-session', '/workspace', 'claude-opus-a'))
+        newerQuery.push(result('two', 'newer-session'))
+        await collect(newer)
+        await vi.waitFor(async () => expect(await published(runtime)).toBe(420_000))
+        olderQuery.push(init('older-session', '/workspace', 'claude-opus-a'))
+        olderQuery.push(result('one', 'older-session'))
+        await collect(older)
+        await vi.waitFor(() => expect(olderQuery.getContextUsage).toHaveBeenCalledTimes(1))
+        await nextMillisecond()
+        expect(await published(runtime)).toBe(420_000)
+      } finally {
+        clock.mockRestore()
+        await runtime.dispose()
+      }
+    })
+
+    it('asks again after an answer that holds no window', async () => {
+      const transport = factory()
+      const owner = fakeAgent()
+      const runtime = supervisor(transport.create)
+      const first = await runtime.runTurn({ agent: owner.agent, prompt: 'one', model: 'opus' })
+      const query = transport.queries[0]!
+      query.getContextUsage.mockResolvedValueOnce(usage('claude-opus-a', 0)).mockResolvedValue(usage('claude-opus-a', 340_000))
+      query.push(init('claude-session-1', '/workspace', 'claude-opus-a'))
+      query.push(result('one'))
+      await collect(first)
+      await vi.waitFor(() => expect(query.getContextUsage).toHaveBeenCalledTimes(1))
+      await nextMillisecond()
+      expect(await published(runtime)).toBeUndefined()
+      const second = await runtime.runTurn({ agent: owner.agent, prompt: 'two', model: 'opus' })
+      query.push(result('two'))
+      await collect(second)
+      await vi.waitFor(async () => expect(await published(runtime)).toBe(340_000))
+      await runtime.dispose()
+    })
+
+    it('does not hold the next turn back while it waits for the window', async () => {
+      const transport = factory()
+      const owner = fakeAgent()
+      const runtime = supervisor(transport.create)
+      const first = await runtime.runTurn({ agent: owner.agent, prompt: 'one', model: 'opus' })
+      const query = transport.queries[0]!
+      let answer = (_: ReturnType<typeof usage>): void => undefined
+      query.getContextUsage.mockImplementationOnce(() => new Promise(resolve => { answer = resolve as typeof answer }))
+      query.push(init('claude-session-1', '/workspace', 'claude-opus-a'))
+      query.push(result('one'))
+      await collect(first)
+      await vi.waitFor(() => expect(query.getContextUsage).toHaveBeenCalledTimes(1))
+      const second = await runtime.runTurn({ agent: owner.agent, prompt: 'two', model: 'opus' })
+      query.push(result('two'))
+      await expect(collect(second)).resolves.toContainEqual({ type: 'complete', text: 'two' })
+      // The turn that ended meanwhile did not ask a second time.
+      expect(query.getContextUsage).toHaveBeenCalledTimes(1)
+      answer(usage('claude-opus-a', 340_000))
+      await vi.waitFor(async () => expect(await published(runtime)).toBe(340_000))
+      await runtime.dispose()
+    })
   })
 
   it('keeps a turn alive when the context window probe fails', async () => {
