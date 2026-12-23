@@ -70,10 +70,11 @@ export function timelineProgressPrompt(mode: TimelineProgressMode): string {
   }
   if (mode === 'tool') {
     return [
-      'Task progress: your tasks are mirrored into the DSH Timeline tree as ids "claude-<task id>". In a tree that was made with timeline_tree the id is "claude-<list key>-<task id>"; take it from the Timeline plan in the runtime context.',
-      'After each step you finish, call mcp__dsh__timeline_tasks with { tasks: [{ id: "claude-<task id>", done: [stepsDone, stepsTotal], note: "<what changed>" }] }.',
+      'Task progress: your tasks are mirrored into the DSH Timeline tree. The id there is "claude-<task id>", or "claude-<list key>-<task id>" in a tree that the mirror did not start.',
+      'Before the first update of a task, take its id from mcp__dsh__timeline_read with { tree: "<tree id>", status: "unfinished", limit: 50 }.',
+      'After each step you finish, call mcp__dsh__timeline_tasks with { tree: "<tree id>", tasks: [{ id: "<id in the tree>", done: [stepsDone, stepsTotal], note: "<what changed>" }] }.',
       'When a task completes, also send details: one to three sentences with the outcome and evidence. Do not change status there; TaskUpdate owns status.',
-      'Pass tree: the id of the task\'s tree, from the Timeline plan in the runtime context (the tree titled with the task\'s metadata.tree, or "Claude 待办").',
+      'The tree id is in the Timeline plan in the runtime context (the tree titled with the task\'s metadata.tree, or "Claude 待办").',
       TASK_STRUCTURE_PROMPT,
     ].join('\n')
   }
