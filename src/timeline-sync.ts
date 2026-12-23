@@ -273,6 +273,14 @@ export function treePatches(
   return patches
 }
 
+/** Retired tasks of the tree that are the parent of a record. The Timeline
+ *  refuses a live task below a retired one, and a status for a task with live
+ *  children, so they come back in a write of their own, without children. */
+function retiredParents(records: readonly ClaudeTaskRecord[], tree: Pick<TreeSnapshot, 'tasks'>, mode: TimelineProgressMode, prefix: string): ReadonlySet<string> {
+  const parents = new Set(mode === 'status' ? [] : parentsOf(records, prefix).values())
+  return new Set(tree.tasks.filter(task => task.status === 'retired' && parents.has(task.id)).map(task => task.id))
+}
+
 /** Bring the trees of one Claude task list to its records. Each record goes
  *  to the tree named in its metadata.tree; a tree is started the first time
  *  one of its tasks appears, and a tree the user removed stays removed. */
@@ -335,8 +343,19 @@ export async function syncClaudeTree(
   const failures: string[] = []
   for (const { title, group, target } of work) {
     if (target?.removed === true) continue
+    // The tasks of a tree that no record names moved to another one. If that
+    // write failed, this tree is the only one that shows them.
+    if (group.length === 0 && failures.length > 0) continue
+    const prefix = target !== undefined && treeOwner(target) === undefined ? sharedPrefix(key) : OWN_PREFIX
     let tree: Pick<TreeSnapshot, 'id' | 'tasks'> | undefined = target
-    const patches = treePatches(group, tree, mode, target !== undefined && treeOwner(target) === undefined ? sharedPrefix(key) : OWN_PREFIX)
+    const back = target === undefined ? new Set<string>() : retiredParents(group, target, mode, prefix)
+    if (target !== undefined && back.size > 0) {
+      const alone = { parent: null, status: 'active' as const, note: STATUS_NOTE.active }
+      const restored = await call('timeline_tasks', { tree: target.id, tasks: [...back].map(id => ({ id, ...alone })) })
+      if (restored.isError) { failures.push(`timeline_tasks ${title}: ${restored.text}`); continue }
+      tree = { id: target.id, tasks: target.tasks.map(task => back.has(task.id) ? { ...task, ...alone } : task) }
+    }
+    const patches = treePatches(group, tree, mode, prefix)
     if (patches.length === 0) continue
     // One tree that fails does not hold the others back.
     if (tree === undefined) {

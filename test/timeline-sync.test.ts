@@ -359,6 +359,60 @@ describe('trees and parents from task metadata', () => {
       ])
     })
 
+    it('shows each task live in one tree after every change of the mode', async () => {
+      const trees: { id: string; title: string; description?: string; tasks: Task[] }[] = [{ id: 'tree-plan', title: 'Plan', tasks: others }]
+      let writes = 0
+      // Refuses what the Timeline refuses (patchTasks of dsh-timeline).
+      const timeline = async (name: string, args: Record<string, unknown>) => {
+        writes += 1
+        if (name === 'timeline_tree') {
+          const id = `tree-${trees.length + 1}`
+          trees.push({ id, title: String(args.title), description: String(args.description), tasks: [] })
+          return { isError: false, text: JSON.stringify({ activeTree: id }) }
+        }
+        const refused = (text: string) => ({ isError: true, text })
+        const tree = trees.find(({ id }) => id === args.tree)!
+        const tasks = new Map(tree.tasks.map(task => [task.id, task]))
+        const patches = new Map((args.tasks as Task[]).map(patch => [patch.id, patch]))
+        for (const [id, patch] of patches) {
+          const before = tasks.get(id)
+          if (before?.status === 'retired' && patch.status === undefined) return refused(`Restoring ${String(id)} needs an explicit status`)
+          if (before !== undefined && ('status' in patch || 'parent' in patch) && !patch.note) return refused(`${String(id)} needs a note`)
+          tasks.set(id, { status: 'pending', parent: null, ...before, ...patch })
+        }
+        for (const task of tasks.values()) {
+          if (task.status === 'retired') continue
+          if (tasks.get(task.parent)?.status === 'retired') return refused('Retire the subtree or move its children')
+          const group = [...tasks.values()].some(child => child.parent === task.id && child.status !== 'retired')
+          if (group && patches.get(task.id)?.status !== undefined) return refused(`Group ${String(task.id)} derives its status`)
+        }
+        tree.tasks = [...tasks.values()]
+        return { isError: false, text: '{}' }
+      }
+      const records = [inPlan('Goal'), inPlan('Part', { id: '2', parent: '1' }), inPlan('Step', { id: '3', parent: '2' })]
+      const foreign = others.map(task => task.id)
+      for (const mode of ['metadata', 'tool', 'metadata', 'tool'] as const) {
+        const run = async () => syncClaudeTree(timeline, trees.map(tree => ({ type: 'plugin:timeline/tree', data: { tree } })), records, mode, KEY_SESSION)
+        await run()
+        const live = trees.map(tree => tree.tasks.filter(task => task.status !== 'retired').map(task => task.id))
+        expect(live).toEqual(mode === 'metadata'
+          ? [[...foreign, `${MINE}1`, `${MINE}2`, `${MINE}3`], ...(trees.length > 1 ? [[]] : [])]
+          : [foreign, ['claude-1', 'claude-2', 'claude-3']])
+        expect(trees[mode === 'metadata' ? 0 : 1]!.tasks.slice(-2).map(task => task.parent)).toEqual(mode === 'metadata' ? [`${MINE}1`, `${MINE}2`] : ['claude-1', 'claude-2'])
+        writes = 0
+        await run()
+        expect(writes).toBe(0)
+      }
+    })
+
+    it('keeps the tasks of the second tree while the write into this one fails', async () => {
+      const calls: unknown[] = []
+      const events = [plan(others), marked([{ id: 'claude-1', title: 'A', status: 'active' }])]
+      await expect(syncClaudeTree(async (_name, args) => { calls.push(args.tree); return { isError: true, text: 'At most 500 tasks per tree' } },
+        events, [inPlan('A', { status: 'in_progress' })], 'metadata', KEY_SESSION)).rejects.toThrow(/At most/)
+      expect(calls).toEqual(['tree-plan'])
+    })
+
     it('starts a tree when the user had removed that one before it held a task of this list', async () => {
       expect(await sync([plan(others), removed('tree-plan')], [inPlan('A')])).toEqual([
         ['timeline_tree', 'Plan'], ['timeline_tasks', 'tree-new-1', [{ id: 'claude-1', title: 'A', status: 'pending' }]],
