@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { readDefaultPermissionMode, readGlobalSettings, readPermissionSelector, readRenderMode, readSupervisorLimitOverrides, updateGlobalSettings } from '../src/global-settings.ts'
 import { isGlobalSettingsView } from '../src/client/ClaudeCodeSettings.tsx'
-import { awaySummaryOn } from '../src/live-settings.ts'
+import { awaySummaryOn, awaySummaryRoute } from '../src/live-settings.ts'
 
 const roots: string[] = []
 
@@ -256,6 +256,18 @@ describe('Claude Code global settings registry', () => {
     await updateGlobalSettings({ turnDuration: 'hidden' }, { paths })
     expect(JSON.parse(await readFile(paths.pluginSettingsFile, 'utf8'))).toEqual({ workingDock: 'shown' })
     await expect(updateGlobalSettings({ workingDock: 'off' }, { paths })).rejects.toThrow('Invalid value')
+  })
+
+  it('stores the recap model in the plugin document, the Claude subscription by default', async () => {
+    const paths = await fixture()
+    const initial = await readGlobalSettings({ paths })
+    expect(initial.settings.find(setting => setting.key === 'awaySummaryRoute')).toMatchObject({ kind: 'select', value: 'claude', defaultValue: 'claude', effect: 'immediate' })
+    expect(awaySummaryRoute(paths.pluginSettingsFile)).toBe('claude')
+    await updateGlobalSettings({ awaySummaryRoute: 'opencode-go' }, { paths })
+    expect(awaySummaryRoute(paths.pluginSettingsFile)).toBe('opencode-go')
+    await updateGlobalSettings({ awaySummaryRoute: 'claude' }, { paths })
+    expect(JSON.parse(await readFile(paths.pluginSettingsFile, 'utf8'))).toEqual({})
+    await expect(updateGlobalSettings({ awaySummaryRoute: 'other' }, { paths })).rejects.toThrow('Invalid value')
   })
 
   it('stores the away recap switch in the plugin document, on by default', async () => {

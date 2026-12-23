@@ -527,7 +527,7 @@ export function ClaudeCodeSettings({ t, pluginConfig }: ClaudeCodeSettingsInject
         effect={effectNode(setting.effect)}
         modified={modified}
         reset={setting.defaultValue === undefined ? undefined : { label: t('resetDefault'), onReset: () => { changeSetting(spec.key, setting.defaultValue!) } }}
-        note={styleOwned ? t('ownedByStyle') : blocked && spec.disabledWhen !== undefined ? t(spec.disabledWhen.note) : undefined}
+        note={styleOwned ? t('ownedByStyle') : blocked && spec.disabledWhen?.note !== undefined ? t(spec.disabledWhen.note) : undefined}
         sub={spec.parent !== undefined}
         disabled={blocked}
         controlKind={spec.control}

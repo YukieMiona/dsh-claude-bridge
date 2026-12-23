@@ -162,6 +162,11 @@ export function isClaudeLinkedRepositoriesMode(value: unknown): value is ClaudeL
   return typeof value === 'string' && (CLAUDE_LINKED_REPOSITORIES_MODES as readonly string[]).includes(value)
 }
 
+/** The route of the recap turn (away-summary.ts). The Claude subscription is the
+ *  default; `opencode-go` is tried first when it is chosen. */
+export const RECAP_ROUTE_CHOICES = ['claude', 'opencode-go'] as const
+export type RecapRouteChoice = (typeof RECAP_ROUTE_CHOICES)[number]
+
 /** DSH tools a Claude session may call (`mcp__dsh__<name>`) unless the plugin
  *  config names others; the Settings page offers one switch per tool. */
 export const DEFAULT_BRIDGED_DSH_TOOLS: readonly string[] = [

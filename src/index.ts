@@ -50,7 +50,7 @@ import { registerClaudeClientDiagnosticsRoute } from './client-diagnostics-route
 import { registerClaudeRewindRoute } from './rewind-routes.ts'
 import { registerClaudeRecapRoute } from './away-summary-routes.ts'
 import { summarizeAway } from './away-summary.ts'
-import { awaySummaryOn } from './live-settings.ts'
+import { awaySummaryOn, awaySummaryRoute } from './live-settings.ts'
 import { registerClaudeBackgroundTaskRoute } from './background-task-routes.ts'
 import { registerClaudePermissionModeRoute } from './permission-mode-routes.ts'
 import { claudePermissionMode, type ClaudePermissionModeView, type ClaudePermissionSelector } from './permission-mode.ts'
@@ -929,7 +929,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         const agent = claudeAgent(sessionId)
         return agent === undefined ? undefined : pluginRecordWriter(agent.session)
       },
-      summarize: context => summarizeAway(supervisorConfig.executablePath, { context }),
+      summarize: context => summarizeAway(supervisorConfig.executablePath, { context, route: awaySummaryRoute() }),
     })
     registerPlanUsageRoute(webCtx, async fetchedAt => {
       const quotas = await readGatewayQuotas(fetchedAt)

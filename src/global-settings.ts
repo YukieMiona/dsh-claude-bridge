@@ -15,6 +15,7 @@ import {
   DEFAULT_CLAUDE_LINKED_REPOSITORIES_MODE,
   DEFAULT_CLAUDE_PROSE_MODE,
   DEFAULT_CLAUDE_RENDER_MODE,
+  RECAP_ROUTE_CHOICES,
   isClaudeLinkedRepositoriesMode,
   isClaudeProseMode,
   isClaudeRenderMode,
@@ -448,6 +449,26 @@ const AWAY_SUMMARY: SelectSettingDescriptor = {
   },
 }
 
+/** The model route that writes the recap (away-summary.ts). Read for each recap;
+ *  the default is not stored. */
+const AWAY_SUMMARY_ROUTE: SelectSettingDescriptor = {
+  key: 'awaySummaryRoute',
+  kind: 'select',
+  document: 'plugin',
+  effect: 'immediate',
+  async options() {
+    return RECAP_ROUTE_CHOICES.map(value => ({ value, label: value, source: 'built-in' as const }))
+  },
+  read(document) {
+    return document.awaySummaryRoute === 'opencode-go' ? 'opencode-go' : 'claude'
+  },
+  apply(document, value) {
+    if (value !== 'claude' && value !== 'opencode-go') throw new Error('Invalid value for global setting awaySummaryRoute')
+    if (value === 'claude') delete document.awaySummaryRoute
+    else document.awaySummaryRoute = value
+  },
+}
+
 /** How much of Claude's task list reaches the Timeline tree (timeline-sync.ts).
  *  "metadata" is the default. Read on each sync; the system prompt line it
  *  adds is fixed when a Claude process starts. */
@@ -688,7 +709,7 @@ const MODEL_PICKER: ListSettingDescriptor = {
   },
 }
 
-const DESCRIPTORS: readonly SettingDescriptor[] = [OUTPUT_STYLE, EFFORT_LEVEL, MODEL_PICKER, FALLBACK_MODEL, AUTO_COMPACT, PERMISSION_SELECTOR, PERMISSION_MODE, RENDERER, PROSE, LINKED_REPOSITORIES, TURN_DURATION, WORKING_DOCK, AWAY_SUMMARY, DSH_TOOL_CARDS, TIMELINE_PROGRESS, WORKTREE_BRANCH_PREFIX, MAX_PROCESSES, IDLE_TIMEOUT_MINUTES, QUOTA_ALERT, QUOTA_ALERT_SHORT, QUOTA_ALERT_LONG]
+const DESCRIPTORS: readonly SettingDescriptor[] = [OUTPUT_STYLE, EFFORT_LEVEL, MODEL_PICKER, FALLBACK_MODEL, AUTO_COMPACT, PERMISSION_SELECTOR, PERMISSION_MODE, RENDERER, PROSE, LINKED_REPOSITORIES, TURN_DURATION, WORKING_DOCK, AWAY_SUMMARY, AWAY_SUMMARY_ROUTE, DSH_TOOL_CARDS, TIMELINE_PROGRESS, WORKTREE_BRANCH_PREFIX, MAX_PROCESSES, IDLE_TIMEOUT_MINUTES, QUOTA_ALERT, QUOTA_ALERT_SHORT, QUOTA_ALERT_LONG]
 const DESCRIPTOR_BY_KEY = new Map(DESCRIPTORS.map(descriptor => [descriptor.key, descriptor]))
 let pendingWrite: Promise<unknown> = Promise.resolve()
 
