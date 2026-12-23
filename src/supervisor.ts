@@ -3820,6 +3820,7 @@ export class ClaudeSupervisor {
     result: Extract<NormalizedSdkMessage, { kind: 'result' }>,
   ): Promise<void> {
     if (!active.sawTextDelta && active.text.length === 0 && result.text !== undefined) {
+      this.#markFirstText(active, result.text)
       active.text = result.text
       active.transcriptText = result.text
       await this.#upsertTranscriptText(active)

@@ -1000,6 +1000,40 @@ describe('Claude supervisor', () => {
     }
   })
 
+  it('times the first text at a result that arrives while the turn goes on', async () => {
+    const transport = factory()
+    const { agent } = fakeAgent()
+    const runtime = supervisor(transport.create)
+    let now = 0
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => now)
+    const original = AsyncQueue.prototype.next
+    const stamps = new WeakMap<object, number>()
+    const reader = vi.spyOn(AsyncQueue.prototype, 'next').mockImplementation(async function (this: AsyncQueue<unknown>) {
+      const r = await original.call(this)
+      if (!r.done && r.value && typeof r.value === 'object') now = stamps.get(r.value) ?? now
+      return r
+    })
+    try {
+      const output = await runtime.runTurn({ agent, prompt: 'sample' })
+      const query = transport.queries[0]!
+      query.push(init())
+      for (const [ms, message] of [
+        [50, { ...result('so far'), queued_turn_count: 1 } as unknown as SDKMessage],
+        [100, result('the end')],
+      ] as const) {
+        stamps.set(message, ms)
+        query.push(message)
+      }
+      await collect(output)
+      const usage = (await projection(runtime)).activities.find(row => row.kind === 'usage')?.usage
+      expect(usage?.handoff?.firstTextMs).toBe(50)
+    } finally {
+      reader.mockRestore()
+      clock.mockRestore()
+      await runtime.dispose()
+    }
+  })
+
   it("times the main conversation's own output, leaving out tool runs and subagents", async () => {
     // The clock reads the time each frame carries at the moment the supervisor
     // takes it from the stream: deterministic, whatever the host's load.
