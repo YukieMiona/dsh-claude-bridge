@@ -391,7 +391,8 @@ fragment found on PullRequestConnection{nodes{
 
 /** The pull request `gh pr view <branch>` shows: an open one before a settled
  *  one, then the newest. A fork's branch of the same name is another branch,
- *  and a settled pull request says nothing about the default branch. */
+ *  and a settled pull request says nothing about the default branch. Only a
+ *  branch named like a number differs: gh reads that name as a pull request. */
 function branchPullRequest(connection: unknown, isDefaultBranch: boolean): RepositoryPullRequestStatus | undefined {
   const nodes = record(connection)?.nodes
   if (!Array.isArray(nodes)) return undefined
@@ -441,12 +442,12 @@ async function diffKey(root: string, base: string, status: CommandResult): Promi
 interface PullRequestRound {
   readonly branches: ReadonlySet<string>
   readonly answers: Promise<ReadonlyMap<string, RepositoryPullRequestStatus>>
-  /** Unset while the query runs. */
-  settledAt?: number
+  readonly sentAt: number
+  running: boolean
 }
 
 interface PullRequestLookup {
-  /** When each branch was last asked for. */
+  /** When each branch was last asked for, the ones of the last queries at the end. */
   readonly askedAt: Map<string, number>
   round?: PullRequestRound
 }
@@ -477,7 +478,7 @@ export class RepositoryStatusService {
   readonly #worktrees = new Map<string, { expiresAt: number; value: Promise<readonly string[]> }>()
   /** By repository, so that its checkouts share one query. */
   readonly #pullRequests = new Map<string, PullRequestLookup>()
-  readonly #diffs = new Map<string, { expiresAt: number; key: string; value: RepositoryDiffStatus }>()
+  readonly #diffs = new Map<string, { expiresAt: number; root: string; key: string; value: RepositoryDiffStatus }>()
   #gitExecutable?: Promise<string>
   #ghExecutable?: Promise<string | undefined>
   readonly #roots = new Map<string, Promise<string | undefined>>()
@@ -569,7 +570,8 @@ export class RepositoryStatusService {
     this.#cache.delete(cwd)
     this.#lastReady.delete(cwd)
     this.#settled.delete(cwd)
-    this.#diffs.delete(cwd)
+    // An action names the root of the checkout; a session can sit in a folder below it.
+    for (const [key, diff] of this.#diffs) if (key === cwd || diff.root === cwd) this.#diffs.delete(key)
     // A query sent before the action must not answer for the state after it.
     this.#pullRequests.clear()
     // An action through a clone can be on a pull request read by number (a
@@ -689,7 +691,8 @@ export class RepositoryStatusService {
       const gitDir = bounded(gitDirValue ?? '')
       const commonDir = bounded(commonDirValue ?? '')
       if (root.length === 0 || gitDir.length === 0 || commonDir.length === 0) return { status: 'unavailable', cwd: safeCwd }
-      const statusResult = await run(this.#runtime, git, ['status', '--porcelain=v2', '--branch', '--untracked-files=normal'], cwd, GIT_TIMEOUT_MS)
+      // From the root: git names the paths relative to the folder it runs in, and diffKey reads those files.
+      const statusResult = await run(this.#runtime, git, ['status', '--porcelain=v2', '--branch', '--untracked-files=normal'], root, GIT_TIMEOUT_MS)
       if (statusResult.exitCode !== 0) return { status: 'unavailable', cwd: safeCwd }
       const status = parseGitStatus(statusResult.stdout)
       const operation = await detectRepositoryOperation(gitDir)
@@ -766,7 +769,7 @@ export class RepositoryStatusService {
     // truncated for what the checkout holds comes out the same again.
     const cutShort = signal?.aborted === true || Date.now() - startedAt >= GIT_TIMEOUT_MS
     if (key === undefined || value === undefined || (value.truncated && cutShort)) this.#diffs.delete(cwd)
-    else this.#diffs.set(cwd, { expiresAt: Date.now() + DIFF_REUSE_MS, key, value })
+    else this.#diffs.set(cwd, { expiresAt: Date.now() + DIFF_REUSE_MS, root, key, value })
     return value
   }
 
@@ -820,9 +823,9 @@ export class RepositoryStatusService {
   /** The pull request of one branch, for an inspection begun at `since`.
    *
    *  A sweep inspects every checkout of a repository at the same time, so
-   *  their branches share a query: one that answered after the inspection
-   *  began is current enough for it. A branch the running query does not
-   *  cover waits for the next one, with every other branch that came late. */
+   *  their branches share a query: one that was sent after the inspection
+   *  began is current for it. A branch that came too late for the running
+   *  query waits for the next one, with every other branch that came late. */
   async #pullRequest(cwd: string, repository: string, branch: string, since: number): Promise<RepositoryPullRequestStatus | undefined> {
     const gh = await this.#gh()
     if (gh === undefined) return undefined
@@ -831,9 +834,8 @@ export class RepositoryStatusService {
     lookup.askedAt.set(branch, Date.now())
     for (;;) {
       const round = lookup.round
-      const running = round !== undefined && round.settledAt === undefined
-      if (round?.branches.has(branch) === true && (running || (round.settledAt ?? 0) >= since)) return (await round.answers).get(branch)
-      if (running) await round.answers
+      if (round !== undefined && round.branches.has(branch) && round.sentAt >= since) return (await round.answers).get(branch)
+      if (round?.running === true) await round.answers
       else lookup.round = this.#pullRequestRound(cwd, gh, repository, branch, lookup.askedAt)
     }
   }
@@ -841,12 +843,19 @@ export class RepositoryStatusService {
   #pullRequestRound(cwd: string, gh: string, repository: string, branch: string, askedAt: Map<string, number>): PullRequestRound {
     for (const [name, at] of askedAt) if (Date.now() - at > BRANCH_INTEREST_MS) askedAt.delete(name)
     const branches = [...new Set([branch, ...askedAt.keys()])].slice(0, MAX_BRANCHES_PER_QUERY)
+    // The next query starts with the branches that this one leaves out.
+    for (const name of branches) {
+      const at = askedAt.get(name)
+      if (at !== undefined && askedAt.delete(name)) askedAt.set(name, at)
+    }
     const round: PullRequestRound = {
+      sentAt: Date.now(),
+      running: true,
       branches: new Set(branches),
       answers: this.#branchPullRequests(cwd, gh, repository, branches)
         .catch((): ReadonlyMap<string, RepositoryPullRequestStatus> => new Map())
         .then(answers => {
-          round.settledAt = Date.now()
+          round.running = false
           return answers
         }),
     }

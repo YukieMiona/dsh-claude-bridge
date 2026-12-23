@@ -183,6 +183,57 @@ describe('pull requests of a sweep', () => {
     expect(after.get('two')?.pullRequest).toMatchObject({ number: 2, state: 'open' })
   })
 
+  it('does not take the answer of a query that was sent before the inspection', async () => {
+    const repo = await world(['one'])
+    const path = String(repo.checkouts.get('one'))
+    repo.pulls.set('one', [{ number: 1, state: 'OPEN' }])
+    let release = (): void => undefined
+    repo.network.gate = new Promise(resolve => { release = resolve })
+    const early = repo.service.inspect(path)
+    while ((await repo.count(async () => { await new Promise(resolve => { setTimeout(resolve, 100) }) })).gh === 0);
+    repo.pulls.set('one', [{ number: 1, state: 'MERGED', mergedAt: '2026-01-02T03:04:05Z' }])
+    const late = repo.service.inspect(path)
+    release()
+    expect((await early).pullRequest?.state).toBe('open')
+    expect((await late).pullRequest?.state).toBe('merged')
+  })
+
+  it('covers more branches than one query holds with a second query', async () => {
+    const paths = Array.from({ length: 90 }, (_, index) => `/checkouts/b${index}`)
+    let queries = 0
+    const spawn = (spec: SubprocessSpawnSpec): SubprocessHandle => {
+      const [executable = '', command = ''] = spec.argv
+      const cwd = String(spec.cwd)
+      const answers: Record<string, string> = {
+        'rev-parse': `${cwd}\n${cwd}/.git\n${cwd}/.git\n`,
+        status: `# branch.head ${cwd.slice('/checkouts/'.length)}\n`,
+        remote: 'https://github.com/owner/repo.git\n',
+        api: JSON.stringify({ data: { repository: {} } }),
+      }
+      if (executable === 'gh') queries += 1
+      const stdout = answers[command]
+      return {
+        collected: {
+          stdout: { readFrom: () => ({ text: stdout ?? '', nextOffset: 0, lossy: false }) },
+          stderr: { readFrom: () => ({ text: '', nextOffset: 0, lossy: false }) },
+        },
+        done: new Promise(resolve => { setTimeout(() => { resolve({ exitCode: stdout === undefined ? 1 : 0, signal: null }) }, executable === 'gh' ? 50 : 0) }),
+        terminate: () => undefined,
+        waitForExit: async () => true,
+      } as unknown as SubprocessHandle
+    }
+    const service = new RepositoryStatusService({ spawn, resolveExecutable: async (name: string) => name }, 0)
+    const sweep = async (): Promise<number> => {
+      queries = 0
+      await Promise.all(paths.map(async path => service.inspect(path)))
+      return queries
+    }
+    // The first sweep can send its first query before the other branches are known.
+    expect(await sweep()).toBeLessThanOrEqual(3)
+    expect(await sweep()).toBe(2)
+    expect(await sweep()).toBe(2)
+  })
+
   it('does not show the state from before an action that ran during a query', async () => {
     const repo = await world(['one'])
     const path = String(repo.checkouts.get('one'))
@@ -271,5 +322,27 @@ describe('diff of a checkout that changed', () => {
       expect(diff, name).not.toEqual(previous)
       previous = diff
     }
+  })
+
+  it('shows every change to a session in a folder below the root', async () => {
+    const repo = await world(['one'])
+    const path = String(repo.checkouts.get('one'))
+    const folder = join(path, 'folder')
+    await mkdir(folder)
+    await writeFile(join(folder, 'c.txt'), 'c\n')
+    repo.git(path, 'add', '.')
+    repo.git(path, 'commit', '-qm', 'folder')
+    for (const line of ['first edit', 'second edit', 'third edit']) {
+      await appendFile(join(path, 'b.txt'), `${line}\n`)
+      await appendFile(join(folder, 'c.txt'), `${line} below\n`)
+      const { diff } = await repo.service.inspect(folder)
+      expect(diff?.patch).toContain(`+${line}\n`)
+      expect(diff?.patch).toContain(`+${line} below\n`)
+    }
+    const { diff } = await repo.count(async () => { await repo.service.inspect(folder) })
+    expect(diff).toBe(0)
+    // An action through the panel names the root of the checkout.
+    repo.service.invalidate(path)
+    expect((await repo.count(async () => { await repo.service.inspect(folder) })).diff).toBeGreaterThan(0)
   })
 })
