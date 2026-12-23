@@ -235,6 +235,33 @@ rewind, and side queries read it regardless of who paints the transcript.
 
 ### 3.5 Plugin-owned sidecar
 
+Small sessions keep one version 1 JSON file. For long sessions, version 2 separates stable activity from the mutable head.
+The `.json` head holds recent activity, metadata and a SHA-256 digest. A session-specific `.history` file holds the stable rows.
+
+The writer publishes the history first, then atomically replaces the head. A late edit moves its row back into the head.
+The reader checks the digest, combines both sets of rows and validates the complete projection before returning it.
+A missing or damaged history is an error. The reader never substitutes a partial transcript or a legacy copy.
+
+Back up and restore the entire directory with writers idle. Do not copy only the `.json` files.
+
+Older builds reject version 2. The npm package does not contain the exporter.
+To downgrade, check out the source at the installed version and run `pnpm install`.
+Then run `node --experimental-strip-types scripts/export-sidecars-v1.mts <sessions directory> <new destination>` with a Node release that supports this flag.
+The exporter leaves the source untouched. An interrupted export leaves a `.partial` directory.
+
+Stop every Host. Move `$DSH_HOME/plugins/dsh-claude/sessions` aside, move the export to that path, then start the older build.
+
+Hosts of several DSH profiles can share one sessions directory. A `.lock` file per session serializes their writers.
+A write that finds the head or history changed since this Host last read or wrote it is rejected. The next write reloads the session.
+A change of timestamps without a change of bytes is not a conflict.
+
+A lock is stale when its process no longer exists on the same machine, or when it is older than 10 minutes. The next writer replaces a stale lock.
+A writer deletes a stale lock only while it holds the `.lock.break` file, and it reads the lock again first. It never moves or deletes a fresh lock.
+A process crash or a failed write can leave an unused history file. The writer alternates between two slots.
+Only the head selects the current slot.
+
+Atomic replacement protects against process interruption. It does not guarantee recovery after power loss.
+
 DSH session logs contain only DSH-supported event types. The plugin must not mutate `KNOWN_SESSION_EVENT_TYPES` or append `claude-code/*` events: Desktop validates persisted vocabulary before plugin activation, so runtime registration cannot make custom events cold-load compatible.
 
 The canonical plugin state is a schema-versioned JSON sidecar keyed by the DSH session id under `$DSH_HOME/plugins/dsh-claude/sessions`. It stores the Claude resume binding, ordered activity records, and latest task snapshot. Writes are serialized per session and published with same-directory atomic rename; the directory is mode `0700` and documents are mode `0600`. Revisions increase monotonically, activities are capped, and every read is strictly validated. Streaming assistant prose is additionally held in an in-memory overlay that notifies live projection subscribers synchronously and coalesces its disk persistence within a short trailing window; segment close and turn settlement force a durable flush, so a hard Host crash can lose at most the trailing sub-second of visible prose and never a Claude outcome.
