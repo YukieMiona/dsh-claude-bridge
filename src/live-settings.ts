@@ -7,6 +7,7 @@ import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
+import type { RecapRouteChoice } from './constants.ts'
 import { DEFAULT_TIMELINE_PROGRESS, isTimelineProgressMode, type TimelineProgressMode } from './timeline-sync.ts'
 
 export function pluginSettingsFile(): string {
@@ -44,6 +45,11 @@ export function dshToolCardsOn(file = pluginSettingsFile()): boolean {
 /** Whether a return to a session after 5 minutes away writes a recap (default on). */
 export function awaySummaryOn(file = pluginSettingsFile()): boolean {
   return readSettings(file).awaySummary !== 'off'
+}
+
+/** The route that writes the recap (default: the Claude subscription). */
+export function awaySummaryRoute(file = pluginSettingsFile()): RecapRouteChoice {
+  return readSettings(file).awaySummaryRoute === 'opencode-go' ? 'opencode-go' : 'claude'
 }
 
 /** How much of Claude's task list goes into the Timeline tree. */
