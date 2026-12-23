@@ -492,9 +492,11 @@ interface SupervisorEntry {
   processRank: number
   /** The concrete model the newest system/init named. */
   reportedModel: string | undefined
-  /** The model whose context window this process has reported, or is asked for now. */
+  /** The model whose context window this process has reported. */
   windowLearnedFor: string | undefined
-  /** Another turn on that model ended while the answer was awaited. */
+  /** The window is asked for now. */
+  windowAsked: boolean
+  /** Another turn ended meanwhile. */
   windowWantedAgain: boolean
   thinkingMode: ClaudeThinkingMode | undefined
   permissionMode: PermissionMode
@@ -1107,28 +1109,28 @@ export class ClaudeSupervisor {
    *
    *  Best-effort — a failure keeps what is known (with nothing known, the meter
    *  stays hidden) and the next completed turn tries again. Not awaited by the
-   *  pump: the next turn's messages must not wait for the answer. */
+   *  pump: the next turn's messages must not wait for the answer. A turn that
+   *  ends during a question has its own after the answer, if it still needs one. */
   async #learnContextWindow(entry: SupervisorEntry): Promise<void> {
-    const model = entry.reportedModel ?? entry.model
-    if (entry.windowLearnedFor === model) {
+    if (entry.windowAsked) {
       entry.windowWantedAgain = true
       return
     }
-    entry.windowLearnedFor = model
+    const model = entry.reportedModel ?? entry.model
+    if (entry.windowLearnedFor === model) return
+    entry.windowAsked = true
     entry.windowWantedAgain = false
-    let learned = false
     try {
       const usage = await withTimeout(
         entry.query.getContextUsage(),
         CLAUDE_METADATA_TIMEOUT_MS,
         'Claude context window probe',
       )
-      learned = this.#recordContextWindow(entry, usage)
+      if (this.#recordContextWindow(entry, usage)) entry.windowLearnedFor = model
     } catch {
       // Intentionally silent: this is opportunistic chrome, never turn-critical.
     }
-    if (learned || entry.windowLearnedFor !== model) return
-    entry.windowLearnedFor = undefined
+    entry.windowAsked = false
     if (entry.windowWantedAgain) await this.#learnContextWindow(entry)
   }
 
@@ -2661,6 +2663,7 @@ export class ClaudeSupervisor {
       processRank: this.#processRank(attachKeeper),
       reportedModel: undefined,
       windowLearnedFor: undefined,
+      windowAsked: false,
       windowWantedAgain: false,
       thinkingMode,
       permissionMode,
