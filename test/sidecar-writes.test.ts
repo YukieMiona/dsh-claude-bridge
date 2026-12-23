@@ -1,5 +1,6 @@
+import { spawnSync } from 'node:child_process'
 import { mkdtemp, readFile, readdir, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { ClaudeSidecarRepository, parseClaudeSidecar } from '../src/sidecar.ts'
@@ -8,7 +9,19 @@ import { exportSidecars } from '../scripts/export-sidecars-v1.mts'
 const probe = vi.hoisted(() => ({
   bytes: 0, historyWrites: 0, failTarget: '', failHistory: false,
   beforeHistoryRead: undefined as (() => Promise<void>) | undefined,
+  beforeHeadRead: undefined as (() => Promise<void>) | undefined,
+  beforeRename: undefined as ((to: string) => Promise<void> | void) | undefined,
+  // Run after the code under test opened a session lock, or renamed or deleted one.
+  afterLockOpen: undefined as (() => Promise<void> | void) | undefined,
+  afterLockMove: undefined as (() => Promise<void> | void) | undefined,
 }))
+// Runs a hook once, before the code under test opens a sidecar head by either API.
+async function headReadHook(path: unknown) {
+  if (!String(path).endsWith('.json')) return
+  const once = probe.beforeHeadRead
+  probe.beforeHeadRead = undefined
+  await once?.()
+}
 vi.mock('node:fs/promises', async importOriginal => {
   const fs = await importOriginal<typeof import('node:fs/promises')>()
   return {
@@ -17,7 +30,14 @@ vi.mock('node:fs/promises', async importOriginal => {
       await fs.writeFile(...args)
       if (String(args[0]).endsWith('.tmp')) probe.bytes += (await fs.stat(String(args[0]))).size
     },
+    async open(...args: Parameters<typeof fs.open>) {
+      await headReadHook(args[0])
+      const handle = await fs.open(...args)
+      if (String(args[0]).endsWith('.lock')) await probe.afterLockOpen?.()
+      return handle
+    },
     async readFile(...args: Parameters<typeof fs.readFile>) {
+      await headReadHook(args[0])
       if (String(args[0]).endsWith('.history')) {
         const once = probe.beforeHistoryRead
         probe.beforeHistoryRead = undefined
@@ -26,12 +46,22 @@ vi.mock('node:fs/promises', async importOriginal => {
       return fs.readFile(...args)
     },
     async rename(...args: Parameters<typeof fs.rename>) {
+      await probe.beforeRename?.(String(args[1]))
       if (String(args[1]).endsWith('.history')) {
         if (probe.failHistory) throw new Error('history failure')
         probe.historyWrites++
       }
       if (args[1] === probe.failTarget) throw new Error('injected rename failure')
-      return fs.rename(...args)
+      await fs.rename(...args)
+      if (String(args[0]).endsWith('.lock')) await probe.afterLockMove?.()
+    },
+    async rm(...args: Parameters<typeof fs.rm>) {
+      await fs.rm(...args)
+      if (String(args[0]).endsWith('.lock')) await probe.afterLockMove?.()
+    },
+    async unlink(...args: Parameters<typeof fs.unlink>) {
+      await fs.unlink(...args)
+      if (String(args[0]).endsWith('.lock')) await probe.afterLockMove?.()
     },
   }
 })
@@ -58,6 +88,10 @@ afterEach(async () => {
   probe.failTarget = ''
   probe.failHistory = false
   probe.beforeHistoryRead = undefined
+  probe.beforeHeadRead = undefined
+  probe.beforeRename = undefined
+  probe.afterLockOpen = undefined
+  probe.afterLockMove = undefined
   for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true })
 })
 
@@ -122,11 +156,14 @@ it('does not publish or notify if the new history succeeds but the head rename f
   const { store, open, root, head } = await seed(300)
   const before = await store.appendActivity(id, row(300))
   const files = await readdir(root)
+  const committed = await readFile(head, 'utf8')
   const listener = vi.fn()
   store.subscribe(id, listener)
   probe.failTarget = head
   await expect(store.appendActivity(id, row(2, 'changed'))).rejects.toThrow('injected rename failure')
-  expect(await readdir(root)).toEqual(files)
+  // The new slot stays unreferenced, because without proof of ownership it can be another writer's commit.
+  expect((await readdir(root)).filter(file => !files.includes(file)).map(file => file.endsWith('.history'))).toEqual([true])
+  expect(await readFile(head, 'utf8')).toBe(committed)
   expect(listener).not.toHaveBeenCalled()
   expect(await open().read(id)).toEqual(before)
   probe.failTarget = ''
@@ -134,6 +171,10 @@ it('does not publish or notify if the new history succeeds but the head rename f
   const saved = await open().read(id)
   expect(saved.revision).toBe(before.revision + 1)
   expect(saved.activities[2]?.text).toBe(row(2).text)
+  // A late edit rotates the history into the unreferenced slot, so at most two slots exist.
+  await store.appendActivity(id, row(3, 'edited'))
+  expect((await readdir(root)).filter(file => file.endsWith('.history'))).toHaveLength(1)
+  expect((await open().read(id)).activities[3]?.text).toBe('edited')
 })
 
 it('rejects missing, corrupt or misdirected history instead of loading a partial session', async () => {
@@ -243,8 +284,11 @@ it('does not overwrite a rewind from another repository with a stale cached gene
   const stale = open()
   await stale.read(id)
   await store.writeRewind(id, { ranges: [], anchors: [], snapshots: [] }, 1)
-  await expect(stale.appendActivity(id, row(301))).rejects.toThrow()
+  await expect(stale.appendActivity(id, row(301))).rejects.toThrow('changed outside')
   expect((await open().read(id)).activities).toEqual([])
+  // The rejection drops the stale cache, so the next write applies to the rewound session.
+  expect((await stale.appendActivity(id, row(301))).activities.map(item => item.ordinal)).toEqual([301])
+  expect((await open().read(id)).activities.map(item => item.ordinal)).toEqual([301])
 })
 
 it('reopens the head when the previous generation retires during a cold read', async () => {
@@ -287,3 +331,204 @@ it('amortizes multibyte text and repeated late edits across history rotations', 
   expect(writes).toBeLessThan(5)
   expect((await open().read(id)).activities[5]?.text).toBe(large + '2')
 }, 30_000)
+
+const ordinals = (projection: { activities: readonly { ordinal: number }[] }) => projection.activities.map(item => item.ordinal)
+const lockFiles = async (root: string) => (await readdir(root)).filter(file => !file.endsWith('.json') && !file.endsWith('.history'))
+
+it('serializes the writers of two Hosts and rejects the stale one instead of losing an acknowledged row', async () => {
+  const { root, head, open } = await seed(1)
+  const first = open()
+  await first.read(id)
+  vi.resetModules()
+  const { ClaudeSidecarRepository: OtherHost } = await import('../src/sidecar.ts')
+  const second = new OtherHost({ root })
+  await second.read(id)
+  let racing: Promise<unknown> | undefined
+  probe.beforeRename = async to => {
+    if (to !== head || racing !== undefined) return
+    racing = second.appendActivity(id, row(2, 'second'))
+    // Without a lock the second Host commits here, and the first rename then overwrites its row.
+    await Promise.race([racing.catch(() => undefined), new Promise(resolve => setTimeout(resolve, 250))])
+  }
+  expect(ordinals(await first.appendActivity(id, row(1, 'first')))).toEqual([0, 1])
+  probe.beforeRename = undefined
+  await expect(racing).rejects.toThrow('changed outside')
+  expect(ordinals(await open().read(id))).toEqual([0, 1])
+  expect(ordinals(await second.appendActivity(id, row(2, 'second')))).toEqual([0, 1, 2])
+  expect(ordinals(await open().read(id))).toEqual([0, 1, 2])
+  expect(await lockFiles(root)).toEqual([])
+})
+
+it('waits for a live lock holder, then refuses to write without changing the head', async () => {
+  const { root, head } = await seed(1)
+  const store = new ClaudeSidecarRepository({ root, lockTimeoutMs: 50 })
+  const committed = await readFile(head, 'utf8')
+  await writeFile(`${head}.lock`, `${hostname()}\n${process.pid}\nholder\n`)
+  await expect(store.appendActivity(id, row(1))).rejects.toThrow(`held by process ${process.pid}`)
+  expect(await readFile(head, 'utf8')).toBe(committed)
+  await rm(`${head}.lock`)
+  expect(ordinals(await store.appendActivity(id, row(1)))).toEqual([0, 1])
+  expect(await lockFiles(root)).toEqual([])
+})
+
+it('replaces a lock whose process exited, an unwritten lock after a pause and any lock after ten minutes', async () => {
+  const { root, head } = await seed(1)
+  const store = new ClaudeSidecarRepository({ root, lockTimeoutMs: 50 })
+  const lock = `${head}.lock`
+  const exited = spawnSync(process.execPath, ['-e', '']).pid
+  await writeFile(lock, `${hostname()}\n${exited}\nexited\n`)
+  expect(ordinals(await store.appendActivity(id, row(1)))).toEqual([0, 1])
+  await writeFile(lock, '')
+  await expect(store.appendActivity(id, row(2))).rejects.toThrow('held by process ?')
+  const pause = new Date(Date.now() - 60_000)
+  await utimes(lock, pause, pause)
+  expect(ordinals(await store.appendActivity(id, row(2)))).toEqual([0, 1, 2])
+  await writeFile(lock, `${hostname()}\n${process.pid}\nstopped\n`)
+  const old = new Date(Date.now() - 11 * 60_000)
+  await utimes(lock, old, old)
+  expect(ordinals(await store.appendActivity(id, row(3)))).toEqual([0, 1, 2, 3])
+  expect(await lockFiles(root)).toEqual([])
+})
+
+function gate() {
+  let open!: () => void
+  const shut = new Promise<void>(resolve => { open = resolve })
+  return { shut, open }
+}
+
+// A writer that read a stale lock can resume after another writer replaced that lock. If it moved
+// the fresh lock, the lock came back after its owner released it, or a third writer took the
+// free path and two writers published from the same head.
+it.each([['two writers', false], ['a third writer', true]])('never moves a fresh lock that replaced the stale lock a writer read (%s)', async (_, third) => {
+  const { root, head, open } = await seed(1)
+  const lock = `${head}.lock`
+  const exited = spawnSync(process.execPath, ['-e', '']).pid
+  await writeFile(lock, `${hostname()}\n${exited}\nexited\n`)
+  const host = async () => {
+    vi.resetModules()
+    const { ClaudeSidecarRepository: Host } = await import('../src/sidecar.ts')
+    const store = new Host({ root, lockTimeoutMs: 2_000 })
+    await store.read(id)
+    return store
+  }
+  const [b, c, d] = [await host(), await host(), await host()]
+  const bRead = gate(), bGo = gate()
+  probe.afterLockOpen = async () => {
+    probe.afterLockOpen = undefined
+    bRead.open()
+    await bGo.shut
+  }
+  const writes = [b.appendActivity(id, row(1, 'b'))]
+  // b holds the stale lock bytes it opened.
+  await bRead.shut
+  const cAtHead = gate(), cGo = gate()
+  probe.beforeRename = async to => {
+    if (to !== head) return
+    probe.beforeRename = undefined
+    cAtHead.open()
+    await cGo.shut
+  }
+  writes.push(c.appendActivity(id, row(2, 'c')))
+  // c replaced the stale lock with its own and passed its lock check.
+  await cAtHead.shut
+  const bOn = gate(), bRestore = gate()
+  probe.afterLockMove = async () => {
+    probe.afterLockMove = undefined
+    bOn.open()
+    await bRestore.shut
+  }
+  probe.afterLockOpen = () => {
+    probe.afterLockOpen = undefined
+    bOn.open()
+  }
+  bGo.open()
+  // b moved the lock path, or opened the lock again.
+  await bOn.shut
+  probe.afterLockOpen = undefined
+  probe.afterLockMove = undefined
+  const dGo = gate()
+  if (third) {
+    const dOn = gate()
+    probe.afterLockOpen = () => {
+      probe.afterLockOpen = undefined
+      dOn.open()
+    }
+    probe.beforeRename = async to => {
+      if (to !== head) return
+      probe.beforeRename = undefined
+      dOn.open()
+      await dGo.shut
+    }
+    writes.push(d.appendActivity(id, row(3, 'd')))
+    // d waits for the lock, or it took the free path and reached its commit.
+    await dOn.shut
+    probe.afterLockOpen = undefined
+  }
+  cGo.open()
+  expect(ordinals(await writes[1]!)).toEqual([0, 2])
+  bRestore.open()
+  dGo.open()
+  const results = await Promise.allSettled(writes)
+  const acknowledged = results.flatMap((result, index) => result.status === 'fulfilled' ? [index + 1] : [])
+  const saved = await open().read(id)
+  expect(ordinals(saved)).toEqual([0, ...acknowledged])
+  expect(saved.revision).toBe(20 + acknowledged.length)
+  expect(await lockFiles(root)).toEqual([])
+  expect(ordinals(await open().appendActivity(id, row(4)))).toEqual([0, ...acknowledged, 4])
+}, 15_000)
+
+it('waits while a live writer holds the break lock and clears a break lock whose writer exited', async () => {
+  const { root, head, store } = await seed(1)
+  const lock = `${head}.lock`
+  const exited = spawnSync(process.execPath, ['-e', '']).pid
+  await writeFile(lock, `${hostname()}\n${exited}\nexited\n`)
+  await writeFile(`${lock}.break`, `${hostname()}\n${process.pid}\nbreaking\n`)
+  const waiting = new ClaudeSidecarRepository({ root, lockTimeoutMs: 50 })
+  await expect(waiting.appendActivity(id, row(1))).rejects.toThrow(`held by process ${exited}`)
+  await writeFile(`${lock}.break`, `${hostname()}\n${exited}\ndied\n`)
+  expect(ordinals(await store.appendActivity(id, row(1)))).toEqual([0, 1])
+  expect(await lockFiles(root)).toEqual([])
+})
+
+it('does not publish after another writer took over its lock', async () => {
+  const { store, root, head } = await seed(300)
+  const committed = await readFile(head, 'utf8')
+  const thief = `${hostname()}\n${process.pid}\nthief\n`
+  probe.beforeRename = async to => {
+    if (!to.endsWith('.history')) return
+    probe.beforeRename = undefined
+    await writeFile(`${head}.lock`, thief)
+  }
+  await expect(store.appendActivity(id, row(300))).rejects.toThrow('took the sidecar lock')
+  expect(await readFile(head, 'utf8')).toBe(committed)
+  expect(await readFile(`${head}.lock`, 'utf8')).toBe(thief)
+  expect(await readdir(root)).toContain(name)
+})
+
+it('keeps writing after a touch that leaves the head and history bytes unchanged', async () => {
+  const { store, root, head, open } = await seed(300)
+  await store.appendActivity(id, row(300))
+  const history = join(root, (await readdir(root)).find(file => file.endsWith('.history'))!)
+  const later = new Date(Date.now() + 5_000)
+  await utimes(head, later, later)
+  await utimes(history, later, later)
+  await store.appendActivity(id, row(301))
+  await store.writeBinding(id, { claudeSessionId: 'claude-session', cwd: '/work' })
+  await store.appendActivity(id, row(302))
+  const saved = await open().read(id)
+  expect(saved.activities).toHaveLength(303)
+  expect(saved.binding?.claudeSessionId).toBe('claude-session')
+})
+
+it('stores the generation of the head bytes that a read returned', async () => {
+  const { store, open } = await seed(1)
+  await store.read(id)
+  const reader = open()
+  probe.beforeHeadRead = async () => {
+    await store.appendActivity(id, row(1))
+  }
+  const seen = await reader.read(id)
+  expect(seen.revision).toBe(21)
+  expect(ordinals(seen)).toEqual([0, 1])
+  expect((await reader.appendActivity(id, row(2))).revision).toBe(22)
+})

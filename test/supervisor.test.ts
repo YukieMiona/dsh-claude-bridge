@@ -980,6 +980,26 @@ describe('Claude supervisor', () => {
     }
   })
 
+  it.each([
+    ['success', result('only from the result')],
+    ['failure', { ...result('only from the result'), subtype: 'error_during_execution', is_error: true, errors: ['API Error: 500'] } as unknown as SDKMessage],
+  ])('records the first text time of a reply that only the result carries (%s)', async (_case, last) => {
+    const transport = factory()
+    const { agent } = fakeAgent()
+    const runtime = supervisor(transport.create)
+    try {
+      const output = await runtime.runTurn({ agent, prompt: 'sample' })
+      const query = transport.queries[0]!
+      query.push(init())
+      query.push(last)
+      await collect(output).catch(() => undefined)
+      const usage = (await projection(runtime)).activities.find(row => row.kind === 'usage')?.usage
+      expect(usage?.handoff?.firstTextMs).toEqual(expect.any(Number))
+    } finally {
+      await runtime.dispose()
+    }
+  })
+
   it("times the main conversation's own output, leaving out tool runs and subagents", async () => {
     // The clock reads the time each frame carries at the moment the supervisor
     // takes it from the stream: deterministic, whatever the host's load.
