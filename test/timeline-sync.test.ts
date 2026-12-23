@@ -270,6 +270,19 @@ describe('trees and parents from task metadata', () => {
     ])
   })
 
+  it.each([
+    ['stays below a live task', 'active', [{ id: 'claude-1', status: 'pending', note: 'Claude Code: pending' }]],
+    ['leaves a retired task, which stays retired,', 'retired', [{ id: 'claude-1', parent: null, status: 'pending', note: 'Claude Code: pending' }]],
+  ] as const)('%s that someone else wrote when it comes back in status mode', async (_case, status, tasks) => {
+    const calls: [string, Record<string, unknown>][] = []
+    const tree = { id: 'tree-1', title: CLAUDE_TODO_TREE_TITLE, description: treeDescription(listKey(KEY_SESSION)), tasks: [
+      { id: 'o1', title: 'Read the map', status },
+      { id: 'claude-1', title: 'A', status: 'retired', parent: 'o1' },
+    ] }
+    await syncClaudeTree(ok(calls), [{ type: 'plugin:timeline/tree', data: { tree } }], [{ id: '1', subject: 'A', status: 'pending' }], 'status', KEY_SESSION)
+    expect(calls).toEqual([['timeline_tasks', { tree: 'tree-1', tasks }]])
+  })
+
   it('brings a retired group back before its steps in status mode too', async () => {
     const calls: [string, Record<string, unknown>][] = []
     const tree = { id: 'tree-1', title: CLAUDE_TODO_TREE_TITLE, description: treeDescription(listKey(KEY_SESSION)), tasks: [

@@ -155,15 +155,16 @@ function parentsOf(records: readonly ClaudeTaskRecord[], prefix: string): Readon
 }
 
 /** The tree parent of each record after a write. Status mode copies no
- *  structure, so there it is the one that a richer mode left in the tree,
- *  except a task of this list that is no longer in it. */
+ *  structure, so there it is the one in the tree: another record, or a live
+ *  task that someone else wrote. */
 function parentsAfter(records: readonly ClaudeTaskRecord[], tree: Pick<TreeSnapshot, 'tasks'> | undefined, mode: TimelineProgressMode, prefix: string): ReadonlyMap<string, string | null> {
   if (mode !== 'status') return parentsOf(records, prefix)
-  const known = new Map((tree?.tasks ?? []).map(task => [task.id, task.parent ?? null]))
+  const known = new Map((tree?.tasks ?? []).map(task => [task.id, task]))
   const listed = new Set(records.map(record => `${prefix}${record.id}`))
+  const stays = (parent: string): boolean => listed.has(parent) || (!parent.startsWith(prefix) && known.get(parent)?.status !== 'retired')
   return new Map(records.map(record => {
-    const parent = known.get(`${prefix}${record.id}`) ?? null
-    return [record.id, parent !== null && parent.startsWith(prefix) && !listed.has(parent) ? null : parent]
+    const parent = known.get(`${prefix}${record.id}`)?.parent ?? null
+    return [record.id, parent !== null && stays(parent) ? parent : null]
   }))
 }
 
