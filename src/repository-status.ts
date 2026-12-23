@@ -1,4 +1,4 @@
-import { readFile, stat } from 'node:fs/promises'
+import { lstat, readFile, stat } from 'node:fs/promises'
 import { isAbsolute, join, resolve, sep } from 'node:path'
 import type { SubprocessHandle, SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import { diffFuncnameArgs } from './diff-funcname.ts'
@@ -14,6 +14,8 @@ const MAX_FILE_PATCH_BYTES = 64 * 1024
 const MAX_FILE_BYTES = 8 * 1024 * 1024
 export const MAX_FILE_LINES_PER_REQUEST = 500
 const MAX_UNTRACKED_DIFFS = 50
+/** The checks of every pull request in one query; a cut answer is no answer. */
+const MAX_PULL_REQUESTS_BYTES = 8 * 1024 * 1024
 const GIT_TIMEOUT_MS = 5_000
 const GH_TIMEOUT_MS = 8_000
 const CACHE_TTL_MS = 5_000
@@ -21,6 +23,13 @@ const PULL_REQUEST_TTL_FACTOR = 12
 /** How long a linked checkout whose pull request is merged is believed without asking again. */
 export const SETTLED_CHECKOUT_TTL_MS = 10 * 60_000
 const WORKTREE_LIST_TTL_MS = 30_000
+/** How long a branch nobody asks for any more stays in its repository's query. */
+const BRANCH_INTEREST_MS = 60_000
+/** GitHub refuses a query that can touch too many nodes; one this size stays far below. */
+const MAX_BRANCHES_PER_QUERY = 50
+/** How long an unchanged checkout keeps its diff. Bounds what the key cannot
+ *  see: a git setting, or an edit made and undone while the diff was read. */
+const DIFF_REUSE_MS = 60_000
 
 /** The paths out of `git worktree list --porcelain`; bare and prunable entries have no checkout to show. */
 export function parseWorktreeList(output: string): readonly string[] {
@@ -360,6 +369,88 @@ export function parsePullRequest(value: unknown): RepositoryPullRequestStatus | 
   }
 }
 
+/** One query for the pull requests of `count` branches, `$b0`, `$b1`, ... in
+ *  the aliases of the same names. Thirty per branch is what `gh pr view` reads. */
+function pullRequestsQuery(count: number): string {
+  const branches = Array.from({ length: count }, (_, index) => `b${index}`)
+  return `query($owner:String!,$name:String!,${branches.map(name => `$${name}:String!`).join(',')}){
+  repository(owner:$owner,name:$name){
+    defaultBranchRef{name}
+    ${branches.map(name => `${name}:pullRequests(headRefName:$${name},first:30,orderBy:{field:CREATED_AT,direction:DESC}){...found}`).join('\n    ')}
+  }
+}
+fragment found on PullRequestConnection{nodes{
+  number title url state isDraft reviewDecision mergeStateStatus mergedAt createdAt baseRefName headRefName isCrossRepository
+  author{__typename login}
+  statusCheckRollup{state contexts(first:100){pageInfo{hasNextPage} nodes{
+    ...on StatusContext{state}
+    ...on CheckRun{status conclusion}
+  }}}
+}}`
+}
+
+/** The pull request `gh pr view <branch>` shows: an open one before a settled
+ *  one, then the newest. A fork's branch of the same name is another branch,
+ *  and a settled pull request says nothing about the default branch. */
+function branchPullRequest(connection: unknown, isDefaultBranch: boolean): RepositoryPullRequestStatus | undefined {
+  const nodes = record(connection)?.nodes
+  if (!Array.isArray(nodes)) return undefined
+  const own = nodes.map(record).filter(node => node !== undefined && node.isCrossRepository !== true)
+  const node = own.find(item => item?.state === 'OPEN') ?? (isDefaultBranch ? undefined : own[0])
+  if (node === undefined) return undefined
+  const rollup = record(node.statusCheckRollup)
+  const contexts = record(rollup?.contexts)
+  const checks: unknown[] = Array.isArray(contexts?.nodes) ? contexts.nodes : []
+  const author = record(node.author)
+  return parsePullRequest({
+    ...node,
+    // gh names an app this way, so the author reads the same as before.
+    ...(author?.__typename === 'Bot' ? { author: { login: `app/${String(author.login)}` } } : {}),
+    // GitHub's own verdict stands in for the checks past the first page.
+    statusCheckRollup: record(contexts?.pageInfo)?.hasNextPage === true ? [...checks, { state: rollup?.state }] : checks,
+  })
+}
+
+/** By the kind of a `git status --porcelain=v2` entry: changed, renamed, unmerged, untracked. */
+const FIELDS_BEFORE_PATH: Readonly<Record<string, number>> = { 1: 8, 2: 9, u: 10, '?': 1 }
+
+/** Everything a checkout's diff against `base` depends on, or undefined when
+ *  that cannot be told cheaply. The status names HEAD, the index entries and
+ *  the changed paths, but not what the changed files hold: each one's inode
+ *  times stand for that. An untracked directory or a submodule hides changes
+ *  behind one entry, and a quoted path would have to be decoded first. */
+async function diffKey(root: string, base: string, status: CommandResult): Promise<string | undefined> {
+  if (status.lossy) return undefined
+  const parts = [base, status.stdout]
+  for (const line of status.stdout.split(/\r?\n/u)) {
+    if (line.length === 0 || line.startsWith('# ')) continue
+    const fieldsBeforePath = FIELDS_BEFORE_PATH[line.slice(0, 1)]
+    if (fieldsBeforePath === undefined) return undefined
+    const fields = line.split(' ')
+    if (fieldsBeforePath > 1 && fields[2] !== 'N...') return undefined
+    // A rename lists the new path, a tab, then the old one.
+    const path = fields.slice(fieldsBeforePath).join(' ').split('\t')[0] ?? ''
+    if (path.length === 0 || path.startsWith('"') || path.endsWith('/')) return undefined
+    const file = await lstat(join(root, path), { bigint: true }).catch(() => undefined)
+    parts.push(file === undefined ? 'absent' : `${file.ino}:${file.size}:${file.mtimeNs}:${file.ctimeNs}`)
+  }
+  return parts.join('\n')
+}
+
+/** One query to GitHub, and the branches it covers. */
+interface PullRequestRound {
+  readonly branches: ReadonlySet<string>
+  readonly answers: Promise<ReadonlyMap<string, RepositoryPullRequestStatus>>
+  /** Unset while the query runs. */
+  settledAt?: number
+}
+
+interface PullRequestLookup {
+  /** When each branch was last asked for. */
+  readonly askedAt: Map<string, number>
+  round?: PullRequestRound
+}
+
 export interface RepositoryFileLines {
   /** Requested 1-based inclusive slice of the working-tree file, clipped to its end. */
   readonly lines: readonly string[]
@@ -384,6 +475,9 @@ export class RepositoryStatusService {
   readonly #lastReady = new Map<string, RepositoryStatus>()
   readonly #settled = new Map<string, { expiresAt: number; value: RepositoryStatus }>()
   readonly #worktrees = new Map<string, { expiresAt: number; value: Promise<readonly string[]> }>()
+  /** By repository, so that its checkouts share one query. */
+  readonly #pullRequests = new Map<string, PullRequestLookup>()
+  readonly #diffs = new Map<string, { expiresAt: number; key: string; value: RepositoryDiffStatus }>()
   #gitExecutable?: Promise<string>
   #ghExecutable?: Promise<string | undefined>
   readonly #roots = new Map<string, Promise<string | undefined>>()
@@ -475,6 +569,9 @@ export class RepositoryStatusService {
     this.#cache.delete(cwd)
     this.#lastReady.delete(cwd)
     this.#settled.delete(cwd)
+    this.#diffs.delete(cwd)
+    // A query sent before the action must not answer for the state after it.
+    this.#pullRequests.clear()
     // An action through a clone can be on a pull request read by number (a
     // linked merge); which one is not recorded, and there are only a handful.
     for (const key of this.#cache.keys()) if (key.startsWith('gh:')) this.#cache.delete(key)
@@ -519,6 +616,8 @@ export class RepositoryStatusService {
     this.#lastReady.clear()
     this.#settled.clear()
     this.#worktrees.clear()
+    this.#pullRequests.clear()
+    this.#diffs.clear()
   }
 
   #stabilize(cwd: string, next: RepositoryStatus): RepositoryStatus {
@@ -573,6 +672,7 @@ export class RepositoryStatusService {
 
   async #inspect(cwd: string, signal?: AbortSignal): Promise<RepositoryStatus> {
     const safeCwd = bounded(cwd)
+    const startedAt = Date.now()
     let git: string
     try {
       git = await this.#git()
@@ -601,14 +701,14 @@ export class RepositoryStatusService {
       const remote = remoteResult.exitCode === 0 ? parseGitHubRemote(remoteResult.stdout) : undefined
       const pullRequest = branch === undefined || remote === undefined
         ? undefined
-        : await this.#pullRequest(cwd, remote, branch)
+        : await this.#pullRequest(cwd, remote, branch, startedAt)
       // Without a pull request the branch is measured against origin's
       // default branch (refs/remotes/origin/HEAD), so committed work stays
       // visible before it is pushed; a checkout without that ref falls back
       // to the working tree alone.
       const diffBase = await this.#mergeBase(cwd, git, pullRequest?.baseBranch ?? 'HEAD') ?? 'HEAD'
       const diff = status.dirty || diffBase !== 'HEAD'
-        ? await this.#diff(cwd, git, diffBase, signal)
+        ? await this.#reusedDiff(cwd, git, root, diffBase, statusResult, signal)
         : { additions: 0, deletions: 0, files: 0, truncated: false }
       const baseBehind = pullRequest?.state === 'open' && pullRequest.baseBranch !== undefined
         ? await this.#baseBehind(cwd, git, pullRequest.baseBranch)
@@ -651,6 +751,23 @@ export class RepositoryStatusService {
     } catch {
       return undefined
     }
+  }
+
+  /** The diff of the last inspection while the checkout has not changed. It
+   *  is by far the most expensive read here, and most sweeps find the same. */
+  async #reusedDiff(cwd: string, git: string, root: string, base: string, status: CommandResult, signal?: AbortSignal): Promise<RepositoryDiffStatus | undefined> {
+    // Taken before the diff: an edit in between makes the next key differ.
+    const key = await diffKey(root, base, status)
+    const known = this.#diffs.get(cwd)
+    if (key !== undefined && known?.key === key && known.expiresAt > Date.now()) return known.value
+    const startedAt = Date.now()
+    const value = await this.#diff(cwd, git, base, signal)
+    // A diff cut short by the clock is worth another try; one that is
+    // truncated for what the checkout holds comes out the same again.
+    const cutShort = signal?.aborted === true || Date.now() - startedAt >= GIT_TIMEOUT_MS
+    if (key === undefined || value === undefined || (value.truncated && cutShort)) this.#diffs.delete(cwd)
+    else this.#diffs.set(cwd, { expiresAt: Date.now() + DIFF_REUSE_MS, key, value })
+    return value
   }
 
   async #diff(cwd: string, git: string, base: string, signal?: AbortSignal): Promise<RepositoryDiffStatus | undefined> {
@@ -700,19 +817,58 @@ export class RepositoryStatusService {
     return { additions, files: paths.length, patch, truncated }
   }
 
-  async #pullRequest(cwd: string, repository: string, branch: string): Promise<RepositoryPullRequestStatus | undefined> {
+  /** The pull request of one branch, for an inspection begun at `since`.
+   *
+   *  A sweep inspects every checkout of a repository at the same time, so
+   *  their branches share a query: one that answered after the inspection
+   *  began is current enough for it. A branch the running query does not
+   *  cover waits for the next one, with every other branch that came late. */
+  async #pullRequest(cwd: string, repository: string, branch: string, since: number): Promise<RepositoryPullRequestStatus | undefined> {
     const gh = await this.#gh()
     if (gh === undefined) return undefined
-    try {
-      const result = await run(this.#runtime, gh, [
-        'pr', 'view', branch,
-        '--repo', repository,
-        '--json', PULL_REQUEST_FIELDS,
-      ], cwd, GH_TIMEOUT_MS)
-      if (result.exitCode !== 0) return undefined
-      return parsePullRequest(JSON.parse(result.stdout))
-    } catch {
-      return undefined
+    let lookup = this.#pullRequests.get(repository)
+    if (lookup === undefined) this.#pullRequests.set(repository, lookup = { askedAt: new Map() })
+    lookup.askedAt.set(branch, Date.now())
+    for (;;) {
+      const round = lookup.round
+      const running = round !== undefined && round.settledAt === undefined
+      if (round?.branches.has(branch) === true && (running || (round.settledAt ?? 0) >= since)) return (await round.answers).get(branch)
+      if (running) await round.answers
+      else lookup.round = this.#pullRequestRound(cwd, gh, repository, branch, lookup.askedAt)
     }
+  }
+
+  #pullRequestRound(cwd: string, gh: string, repository: string, branch: string, askedAt: Map<string, number>): PullRequestRound {
+    for (const [name, at] of askedAt) if (Date.now() - at > BRANCH_INTEREST_MS) askedAt.delete(name)
+    const branches = [...new Set([branch, ...askedAt.keys()])].slice(0, MAX_BRANCHES_PER_QUERY)
+    const round: PullRequestRound = {
+      branches: new Set(branches),
+      answers: this.#branchPullRequests(cwd, gh, repository, branches)
+        .catch((): ReadonlyMap<string, RepositoryPullRequestStatus> => new Map())
+        .then(answers => {
+          round.settledAt = Date.now()
+          return answers
+        }),
+    }
+    return round
+  }
+
+  async #branchPullRequests(cwd: string, gh: string, repository: string, branches: readonly string[]): Promise<ReadonlyMap<string, RepositoryPullRequestStatus>> {
+    const [owner, name] = repository.split('/')
+    const result = await run(this.#runtime, gh, [
+      'api', 'graphql',
+      '-f', `owner=${owner}`, '-f', `name=${name}`,
+      ...branches.flatMap((branch, index) => ['-f', `b${index}=${branch}`]),
+      '-f', `query=${pullRequestsQuery(branches.length)}`,
+    ], cwd, GH_TIMEOUT_MS, MAX_PULL_REQUESTS_BYTES)
+    const found = new Map<string, RepositoryPullRequestStatus>()
+    if (result.exitCode !== 0) return found
+    const answer = record(record(record(JSON.parse(result.stdout))?.data)?.repository)
+    const defaultBranch = record(answer?.defaultBranchRef)?.name
+    for (const [index, branch] of branches.entries()) {
+      const pullRequest = branchPullRequest(answer?.[`b${index}`], branch === defaultBranch)
+      if (pullRequest !== undefined) found.set(branch, pullRequest)
+    }
+    return found
   }
 }

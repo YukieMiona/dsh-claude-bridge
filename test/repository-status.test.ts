@@ -40,6 +40,12 @@ function runtime(results: Array<{ stdout: string; exitCode?: number; lossy?: boo
   return { spawn, resolveExecutable }
 }
 
+/** GitHub's answer to a query for one branch with this one pull request. */
+function branchAnswer({ checks = [], ...pullRequest }: Record<string, unknown> & { checks?: readonly unknown[] }): { stdout: string } {
+  const statusCheckRollup = { contexts: { pageInfo: { hasNextPage: false }, nodes: checks } }
+  return { stdout: JSON.stringify({ data: { repository: { defaultBranchRef: { name: 'master' }, b0: { nodes: [{ ...pullRequest, statusCheckRollup }] } } } }) }
+}
+
 describe('repository status parsing', () => {
   it('parses branches, detached heads, and tracked or untracked changes', () => {
     expect(parseGitStatus('# branch.head feature/status\n1 .M N... file.ts\n')).toEqual({
@@ -133,7 +139,7 @@ describe('repository status service', () => {
       { stdout: 'C:/repo\nC:/repo/.git/worktrees/status\nC:/repo/.git\n' },
       { stdout: '# branch.head feature/status\n' },
       { stdout: 'git@github.com:owner/repo.git\n' },
-      { stdout: JSON.stringify({
+      branchAnswer({
         number: 12,
         title: 'Repository status',
         url: 'https://github.com/owner/repo/pull/12',
@@ -141,11 +147,11 @@ describe('repository status service', () => {
         isDraft: false,
         reviewDecision: 'REVIEW_REQUIRED',
         mergeStateStatus: 'BLOCKED',
-        statusCheckRollup: [{ status: 'IN_PROGRESS' }],
+        checks: [{ status: 'IN_PROGRESS' }],
         author: { login: 'norman-else' },
         createdAt: '2026-08-21T13:00:00Z',
         baseRefName: 'master',
-      }) },
+      }),
       { stdout: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n' },
       { stdout: '2\t1\tsrc/file.ts\n' },
       { stdout: 'diff --git a/src/file.ts b/src/file.ts\n@@ -1 +1 @@\n-old\n+new\n+more\n' },
@@ -196,8 +202,7 @@ describe('repository status service', () => {
       '/bin/git', 'status', '--porcelain=v2', '--branch', '--untracked-files=normal',
     ])
     expect(fake.spawn.mock.calls[3]?.[0].argv).toEqual([
-      '/bin/gh', 'pr', 'view', 'feature/status', '--repo', 'owner/repo', '--json',
-      'number,title,url,state,isDraft,reviewDecision,mergeStateStatus,mergedAt,statusCheckRollup,author,createdAt,baseRefName,headRefName,additions,deletions,changedFiles',
+      '/bin/gh', 'api', 'graphql', '-f', 'owner=owner', '-f', 'name=repo', '-f', 'b0=feature/status', '-f', expect.stringMatching(/^query=/u),
     ])
     expect(fake.spawn.mock.calls[4]?.[0].argv).toEqual(['/bin/git', 'merge-base', 'HEAD', 'refs/remotes/origin/master'])
     expect(fake.spawn.mock.calls[5]?.[0].argv).toEqual(['/bin/git', 'diff', '--no-ext-diff', '--numstat', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '--'])
@@ -220,16 +225,16 @@ describe('repository status service', () => {
       { stdout: '/repo\n/repo/.git\n/repo/.git\n' },
       { stdout: '# branch.head feature/status\n' },
       { stdout: 'https://github.com/owner/repo.git\n' },
-      { stdout: JSON.stringify({
+      branchAnswer({
         number: 12,
         title: 'Repository status',
         url: 'https://github.com/owner/repo/pull/12',
         state: 'OPEN',
         isDraft: false,
         reviewDecision: 'APPROVED',
-        statusCheckRollup: [{ status: 'COMPLETED', conclusion: 'SUCCESS' }],
+        checks: [{ status: 'COMPLETED', conclusion: 'SUCCESS' }],
         baseRefName: 'master',
-      }) },
+      }),
       { stdout: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n' },
       { stdout: '2\t1\tsrc/file.ts\n' },
       { stdout: 'diff --git a/src/file.ts b/src/file.ts\n@@ -1 +1 @@\n-old\n+new\n' },
@@ -394,13 +399,13 @@ describe('in-progress operations', () => {
       { stdout: `/repo\n${gitDir}\n${gitDir}\n` },
       { stdout: '# branch.head (detached)\nu UU N... 100644 100644 100644 100644 1 2 3 src/a.ts\n' },
       { stdout: 'git@github.com:owner/repo.git\n' },
-      { stdout: JSON.stringify({
+      branchAnswer({
         number: 12,
         title: 'Repository status',
         url: 'https://github.com/owner/repo/pull/12',
         state: 'OPEN',
         baseRefName: 'master',
-      }) },
+      }),
       { stdout: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n' },
       { stdout: '' },
       { stdout: '' },
@@ -417,7 +422,7 @@ describe('in-progress operations', () => {
       conflicts: ['src/a.ts'],
       pullRequest: { number: 12, baseBranch: 'master' },
     })
-    expect(fake.spawn.mock.calls[3]?.[0].argv).toContain('feature/status')
+    expect(fake.spawn.mock.calls[3]?.[0].argv).toContain('b0=feature/status')
   })
 })
 
