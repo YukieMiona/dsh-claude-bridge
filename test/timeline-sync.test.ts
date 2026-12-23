@@ -250,6 +250,29 @@ describe('trees and parents from task metadata', () => {
     expect(treePatches([{ id: '1', subject: 'Goal', status: 'completed' }], before, 'status')).toEqual([])
   })
 
+  it('sends no status in status mode to a group that a richer mode made', () => {
+    const before = { tasks: [
+      { id: 'claude-1', title: 'Goal', status: 'active' as const },
+      { id: 'claude-2', title: 'Step', status: 'active' as const, parent: 'claude-1' },
+    ] }
+    expect(treePatches([{ id: '1', subject: 'Goal', status: 'completed' }, { id: '2', subject: 'Step', status: 'completed' }], before, 'status'))
+      .toEqual([{ id: 'claude-2', status: 'done', note: 'Claude Code: completed' }])
+  })
+
+  it('brings a retired group back before its steps in status mode too', async () => {
+    const calls: [string, Record<string, unknown>][] = []
+    const tree = { id: 'tree-1', title: CLAUDE_TODO_TREE_TITLE, description: treeDescription(listKey(KEY_SESSION)), tasks: [
+      { id: 'claude-1', title: 'Goal', status: 'retired' },
+      { id: 'claude-2', title: 'Step', status: 'retired', parent: 'claude-1', done: [1, 3] },
+    ] }
+    await syncClaudeTree(ok(calls), [{ type: 'plugin:timeline/tree', data: { tree } }],
+      [{ id: '1', subject: 'Goal', status: 'pending' }, { id: '2', subject: 'Step', status: 'pending', parent: '1' }], 'status', KEY_SESSION)
+    expect(calls.map(([, args]) => args.tasks)).toEqual([
+      [{ id: 'claude-1', parent: null, status: 'active', note: 'Claude Code: in progress' }],
+      [{ id: 'claude-2', status: 'active', note: 'Claude Code: in progress' }],
+    ])
+  })
+
   it('keeps the legacy tree after a rename or a deleted task', async () => {
     const calls: [string, Record<string, unknown>][] = []
     const legacy = treeEvent([

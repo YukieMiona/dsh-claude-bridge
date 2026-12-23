@@ -154,6 +154,14 @@ function parentsOf(records: readonly ClaudeTaskRecord[], prefix: string): Readon
   return result
 }
 
+/** The tree parent of each record after a write. Status mode sends no
+ *  structure, so there it is the one that a richer mode left in the tree. */
+function parentsAfter(records: readonly ClaudeTaskRecord[], tree: Pick<TreeSnapshot, 'tasks'> | undefined, mode: TimelineProgressMode, prefix: string): ReadonlyMap<string, string | null> {
+  if (mode !== 'status') return parentsOf(records, prefix)
+  const known = new Map((tree?.tasks ?? []).map(task => [task.id, task.parent ?? null]))
+  return new Map(records.map(record => [record.id, known.get(`${prefix}${record.id}`) ?? null]))
+}
+
 /** Records in an order where each parent comes before its children. */
 function parentsFirst(records: readonly ClaudeTaskRecord[], parents: ReadonlyMap<string, string | null>, prefix: string): ClaudeTaskRecord[] {
   const byTreeId = new Map(records.map(record => [`${prefix}${record.id}`, record]))
@@ -188,8 +196,7 @@ export function treePatches(
   const listed = new Set<string>()
   const rich = mode !== 'status'
   const withMetadata = mode === 'metadata'
-  // Structure is part of the richer modes; status mode stays a flat list.
-  const parents = rich ? parentsOf(records, prefix) : new Map<string, string | null>()
+  const parents = parentsAfter(records, tree, mode, prefix)
   // A task with children is a group: the Timeline derives its status and
   // progress and refuses the whole batch when a patch sets them.
   // The Timeline counts every live child in the tree, also finished ones that
@@ -279,7 +286,7 @@ export function treePatches(
  *  refuses a live task below a retired one, and a status for a task with live
  *  children, so they come back in a write of their own, without children. */
 function retiredParents(records: readonly ClaudeTaskRecord[], tree: Pick<TreeSnapshot, 'tasks'>, mode: TimelineProgressMode, prefix: string): ReadonlySet<string> {
-  const parents = new Set(mode === 'status' ? [] : parentsOf(records, prefix).values())
+  const parents = new Set(parentsAfter(records, tree, mode, prefix).values())
   return new Set(tree.tasks.filter(task => task.status === 'retired' && parents.has(task.id)).map(task => task.id))
 }
 
