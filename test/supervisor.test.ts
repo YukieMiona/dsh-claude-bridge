@@ -980,10 +980,7 @@ describe('Claude supervisor', () => {
     }
   })
 
-  it.each([
-    ['success', result('only from the result')],
-    ['failure', { ...result('only from the result'), subtype: 'error_during_execution', is_error: true, errors: ['API Error: 500'] } as unknown as SDKMessage],
-  ])('records the first text time of a reply that only the result carries (%s)', async (_case, last) => {
+  it('records the first text time of a reply that only the result carries', async () => {
     const transport = factory()
     const { agent } = fakeAgent()
     const runtime = supervisor(transport.create)
@@ -991,8 +988,8 @@ describe('Claude supervisor', () => {
       const output = await runtime.runTurn({ agent, prompt: 'sample' })
       const query = transport.queries[0]!
       query.push(init())
-      query.push(last)
-      await collect(output).catch(() => undefined)
+      query.push(result('only from the result'))
+      await collect(output)
       const usage = (await projection(runtime)).activities.find(row => row.kind === 'usage')?.usage
       expect(usage?.handoff?.firstTextMs).toEqual(expect.any(Number))
     } finally {

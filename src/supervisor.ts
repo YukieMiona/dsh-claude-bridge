@@ -3963,8 +3963,6 @@ export class ClaudeSupervisor {
         summary: unmatchedDenials.map(denial => denial.toolName).join(', '),
       })
     }
-    // Text that only the result carries is emitted below, on a failure after the usage row.
-    if (!active.sawTextDelta && active.text.length === 0) this.#markFirstText(active, result.text ?? '')
     if (!result.success) {
       await this.#recordTurnUsage(entry, active, result)
       if (!active.sawTextDelta && active.text.length === 0 && result.text !== undefined) {
@@ -3992,6 +3990,7 @@ export class ClaudeSupervisor {
       active.output.fail(new Error(message))
     } else {
       if (!active.sawTextDelta && active.text.length === 0 && result.text !== undefined) {
+        this.#markFirstText(active, result.text)
         active.text = result.text
         active.transcriptText = result.text
         await this.#upsertTranscriptText(active)
