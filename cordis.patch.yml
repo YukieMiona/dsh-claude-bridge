@@ -24,7 +24,8 @@
           # model, so the panel's agent team shows it and the work can go to
           # cheaper models. Children use the standard or
           # PTC preset: a child in this preset with a non-Claude model would
-          # have no file tools.
+          # have no file tools. The bridge picks `claude` itself for a child
+          # on a Claude route, and does not offer it as a choice.
           - id: tool-subagent-control
             name: '@deepseek-ai/dsh-tool-subagent-control'
             config:
@@ -37,6 +38,6 @@
               modelSelection: true
               modelDiscovery: true
               agentPreset: standard
-              allowedAgentPresets: [standard, ptc]
+              allowedAgentPresets: [standard, ptc, claude]
     - id: llm-claude
       name: '@norman-else/dsh-claude'

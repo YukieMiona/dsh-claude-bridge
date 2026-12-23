@@ -21,14 +21,57 @@ export const DSH_TOOL_BRIDGE_SERVER = 'dsh'
  *  could end on a progress line, and its findings did not reach the lead. */
 export const SUBAGENT_REPORT_RULE = 'Your last message must be the full report itself. Do not end on a progress line.'
 
-/** The arguments sent to the DSH tool: a subagent brief gets the report rule
- *  once, so no caller can leave it out. */
-export function bridgedArguments(name: string, args: Record<string, unknown>): Record<string, unknown> {
-  if (name !== 'subagent' || typeof args.prompt !== 'string' || args.prompt.includes(SUBAGENT_REPORT_RULE)) return args
-  return { ...args, prompt: `${args.prompt.trimEnd()}\n\n${SUBAGENT_REPORT_RULE}` }
+/** The arguments sent to the DSH tool. A subagent brief gets the report rule
+ *  once, so no caller can leave it out. A child on a Claude route gets the
+ *  claude preset unless the caller names one: the adapter refuses that route in
+ *  every other preset, and DSH's own default is `standard`.
+ *
+ *  `inheritedProvider` gives the provider of a child whose call names none.
+ *  DSH reads an empty string as no provider. */
+export function bridgedArguments(name: string, args: Record<string, unknown>, inheritedProvider: () => string | undefined = () => undefined): Record<string, unknown> {
+  if (name !== 'subagent') return args
+  const out = { ...args }
+  if (typeof out.prompt === 'string' && !out.prompt.includes(SUBAGENT_REPORT_RULE)) {
+    out.prompt = `${out.prompt.trimEnd()}\n\n${SUBAGENT_REPORT_RULE}`
+  }
+  if (out.agent_preset === undefined) {
+    const provider = out.provider === undefined || out.provider === '' ? inheritedProvider() : out.provider
+    if (isClaudeProvider(provider)) out.agent_preset = CLAUDE_CODE_PRESET_ID
+  }
+  return out
 }
 
-import { DEFAULT_BRIDGED_DSH_TOOLS } from './constants.ts'
+/** The provider DSH gives a child whose call names none: the default child
+ *  route of the Host settings, else the parent's current route. */
+function inheritedChildProvider(parent: Agent): string | undefined {
+  const settings = parent.ctx.get('subagentModelSelection') as { defaultRoute?(): { provider: string } | undefined } | undefined
+  // A Host without agent.model (0.1.7) reads the route of the last request, else the one the agent was created with.
+  const { model } = parent as { model?: Agent['model'] }
+  const current = model === undefined ? parent.session.requestHeader()?.config ?? parent.options : model.current()
+  return (settings?.defaultRoute?.() ?? current)?.provider
+}
+
+/** The parameters Claude sees. The bundle patch allows the claude preset so
+ *  that {@link bridgedArguments} can choose it. It is not offered as a choice:
+ *  it has no DSH file tools, so a child on another model could not work in it. */
+function bridgedParameters(name: string, parameters: unknown): unknown {
+  const schema = parameters as { properties?: Record<string, { enum?: unknown; description?: string }> } | undefined
+  const preset = schema?.properties?.agent_preset
+  if (name !== 'subagent' || !Array.isArray(preset?.enum)) return parameters
+  return {
+    ...schema,
+    properties: {
+      ...schema?.properties,
+      agent_preset: {
+        ...preset,
+        enum: preset.enum.filter(id => id !== CLAUDE_CODE_PRESET_ID),
+        description: `${preset.description ?? ''} Omit it for a child on provider \`${CLAUDE_CODE_PROVIDER}\` or \`${CLAUDE_CODE_PROVIDER_PREFIX}*\`, named or inherited: that child runs in the ${CLAUDE_CODE_PRESET_ID} preset.`.trimStart(),
+      },
+    },
+  }
+}
+
+import { CLAUDE_CODE_PRESET_ID, CLAUDE_CODE_PROVIDER, CLAUDE_CODE_PROVIDER_PREFIX, DEFAULT_BRIDGED_DSH_TOOLS, isClaudeProvider } from './constants.ts'
 
 /** The model-facing fields of one Host tool, as either listing API returns them. */
 export interface DshToolSchema {
@@ -149,7 +192,7 @@ export function bridgedDshTools(
   }
   return matched
     .flatMap(schema => {
-      const shape = inputShape(schema.parameters)
+      const shape = inputShape(bridgedParameters(schema.name, schema.parameters))
       if (shape === undefined) return []
       return [tool(schema.name, schema.description ?? schema.name, shape, async (args, extra) => {
         const owner = agent()
@@ -159,7 +202,7 @@ export function bridgedDshTools(
         const signal = (extra as { signal?: AbortSignal } | undefined)?.signal ?? new AbortController().signal
         const id = randomUUID() as ToolCallId
         const batch = await registry.execute({
-          calls: [{ type: 'tool-call', id, name: schema.name, arguments: JSON.stringify(bridgedArguments(schema.name, args)) }],
+          calls: [{ type: 'tool-call', id, name: schema.name, arguments: JSON.stringify(bridgedArguments(schema.name, args, () => inheritedChildProvider(owner))) }],
           signal,
           agent: owner,
         })
