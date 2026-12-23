@@ -21,14 +21,41 @@ export const DSH_TOOL_BRIDGE_SERVER = 'dsh'
  *  could end on a progress line, and its findings did not reach the lead. */
 export const SUBAGENT_REPORT_RULE = 'Your last message must be the full report itself. Do not end on a progress line.'
 
-/** The arguments sent to the DSH tool: a subagent brief gets the report rule
- *  once, so no caller can leave it out. */
+/** The arguments sent to the DSH tool. A subagent brief gets the report rule
+ *  once, so no caller can leave it out. A child on a Claude route gets the
+ *  claude preset unless the caller names one: the adapter refuses that route in
+ *  every other preset, and DSH's own default is `standard`. */
 export function bridgedArguments(name: string, args: Record<string, unknown>): Record<string, unknown> {
-  if (name !== 'subagent' || typeof args.prompt !== 'string' || args.prompt.includes(SUBAGENT_REPORT_RULE)) return args
-  return { ...args, prompt: `${args.prompt.trimEnd()}\n\n${SUBAGENT_REPORT_RULE}` }
+  if (name !== 'subagent') return args
+  const out = { ...args }
+  if (typeof out.prompt === 'string' && !out.prompt.includes(SUBAGENT_REPORT_RULE)) {
+    out.prompt = `${out.prompt.trimEnd()}\n\n${SUBAGENT_REPORT_RULE}`
+  }
+  if (out.agent_preset === undefined && isClaudeProvider(out.provider)) out.agent_preset = CLAUDE_CODE_PRESET_ID
+  return out
 }
 
-import { DEFAULT_BRIDGED_DSH_TOOLS } from './constants.ts'
+/** The parameters Claude sees. The bundle patch allows the claude preset so
+ *  that {@link bridgedArguments} can choose it. It is not offered as a choice:
+ *  it has no DSH file tools, so a child on another model could not work in it. */
+function bridgedParameters(name: string, parameters: unknown): unknown {
+  const schema = parameters as { properties?: Record<string, { enum?: unknown; description?: string }> } | undefined
+  const preset = schema?.properties?.agent_preset
+  if (name !== 'subagent' || !Array.isArray(preset?.enum)) return parameters
+  return {
+    ...schema,
+    properties: {
+      ...schema?.properties,
+      agent_preset: {
+        ...preset,
+        enum: preset.enum.filter(id => id !== CLAUDE_CODE_PRESET_ID),
+        description: `${preset.description ?? ''} Omit it for provider \`${CLAUDE_CODE_PROVIDER}\` or \`${CLAUDE_CODE_PROVIDER_PREFIX}*\`: that child runs in the ${CLAUDE_CODE_PRESET_ID} preset.`.trimStart(),
+      },
+    },
+  }
+}
+
+import { CLAUDE_CODE_PRESET_ID, CLAUDE_CODE_PROVIDER, CLAUDE_CODE_PROVIDER_PREFIX, DEFAULT_BRIDGED_DSH_TOOLS, isClaudeProvider } from './constants.ts'
 
 /** The model-facing fields of one Host tool, as either listing API returns them. */
 export interface DshToolSchema {
@@ -149,7 +176,7 @@ export function bridgedDshTools(
   }
   return matched
     .flatMap(schema => {
-      const shape = inputShape(schema.parameters)
+      const shape = inputShape(bridgedParameters(schema.name, schema.parameters))
       if (shape === undefined) return []
       return [tool(schema.name, schema.description ?? schema.name, shape, async (args, extra) => {
         const owner = agent()
