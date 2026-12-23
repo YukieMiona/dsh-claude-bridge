@@ -290,4 +290,41 @@ describe('trees and parents from task metadata', () => {
       [{ id: '1', subject: 'A', status: 'completed' }, { id: '2', subject: 'B', status: 'pending' }], 'fields', KEY_SESSION)
     expect(calls).toEqual([['timeline_tasks', { tree: 'tree-1', tasks: [{ id: 'claude-2', title: 'B', status: 'pending' }] }]])
   })
+
+  describe('a tree made with timeline_tree that has the title of metadata.tree', () => {
+    const plan = (tasks: Record<string, unknown>[], id = 'tree-plan') => ({ type: 'plugin:timeline/tree', data: { tree: { id, title: 'Plan', tasks } } })
+    const step = { id: 'o1', title: 'Step of the plan', status: 'active' }
+    const targets = (calls: [string, Record<string, unknown>][]) => calls.map(([name, args]) => [name, args.title ?? args.tree])
+
+    it('takes the tasks, and its own tasks stay as they are', async () => {
+      const calls: [string, Record<string, unknown>][] = []
+      await syncClaudeTree(ok(calls), [plan([step])], [{ id: '1', subject: 'A', status: 'pending', tree: 'Plan' }], 'metadata', KEY_SESSION)
+      expect(targets(calls)).toEqual([['timeline_tasks', 'tree-plan']])
+      expect((calls[0]![1].tasks as { id: string }[]).map(task => task.id)).toEqual(['claude-1'])
+    })
+
+    it('keeps the tasks after the only one is renamed', async () => {
+      const calls: [string, Record<string, unknown>][] = []
+      const events = [plan([step, { id: 'claude-1', title: 'A', description: 'What to do', status: 'pending' }])]
+      await syncClaudeTree(ok(calls), events, [{ id: '1', subject: 'B', description: 'What to do', status: 'pending', tree: 'Plan' }], 'metadata', KEY_SESSION)
+      expect(targets(calls)).toEqual([['timeline_tasks', 'tree-plan']])
+    })
+
+    it.each([
+      ['holds the tasks of another list', [plan([step, { id: 'claude-1', title: 'Old', status: 'active' }])]],
+      ['holds only tasks that this list does not have', [plan([step, { id: 'claude-9', title: 'Old', status: 'active' }])]],
+      ['was removed', [plan([step]), { type: 'plugin:timeline/remove', data: { treeId: 'tree-plan' } }]],
+    ])('is left alone when it %s', async (_case, events) => {
+      const calls: [string, Record<string, unknown>][] = []
+      await syncClaudeTree(ok(calls), events, [{ id: '1', subject: 'A', status: 'pending', tree: 'Plan' }], 'metadata', KEY_SESSION)
+      expect(targets(calls)).toEqual([['timeline_tree', 'Plan'], ['timeline_tasks', 'tree-new-1']])
+    })
+
+    it('comes after a tree of this list with the same title', async () => {
+      const calls: [string, Record<string, unknown>][] = []
+      const marked = { type: 'plugin:timeline/tree', data: { tree: { id: 'tree-own', title: 'Plan', description: treeDescription(listKey(KEY_SESSION)), tasks: [] } } }
+      await syncClaudeTree(ok(calls), [marked, plan([step])], [{ id: '1', subject: 'A', status: 'pending', tree: 'Plan' }], 'metadata', KEY_SESSION)
+      expect(targets(calls)).toEqual([['timeline_tasks', 'tree-own']])
+    })
+  })
 })

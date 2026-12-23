@@ -10,7 +10,8 @@
  *  and its parent task in metadata.parent. Each Claude
  *  task list (one per Claude session id) owns its trees: the tree description
  *  carries the list key, because a new list numbers its tasks from 1 again
- *  and would otherwise overwrite the tasks of the last one. */
+ *  and would otherwise overwrite the tasks of the last one. A tree with that
+ *  title that carries no key (made with timeline_tree) takes the tasks too. */
 import type { ClaudeTaskRecord } from './claude-tasks.ts'
 
 export const CLAUDE_TODO_TREE_TITLE = 'Claude 待办'
@@ -285,18 +286,22 @@ export async function syncClaudeTree(
   // An unmarked default tree is this list's only when each of its Claude
   // tasks is the same task here (same id and title): a list started after it
   // numbers from 1 again and would overwrite its history.
-  const subjects = new Map(records.map(record => [`claude-${record.id}`, clip(record.subject, TITLE_MAX)]))
+  const listed = new Map(records.map(record => [`claude-${record.id}`, record]))
   // Ids gone from the list say nothing (deleted tasks), and a rename is one
   // mismatch: a new list differs on most ids it shares with the tree.
-  const sameList = (tree: TreeSnapshot): boolean => {
-    let same = 0
-    let other = 0
+  const compare = (tree: TreeSnapshot): { same: number; other: number } => {
+    const count = { same: 0, other: 0 }
     for (const task of tree.tasks) {
-      const subject = task.id.startsWith('claude-') ? subjects.get(task.id) : undefined
-      if (subject === undefined) continue
-      if (subject === task.title) same += 1
-      else other += 1
+      const record = listed.get(task.id)
+      if (record === undefined) continue
+      const same = clip(record.subject, TITLE_MAX) === task.title
+        || (record.description !== undefined && record.description !== '' && clip(record.description, DESCRIPTION_MAX) === task.description)
+      count[same ? 'same' : 'other'] += 1
     }
+    return count
+  }
+  const sameList = (tree: TreeSnapshot): boolean => {
+    const { same, other } = compare(tree)
     return same >= other
   }
   const own = new Map<string, TreeSnapshot & { removed: boolean }>()
@@ -305,6 +310,12 @@ export async function syncClaudeTree(
     if (owner === undefined) continue
     if (owner === key || (owner === null && (key === '' || sameList(tree)))) own.set(tree.title, tree)
   }
+  // A tree made with timeline_tree carries no key. When a record names its
+  // title, the record goes there: a second tree of that title would split one
+  // plan. Not when the tree holds the tasks of another list.
+  const unmarked = trees.filter(tree => !tree.removed && treeOwner(tree) === undefined && byTitle.has(tree.title) && !own.has(tree.title)
+    && (tree.tasks.every(task => !task.id.startsWith('claude-')) || (compare(tree).same > 0 && sameList(tree))))
+  for (const tree of unmarked) own.set(tree.title, tree)
   // Trees this list owns that no record names any more still get their
   // unfinished tasks retired.
   for (const title of own.keys()) if (!byTitle.has(title)) byTitle.set(title, [])
