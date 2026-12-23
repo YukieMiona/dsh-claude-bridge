@@ -9,6 +9,15 @@ describe('OpenCode Go route for side tasks', () => {
     expect(Object.keys(route!.env).filter(name => name === 'ANTHROPIC_API_KEY' || name.startsWith('CLAUDE_CODE_OAUTH'))).toEqual([])
   })
 
+  it('drops what another gateway or cloud provider of the Host needs', () => {
+    const route = goRoute('x', {
+      ANTHROPIC_AUTH_TOKEN: 'other', ANTHROPIC_CUSTOM_HEADERS: 'x-api-key: other', ANTHROPIC_BASE_URL: 'https://gateway.example', ANTHROPIC_FOUNDRY_API_KEY: 'cloud',
+      AWS_BEARER_TOKEN_BEDROCK: 'cloud', CLAUDE_CODE_USE_BEDROCK: '1', CLAUDE_CODE_USE_VERTEX: '1', HTTPS_PROXY: 'http://proxy.example', CLAUDE_GO_KEY_FILE: '/k',
+    }, () => 'k-1')
+    expect(Object.entries(route!.env).filter(([, value]) => /other|cloud|gateway\.example/u.test(String(value)) || value === '1')).toEqual([])
+    expect(route?.env).toMatchObject({ ANTHROPIC_AUTH_TOKEN: 'k-1', ANTHROPIC_BASE_URL: 'http://127.0.0.1:3425', HTTPS_PROXY: 'http://proxy.example' })
+  })
+
   it('is off when the key file is unset, cannot be read or is empty', () => {
     expect(goRoute('x', {}, () => 'k-1')).toBeUndefined()
     expect(goRoute('x', { CLAUDE_GO_KEY_FILE: '' }, () => 'k-1')).toBeUndefined()

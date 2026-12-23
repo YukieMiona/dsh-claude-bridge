@@ -90,8 +90,9 @@ export async function summarizeSessionTitle(
             tools: [],
             allowedTools: [],
             persistSession: false,
-            // Match conversation turns so the CLI can resolve settings-based authentication.
-            settingSources: ['user', 'project', 'local'],
+            // Match conversation turns so the CLI can resolve settings-based
+            // authentication. The Go route has its own, which settings would override.
+            settingSources: route === undefined ? ['user', 'project', 'local'] : [],
             maxTurns: 1,
             ...(route === undefined ? {} : { env: route.env }),
             ...(executablePath.length === 0 ? {} : { pathToClaudeCodeExecutable: executablePath }),

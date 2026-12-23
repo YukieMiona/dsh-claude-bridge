@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { Options as ClaudeOptions, Query } from '@anthropic-ai/claude-agent-sdk'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -50,6 +53,26 @@ describe('summarizeSessionTitle', () => {
       maxTurns: 1,
       pathToClaudeCodeExecutable: '/opt/claude',
     })
+  })
+
+  it('loads no settings on the OpenCode Go route, and all of them on the Claude route after it', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'go-key-'))
+    writeFileSync(join(dir, 'key'), 'gateway-key\n')
+    process.env.CLAUDE_GO_KEY_FILE = join(dir, 'key')
+    const seen: { model?: string; settings?: readonly string[] }[] = []
+    try {
+      await expect(summarizeSessionTitle('', { input: INPUT }, value => {
+        seen.push({ model: value.options.model, settings: value.options.settingSources })
+        if (seen.length === 1) throw new Error('gateway down')
+        return fakeQuery(success('A title'))
+      })).resolves.toBe('A title')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+    expect(seen).toEqual([
+      { model: 'opencode-go/claude-haiku-5-5', settings: [] },
+      { model: 'haiku', settings: ['user', 'project', 'local'] },
+    ])
   })
 
   it('rejects an empty or unsuccessful turn so DSH keeps its fallback title', async () => {
