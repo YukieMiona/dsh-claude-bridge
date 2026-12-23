@@ -1,7 +1,7 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { Options as ClaudeOptions, Query } from '@anthropic-ai/claude-agent-sdk'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { RECAP_RECORD_TYPE } from '../src/constants.ts'
@@ -145,9 +145,12 @@ describe('summarizeAway', () => {
     const root = await mkdtemp(join(tmpdir(), 'dsh-claude-recap-route-'))
     try {
       const file = join(root, 'settings.json')
+      // The Go key is set up: only the choice keeps the session text away from Go.
+      const keyFile = join(root, 'key')
+      await writeFile(keyFile, 'go-key\n')
       // No gateway: the CLI's own Claude sign-in, with no inherited route variable.
-      expect(recapRoutes('claude', file, { PATH: '/bin', CLAUDE_GO_KEY_FILE: '/k', ANTHROPIC_DEFAULT_HAIKU_MODEL: 'auto/claude-haiku-5-5', CLAUDE_CODE_USE_BEDROCK: '1' }))
-        .toEqual([{ model: 'haiku', env: { OPENVIKING_MEMORY_ENABLED: '0', PATH: '/bin', CLAUDE_GO_KEY_FILE: '/k' } }])
+      expect(recapRoutes('claude', file, { PATH: '/bin', CLAUDE_GO_KEY_FILE: keyFile, ANTHROPIC_DEFAULT_HAIKU_MODEL: 'auto/claude-haiku-5-5', CLAUDE_CODE_USE_BEDROCK: '1' }))
+        .toEqual([{ model: 'haiku', env: { OPENVIKING_MEMORY_ENABLED: '0', PATH: '/bin', CLAUDE_GO_KEY_FILE: keyFile } }])
       // A gateway: its address and token, and the subscription id, never the alias.
       await writeFile(file, JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:8080', ANTHROPIC_AUTH_TOKEN: 't', ANTHROPIC_DEFAULT_HAIKU_MODEL: 'auto/claude-haiku-5-5[1m]', ANTHROPIC_SMALL_FAST_MODEL: 'auto/x' } }))
       expect(recapRoutes('claude', file, { PATH: '/bin', ANTHROPIC_BASE_URL: 'http://other' }))
@@ -160,10 +163,11 @@ describe('summarizeAway', () => {
 
   it('writes the recap through OpenCode Go when chosen, with the Claude route as the fallback', async () => {
     const root = await mkdtemp(join(tmpdir(), 'dsh-claude-recap-go-'))
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     try {
       const keyFile = join(root, 'key')
       await writeFile(keyFile, 'go-key\n')
-      const routes = recapRoutes('opencode-go', join(root, 'settings.json'), { PATH: '/bin', ANTHROPIC_API_KEY: 'plan', CLAUDE_CODE_USE_BEDROCK: '1', CLAUDE_GO_KEY_FILE: keyFile, CLAUDE_GO_GATEWAY: 'http://127.0.0.1:8080' })
+      const routes = recapRoutes('opencode-go', join(root, 'settings.json'), { PATH: '/bin', ANTHROPIC_API_KEY: 'plan', CLAUDE_CODE_OAUTH_TOKEN: 'sign-in', CLAUDE_CODE_USE_BEDROCK: '1', CLAUDE_GO_KEY_FILE: keyFile, CLAUDE_GO_GATEWAY: 'http://127.0.0.1:8080' })
       const recapWith = async (replies: readonly string[]) => {
         const calls: QueryParams[] = []
         const text = await summarizeAway('', { context: 'x', route: 'opencode-go' }, params => {
@@ -180,18 +184,29 @@ describe('summarizeAway', () => {
       // A plan key or a Bedrock switch of the Host must not reach the Go turn.
       expect(env.ANTHROPIC_API_KEY).toBeUndefined()
       expect(env.CLAUDE_CODE_USE_BEDROCK).toBeUndefined()
+      expect(JSON.stringify(env)).not.toContain('sign-in')
+      expect(warn).not.toHaveBeenCalled()
 
       const failed = await recapWith([' ', 'From Claude.'])
       expect(failed.text).toBe('From Claude.')
       expect(failed.calls.map(call => call.options.model)).toEqual(['opencode-go/claude-haiku-5-5', 'haiku'])
       expect(failed.calls[1]!.options.env?.ANTHROPIC_AUTH_TOKEN).toBeUndefined()
+      expect(failed.calls[1]!.options.env?.CLAUDE_CODE_OAUTH_TOKEN).toBe('sign-in')
+      expect(warn.mock.calls).toEqual([[expect.stringMatching(/recap on opencode-go\/claude-haiku-5-5 failed, haiku is next: .*no recap/u)]])
     } finally {
+      warn.mockRestore()
       await rm(root, { recursive: true, force: true })
     }
   })
 
-  it('stays on the Claude route when OpenCode Go is chosen but not set up', () => {
-    expect(recapRoutes('opencode-go', '/nonexistent/settings.json', { PATH: '/bin' }).map(route => route.model)).toEqual(['haiku'])
+  it('stays on the Claude route, and says so, when OpenCode Go is chosen but not set up', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    try {
+      expect(recapRoutes('opencode-go', '/nonexistent/settings.json', { PATH: '/bin' }).map(route => route.model)).toEqual(['haiku'])
+      expect(warn).toHaveBeenCalledOnce()
+    } finally {
+      warn.mockRestore()
+    }
   })
 
   it('rejects an empty reply and an aborted signal', async () => {

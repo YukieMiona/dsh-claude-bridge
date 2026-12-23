@@ -25,6 +25,7 @@ import { join } from 'node:path'
 import { query as claudeQuery, type Options as ClaudeOptions, type Query } from '@anthropic-ai/claude-agent-sdk'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { RECAP_RECORD_TYPE, type RecapRouteChoice } from './constants.ts'
+import { redactText } from './events.ts'
 import { attemptController, goRoute } from './go-route.ts'
 import { SESSION_TITLE_GO_MODEL, SESSION_TITLE_MODEL } from './session-title.ts'
 import { SCHEDULED_TURN_ALREADY_SHOWN } from './supervisor.ts'
@@ -83,6 +84,9 @@ export function recapRoutes(
     if (!ROUTE_VARIABLE.test(name)) env[name] = value
   }
   const go = choice === 'opencode-go' ? goRoute(SESSION_TITLE_GO_MODEL, env) : undefined
+  if (choice === 'opencode-go' && go === undefined) {
+    console.warn('dsh-claude: recaps are set to OpenCode Go, but CLAUDE_GO_KEY_FILE gives no key; Claude writes this one')
+  }
   const first = go === undefined ? [] : [go]
   const settings = userSettingsEnv(settingsFile)
   const gateway = settings.ANTHROPIC_BASE_URL
@@ -278,6 +282,10 @@ export async function summarizeAway(
         failure = error
       } finally {
         attempt.done()
+      }
+      const next = routes[at + 1]
+      if (next !== undefined) {
+        console.warn(`dsh-claude: away recap on ${route.model} failed, ${next.model} is next: ${redactText(failure instanceof Error ? failure.message : String(failure), 200)}`)
       }
     }
     throw failure

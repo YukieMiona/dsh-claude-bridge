@@ -31,7 +31,9 @@ export function goRoute(
   }
   if (key.length === 0) return undefined
   const routed = model.includes('/') ? model : `opencode-go/${model}`
-  const { ANTHROPIC_API_KEY: _apiKey, ...rest } = env
+  // The gateway has its own key: no Claude credential of the Host goes into this process.
+  const rest = Object.fromEntries(Object.entries(env)
+    .filter(([name]) => name !== 'ANTHROPIC_API_KEY' && !name.startsWith('CLAUDE_CODE_OAUTH_')))
   return {
     model: routed,
     env: {
