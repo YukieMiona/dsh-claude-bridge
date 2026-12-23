@@ -695,6 +695,12 @@ export class RepositoryStatusService {
       const statusResult = await run(this.#runtime, git, ['status', '--porcelain=v2', '--branch', '--untracked-files=normal'], root, GIT_TIMEOUT_MS)
       if (statusResult.exitCode !== 0) return { status: 'unavailable', cwd: safeCwd }
       const status = parseGitStatus(statusResult.stdout)
+      if (status.conflicts !== undefined && normalizedPath(cwd) !== normalizedPath(root)) {
+        // The session is asked to resolve these files, so they are named from its own folder.
+        const fromCwd = await run(this.#runtime, git, ['-c', 'status.relativePaths=true', 'status', '--porcelain=v2', '--untracked-files=no'], cwd, GIT_TIMEOUT_MS)
+        if (fromCwd.exitCode !== 0) return { status: 'unavailable', cwd: safeCwd }
+        status.conflicts = parseGitStatus(fromCwd.stdout).conflicts ?? []
+      }
       const operation = await detectRepositoryOperation(gitDir)
       // A stopped rebase detaches HEAD, which would otherwise drop the branch,
       // its pull request and every control keyed on them for as long as the

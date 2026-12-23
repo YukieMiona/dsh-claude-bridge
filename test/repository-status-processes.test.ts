@@ -284,6 +284,32 @@ describe('pull requests of a sweep', () => {
   })
 })
 
+describe('conflicts', () => {
+  it('names the files from the folder of the session', async () => {
+    const repo = await world(['one'])
+    const path = String(repo.checkouts.get('one'))
+    const folder = join(path, 'folder')
+    await mkdir(folder)
+    const commit = async (text: string): Promise<void> => {
+      await writeFile(join(path, 'b.txt'), `${text}\n`)
+      await writeFile(join(folder, 'c.txt'), `${text}\n`)
+      repo.git(path, 'add', '.')
+      repo.git(path, 'commit', '-qm', text)
+    }
+    await commit('base')
+    repo.git(path, 'checkout', '-qb', 'other')
+    await commit('theirs')
+    repo.git(path, 'checkout', '-q', 'one')
+    await commit('ours')
+    expect(() => repo.git(path, 'merge', 'other')).toThrow()
+    // The user's own git settings do not change the names.
+    repo.git(path, 'config', 'status.relativePaths', 'false')
+
+    expect(await repo.service.inspect(path)).toMatchObject({ operation: 'merge', conflicts: ['b.txt', 'folder/c.txt'] })
+    expect(await repo.service.inspect(folder)).toMatchObject({ operation: 'merge', conflicts: ['../b.txt', 'c.txt'] })
+  })
+})
+
 describe('diff of a checkout that changed', () => {
   /** Each step changes the checkout after the last sweep has read it. */
   const steps: readonly (readonly [string, (path: string, git: (cwd: string, ...args: readonly string[]) => string) => Promise<unknown>])[] = [
