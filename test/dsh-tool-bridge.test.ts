@@ -4,6 +4,17 @@ import { SUBAGENT_REPORT_RULE, bridgedArguments, bridgedDshTools, createDshToolB
 
 const agent = { id: 'session-1' } as unknown as Agent
 
+/** A session on `provider`, in a Host whose settings can name a default child route. */
+const parentOn = (provider: string, defaultRoute?: string) => ({
+  id: 'session-1',
+  model: { current: () => ({ provider, model: 'parent-model' }) },
+  ctx: {
+    get: (service: string) => service === 'subagentModelSelection'
+      ? { defaultRoute: () => defaultRoute === undefined ? undefined : { provider: defaultRoute, model: 'default-child-model' } }
+      : undefined,
+  },
+}) as unknown as Agent
+
 function registry(overrides: Partial<DshToolRegistry> = {}): DshToolRegistry & { execute: ReturnType<typeof vi.fn> } {
   return {
     getAll: () => [
@@ -50,7 +61,7 @@ describe('DSH tool bridge', () => {
     // A subagent can end on a progress line; the lead then never gets the
     // findings.
     const host = registry({ getAll: () => [{ name: 'subagent', description: 'Delegate.', parameters: { type: 'object', properties: { prompt: { type: 'string' }, description: { type: 'string' } }, required: ['prompt'] } }] })
-    const [spawn] = bridgedDshTools(host, () => agent, ['subagent'])
+    const [spawn] = bridgedDshTools(host, () => parentOn('other'), ['subagent'])
     await spawn!.handler({ prompt: 'Review the diff.\n', description: 'review' } as never, {})
     const sent = JSON.parse(host.execute.mock.calls[0]![0].calls[0].arguments) as { prompt: string }
     expect(sent.prompt).toBe(`Review the diff.\n\n${SUBAGENT_REPORT_RULE}`)
@@ -71,9 +82,9 @@ describe('DSH tool bridge', () => {
         },
       }],
     })
-    async function presetSent(args: Record<string, unknown>): Promise<unknown> {
+    async function presetSent(args: Record<string, unknown>, parent = parentOn('claude:auto')): Promise<unknown> {
       const host = subagentHost()
-      const [spawn] = bridgedDshTools(host, () => agent, ['subagent'])
+      const [spawn] = bridgedDshTools(host, () => parent, ['subagent'])
       await spawn!.handler({ prompt: 'Review the diff.', ...args } as never, {})
       return (JSON.parse(host.execute.mock.calls[0]![0].calls[0].arguments) as { agent_preset?: unknown }).agent_preset
     }
@@ -89,9 +100,20 @@ describe('DSH tool bridge', () => {
     it.each([
       ['another provider', { provider: 'other', model: 'some-model' }],
       ['a provider whose id only starts like claude', { provider: 'claudette', model: 'some-model' }],
-      ['no provider', {}],
     ])('leaves the preset to DSH for %s', async (_case, args) => {
       expect(await presetSent(args)).toBeUndefined()
+    })
+
+    // A child with no route of its own takes the Host's default child route,
+    // else the parent's. DSH reads empty strings as omitted fields.
+    it.each([
+      ['no route', {}],
+      ['empty route fields', { provider: '', model: '' }],
+    ])('chooses the preset from the inherited route for %s', async (_case, args) => {
+      expect(await presetSent(args, parentOn('claude:auto'))).toBe('claude')
+      expect(await presetSent(args, parentOn('other'))).toBeUndefined()
+      expect(await presetSent(args, parentOn('claude:auto', 'other'))).toBeUndefined()
+      expect(await presetSent(args, parentOn('other', 'claude'))).toBe('claude')
     })
 
     it('keeps an explicit preset on another provider', async () => {

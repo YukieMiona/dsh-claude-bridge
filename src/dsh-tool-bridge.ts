@@ -24,15 +24,26 @@ export const SUBAGENT_REPORT_RULE = 'Your last message must be the full report i
 /** The arguments sent to the DSH tool. A subagent brief gets the report rule
  *  once, so no caller can leave it out. A child on a Claude route gets the
  *  claude preset unless the caller names one: the adapter refuses that route in
- *  every other preset, and DSH's own default is `standard`. */
-export function bridgedArguments(name: string, args: Record<string, unknown>): Record<string, unknown> {
+ *  every other preset, and DSH's own default is `standard`.
+ *
+ *  `inheritedProvider` gives the provider of a child whose call names none.
+ *  DSH reads an empty string as no provider. */
+export function bridgedArguments(name: string, args: Record<string, unknown>, inheritedProvider: () => string | undefined = () => undefined): Record<string, unknown> {
   if (name !== 'subagent') return args
   const out = { ...args }
   if (typeof out.prompt === 'string' && !out.prompt.includes(SUBAGENT_REPORT_RULE)) {
     out.prompt = `${out.prompt.trimEnd()}\n\n${SUBAGENT_REPORT_RULE}`
   }
-  if (out.agent_preset === undefined && isClaudeProvider(out.provider)) out.agent_preset = CLAUDE_CODE_PRESET_ID
+  const provider = out.provider === undefined || out.provider === '' ? inheritedProvider() : out.provider
+  if (out.agent_preset === undefined && isClaudeProvider(provider)) out.agent_preset = CLAUDE_CODE_PRESET_ID
   return out
+}
+
+/** The provider DSH gives a child whose call names none: the default child
+ *  route of the Host settings, else the parent's current route. */
+function inheritedChildProvider(parent: Agent): string | undefined {
+  const settings = parent.ctx.get('subagentModelSelection') as { defaultRoute?(): { provider: string } | undefined } | undefined
+  return (settings?.defaultRoute?.() ?? parent.model.current())?.provider
 }
 
 /** The parameters Claude sees. The bundle patch allows the claude preset so
@@ -49,7 +60,7 @@ function bridgedParameters(name: string, parameters: unknown): unknown {
       agent_preset: {
         ...preset,
         enum: preset.enum.filter(id => id !== CLAUDE_CODE_PRESET_ID),
-        description: `${preset.description ?? ''} Omit it for provider \`${CLAUDE_CODE_PROVIDER}\` or \`${CLAUDE_CODE_PROVIDER_PREFIX}*\`: that child runs in the ${CLAUDE_CODE_PRESET_ID} preset.`.trimStart(),
+        description: `${preset.description ?? ''} Omit it for a child on provider \`${CLAUDE_CODE_PROVIDER}\` or \`${CLAUDE_CODE_PROVIDER_PREFIX}*\`, named or inherited: that child runs in the ${CLAUDE_CODE_PRESET_ID} preset.`.trimStart(),
       },
     },
   }
@@ -186,7 +197,7 @@ export function bridgedDshTools(
         const signal = (extra as { signal?: AbortSignal } | undefined)?.signal ?? new AbortController().signal
         const id = randomUUID() as ToolCallId
         const batch = await registry.execute({
-          calls: [{ type: 'tool-call', id, name: schema.name, arguments: JSON.stringify(bridgedArguments(schema.name, args)) }],
+          calls: [{ type: 'tool-call', id, name: schema.name, arguments: JSON.stringify(bridgedArguments(schema.name, args, () => inheritedChildProvider(owner))) }],
           signal,
           agent: owner,
         })
