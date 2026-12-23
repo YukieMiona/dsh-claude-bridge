@@ -303,7 +303,28 @@ describe('settings page states', () => {
   it('tags features still settling as Beta', async () => {
     const page = await tabRows(await render(), 'display')
     const tagged = [...page.querySelectorAll('[data-setting]')].filter(node => node.querySelector('.dsh-claude-clean-tag')).map(node => node.getAttribute('data-setting'))
-    expect(tagged.sort()).toEqual(['awaySummary', 'dshToolCards', 'timelineProgress'])
+    expect(tagged.sort()).toEqual(['awaySummary', 'awaySummaryRoute', 'dshToolCards', 'timelineProgress'])
+  })
+
+  it('saves the recap model that is chosen', async () => {
+    const page = await tabRows(await render(), 'display')
+    const go = [...row(page, 'awaySummaryRoute').querySelectorAll('button')].find(node => node.textContent?.trim() === en.optionRecapGo) as HTMLElement
+    await act(async () => { go.click() })
+    expect(transport.pluginWrite).toHaveBeenCalledWith(expect.stringMatching(/settings\/global$/), 'fast', undefined, { method: 'PATCH', json: { changes: { awaySummaryRoute: 'opencode-go' } } })
+  })
+
+  it('locks the recap model while the recap is off', async () => {
+    const recap = view.settings.find(setting => setting.key === 'awaySummary')!
+    const on = recap.value
+    recap.value = 'off'
+    try {
+      const locked = row(await tabRows(await render(), 'display'), 'awaySummaryRoute')
+      expect(locked.hasAttribute('data-sub')).toBe(true)
+      expect(locked.hasAttribute('data-disabled')).toBe(true)
+      expect([...locked.querySelectorAll('button')].filter(node => node.textContent?.trim() === en.optionRecapGo).every(node => node.disabled)).toBe(true)
+    } finally {
+      recap.value = on
+    }
   })
 
   it('keeps the custom quota thresholds visible but locked until Custom is chosen', async () => {

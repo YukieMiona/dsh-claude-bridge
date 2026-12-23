@@ -118,10 +118,10 @@ describe('log reads', () => {
 describe('summarizeAway', () => {
   it('runs one tool-less turn on the Claude subscription haiku tier outside any project', async () => {
     const calls: QueryParams[] = []
-    const text = await summarizeAway('/bin/claude', { context: '<user>\nhi\n</user>' }, params => {
+    const text = await summarizeAway('/bin/claude', { context: '<user>\nhi\n</user>', route: 'claude' }, params => {
       calls.push(params)
       return fakeQuery(success('  测试通过。\n等你审阅。  '))
-    }, recapRoutes('/nonexistent/settings.json', { PATH: '/usr/bin', ANTHROPIC_BASE_URL: 'http://elsewhere' }))
+    }, recapRoutes('claude', '/nonexistent/settings.json', { PATH: '/usr/bin', ANTHROPIC_BASE_URL: 'http://elsewhere' }))
     expect(text).toBe('测试通过。 等你审阅。')
     expect(calls).toHaveLength(1)
     const options = calls[0]!.options
@@ -141,16 +141,16 @@ describe('summarizeAway', () => {
     expect(calls[0]!.prompt).toContain('in the language the user writes in')
   })
 
-  it('offers only the Claude route, which no settings env block can move', async () => {
+  it('offers only the Claude route by default, which no settings env block can move', async () => {
     const root = await mkdtemp(join(tmpdir(), 'dsh-claude-recap-route-'))
     try {
       const file = join(root, 'settings.json')
       // No gateway: the CLI's own Claude sign-in, with no inherited route variable.
-      expect(recapRoutes(file, { PATH: '/bin', ANTHROPIC_DEFAULT_HAIKU_MODEL: 'auto/claude-haiku-5-5', CLAUDE_CODE_USE_BEDROCK: '1' }))
-        .toEqual([{ model: 'haiku', env: { OPENVIKING_MEMORY_ENABLED: '0', PATH: '/bin' } }])
+      expect(recapRoutes('claude', file, { PATH: '/bin', CLAUDE_GO_KEY_FILE: '/k', ANTHROPIC_DEFAULT_HAIKU_MODEL: 'auto/claude-haiku-5-5', CLAUDE_CODE_USE_BEDROCK: '1' }))
+        .toEqual([{ model: 'haiku', env: { OPENVIKING_MEMORY_ENABLED: '0', PATH: '/bin', CLAUDE_GO_KEY_FILE: '/k' } }])
       // A gateway: its address and token, and the subscription id, never the alias.
       await writeFile(file, JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:8080', ANTHROPIC_AUTH_TOKEN: 't', ANTHROPIC_DEFAULT_HAIKU_MODEL: 'auto/claude-haiku-5-5[1m]', ANTHROPIC_SMALL_FAST_MODEL: 'auto/x' } }))
-      expect(recapRoutes(file, { PATH: '/bin', ANTHROPIC_BASE_URL: 'http://other' }))
+      expect(recapRoutes('claude', file, { PATH: '/bin', ANTHROPIC_BASE_URL: 'http://other' }))
         .toEqual([{ model: GATEWAY_RECAP_MODEL, env: { OPENVIKING_MEMORY_ENABLED: '0', PATH: '/bin', ANTHROPIC_BASE_URL: 'http://127.0.0.1:8080', ANTHROPIC_AUTH_TOKEN: 't' } }])
       expect(GATEWAY_RECAP_MODEL).toBe('claude/claude-haiku-5-5')
     } finally {
@@ -158,10 +158,46 @@ describe('summarizeAway', () => {
     }
   })
 
+  it('writes the recap through OpenCode Go when chosen, with the Claude route as the fallback', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-claude-recap-go-'))
+    try {
+      const keyFile = join(root, 'key')
+      await writeFile(keyFile, 'go-key\n')
+      const routes = recapRoutes('opencode-go', join(root, 'settings.json'), { PATH: '/bin', ANTHROPIC_API_KEY: 'plan', CLAUDE_CODE_USE_BEDROCK: '1', CLAUDE_GO_KEY_FILE: keyFile, CLAUDE_GO_GATEWAY: 'http://127.0.0.1:8080' })
+      const recapWith = async (replies: readonly string[]) => {
+        const calls: QueryParams[] = []
+        const text = await summarizeAway('', { context: 'x', route: 'opencode-go' }, params => {
+          calls.push(params)
+          return fakeQuery(success(replies[calls.length - 1]!))
+        }, routes)
+        return { text, calls }
+      }
+      const served = await recapWith(['From Go.'])
+      expect(served.text).toBe('From Go.')
+      expect(served.calls.map(call => call.options.model)).toEqual(['opencode-go/claude-haiku-5-5'])
+      const env = served.calls[0]!.options.env!
+      expect(env).toMatchObject({ PATH: '/bin', ANTHROPIC_BASE_URL: 'http://127.0.0.1:8080', ANTHROPIC_AUTH_TOKEN: 'go-key', OPENVIKING_MEMORY_ENABLED: '0' })
+      // A plan key or a Bedrock switch of the Host must not reach the Go turn.
+      expect(env.ANTHROPIC_API_KEY).toBeUndefined()
+      expect(env.CLAUDE_CODE_USE_BEDROCK).toBeUndefined()
+
+      const failed = await recapWith([' ', 'From Claude.'])
+      expect(failed.text).toBe('From Claude.')
+      expect(failed.calls.map(call => call.options.model)).toEqual(['opencode-go/claude-haiku-5-5', 'haiku'])
+      expect(failed.calls[1]!.options.env?.ANTHROPIC_AUTH_TOKEN).toBeUndefined()
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('stays on the Claude route when OpenCode Go is chosen but not set up', () => {
+    expect(recapRoutes('opencode-go', '/nonexistent/settings.json', { PATH: '/bin' }).map(route => route.model)).toEqual(['haiku'])
+  })
+
   it('rejects an empty reply and an aborted signal', async () => {
-    await expect(summarizeAway('', { context: 'x' }, () => fakeQuery(success('  ')))).rejects.toThrow('no recap')
+    await expect(summarizeAway('', { context: 'x', route: 'claude' }, () => fakeQuery(success('  ')))).rejects.toThrow('no recap')
     const aborted = AbortSignal.abort()
-    await expect(summarizeAway('', { context: 'x', signal: aborted }, () => fakeQuery(success('ok.')))).rejects.toThrow()
-    await expect(summarizeAway('', { context: '' }, () => fakeQuery(success('ok.')))).rejects.toThrow('no text')
+    await expect(summarizeAway('', { context: 'x', route: 'claude', signal: aborted }, () => fakeQuery(success('ok.')))).rejects.toThrow()
+    await expect(summarizeAway('', { context: '', route: 'claude' }, () => fakeQuery(success('ok.')))).rejects.toThrow('no text')
   })
 })
