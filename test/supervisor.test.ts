@@ -1170,6 +1170,87 @@ describe('Claude supervisor', () => {
     await runtime.dispose()
   })
 
+  const RESUME_PROMPT = '前一模型已达限额。请按最后一条用户指令继续，避免重复操作。'
+  const LIMIT_FAILURES: Record<string, readonly [text: string, terminalReason: string]> = {
+    'other error': ['API Error: 500', 'api_error'],
+    'deferred, then other error': ['API Error: 500', 'api_error'],
+    // The CLI's own wordings (2.1.353): the reason alone, and texts other than the 5-hour line.
+    'blocking_limit reason': ['Usage limit reached', 'blocking_limit'],
+    'usage limit text': ["You've hit your usage limit", 'api_error'],
+    'typographic apostrophe': ['You’ve reached your Fable limit for this week', 'api_error'],
+  }
+
+  it.each([
+    'switch', 'deferred', 'withdrawn', 'unchanged', 'cancelled', 'busy', 'new turn', 'gateway', 'other error',
+    'changed again', 'deferred and queued', 'deferred, then other error', 'blocking_limit reason', 'usage limit text',
+    'typographic apostrophe',
+  ])('handles a subscription limit after a model selection: %s', async scenario => {
+    const transport = factory()
+    const { agent } = fakeAgent()
+    const runtime = supervisor(transport.create)
+    const followup = vi.fn()
+    const selection = { provider: 'claude:auto', model: 'auto/gpt-6.3-astra' }
+    let current = selection
+    const pending = { id: 'new-input', content: [{ type: 'text', text: 'report progress' }] }
+    const queued = { id: 'queued-1', content: [{ type: 'text', text: 'queued message' }] }
+    const nextTurn: Array<{ id: string }> = scenario === 'busy' ? [queued] : []
+    let release!: () => void
+    const idle = new Promise<void>(resolve => { release = resolve })
+    Object.assign(agent, {
+      followup, whenIdle: () => idle, model: { current: () => current },
+      inbox: {
+        nextStep: [], nextTurn,
+        remove: (id: string) => {
+          const index = nextTurn.findIndex(item => item.id === id)
+          if (index >= 0) nextTurn.splice(index, 1)
+          return index >= 0
+        },
+      },
+    })
+    const output = await runtime.runTurn({ agent, prompt: 'original request', model: scenario === 'gateway' ? 'auto/other' : 'opus' })
+    if (scenario !== 'unchanged') agent.session.append('model/selection', selection)
+    const query = transport.queries[0]!
+    query.push(init())
+    if (['deferred', 'withdrawn', 'deferred and queued', 'deferred, then other error'].includes(scenario)) {
+      await vi.waitFor(() => expect(runtime.canSteer(agent.id)).toBe(true))
+      expect(runtime.deliverSteering(agent.id, 'report progress', [pending.id])).toBe('next-turn')
+      if (scenario !== 'withdrawn') nextTurn.push(pending)
+      // The owner queued another message behind the kept one.
+      if (scenario === 'deferred and queued') nextTurn.push(queued)
+    }
+    const [error, terminalReason] = LIMIT_FAILURES[scenario] ?? ["You've hit your 5-hour limit · resets 7:10am", 'api_error']
+    query.push({ ...result(error), is_error: true, terminal_reason: terminalReason } as SDKMessage)
+    await expect(collect(output)).rejects.toThrow(error)
+    expect(followup).not.toHaveBeenCalled()
+    agent.session.append('turn/end', { turn: 1, reason: { kind: scenario === 'cancelled' ? 'aborted' : 'error' } } as never)
+    if (scenario === 'new turn') agent.session.append('turn/start', { turn: 2 })
+    if (scenario === 'changed again') current = { provider: 'claude', model: 'opus' }
+    release()
+    await new Promise(resolve => setImmediate(resolve))
+    // Queued input opens the resumed turn; the tail is sent again to wake the driver in order.
+    const sent = scenario === 'deferred' ? pending
+      : scenario === 'busy' || scenario === 'deferred and queued' ? queued
+        : ['switch', 'blocking_limit reason', 'usage limit text', 'typographic apostrophe'].includes(scenario) ? RESUME_PROMPT
+          : undefined
+    expect(followup).toHaveBeenCalledTimes(sent === undefined ? 0 : 1)
+    if (typeof sent === 'string') expect(followup.mock.calls[0]![0].content[0].text).toBe(sent)
+    else if (sent !== undefined) expect(followup).toHaveBeenCalledWith(sent)
+    // A kept message waits in the queue after another error, as DSH keeps queued input after a failed turn.
+    if (scenario === 'deferred and queued' || scenario === 'deferred, then other error') expect(nextTurn).toEqual([pending])
+    if (sent !== undefined) {
+      expect(JSON.stringify(followup.mock.calls)).not.toContain('original request')
+      agent.session.append('turn/start', { turn: 2 })
+      agent.session.append('step/start', { turn: 2, step: 1 })
+      const next = await runtime.runTurn({ agent, prompt: followup.mock.calls[0]![0].content[0].text, model: selection.model })
+      expect(transport.queries).toHaveLength(2)
+      expect(transport.queries[1]!.options).toMatchObject({ resume: 'claude-session-1', model: selection.model })
+      transport.queries[1]!.push(init())
+      transport.queries[1]!.push(result('continued'))
+      await collect(next)
+    }
+    await runtime.dispose()
+  })
+
   it('surfaces the terminal reason for an is_error failure result', async () => {
     const transport = factory()
     const owner = fakeAgent()
