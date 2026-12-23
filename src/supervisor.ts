@@ -1739,8 +1739,9 @@ export class ClaudeSupervisor {
    *  Returns false when no native-step turn is running for the agent. */
   continueTurn(agent: Agent, signal?: AbortSignal): boolean {
     const sessionId = agent.id as string
-    const active = this.#entries.get(sessionId)?.active
-    if (active === undefined || active.agent !== agent || active.steps === undefined) return false
+    const entry = this.#entries.get(sessionId)
+    const active = entry?.active
+    if (entry === undefined || active === undefined || active.agent !== agent || active.steps === undefined) return false
     let turn = this.#nativeTurns.get(sessionId)?.turn ?? active.cursor.turn
     try {
       const next = currentClaudeActivityCursor(agent.session.snapshotEvents())
@@ -1760,8 +1761,31 @@ export class ClaudeSupervisor {
       agent, turn, output: active.output, steps: active.steps,
       ...(signal === undefined ? {} : { signal }),
     })
+    if (signal !== undefined) this.#watchStop(entry, active, signal)
     active.steps.release()
     return true
+  }
+
+  /** Let a Stop of the DSH turn that draws `active` interrupt the Claude turn.
+   *  Each DSH turn has its own signal, so a later turn that goes on with the
+   *  same Claude turn moves the listener to its signal. */
+  #watchStop(entry: SupervisorEntry, active: ActiveTurn, signal: AbortSignal | undefined): void {
+    if (active.signal !== undefined && active.abortListener !== undefined) {
+      if (active.signal === signal) return
+      active.signal.removeEventListener('abort', active.abortListener)
+    }
+    if (signal === undefined) return
+    const abortListener = () => {
+      if (this.#abortedByHostStop(signal, entry)) {
+        void this.#leaveRunningForRestart(entry)
+        return
+      }
+      void this.#startInterrupt(entry)
+    }
+    active.signal = signal
+    active.abortListener = abortListener
+    if (signal.aborted) abortListener()
+    else signal.addEventListener('abort', abortListener, { once: true })
   }
 
   /** Only the adapter stream that received the calls can claim their answers. */
@@ -2246,18 +2270,7 @@ export class ClaudeSupervisor {
       await throwIfUnavailable()
       return active.output
     }
-    if (request.signal !== undefined) {
-      const abortListener = () => {
-        const kept = entry as SupervisorEntry
-        if (this.#abortedByHostStop(request.signal, kept)) {
-          void this.#leaveRunningForRestart(kept)
-          return
-        }
-        void this.#startInterrupt(kept)
-      }
-      active.abortListener = abortListener
-      request.signal.addEventListener('abort', abortListener, { once: true })
-    }
+    this.#watchStop(entry, active, request.signal)
     const adoption = entry.adoption
     if (adoption !== undefined) {
       delete entry.adoption

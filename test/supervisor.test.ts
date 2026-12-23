@@ -4275,11 +4275,13 @@ describe('Claude native steps', () => {
     }
   })
 
-  it('answers a proxied call of a Claude turn that DSH continues after it ended the previous DSH turn', async () => {
+  /** A Claude turn whose first DSH turn ended while it ran, now drawn by DSH turn 2 and waiting on call `c`. */
+  async function continuedTurn() {
     const transport = factory()
     const { agent, events: dshEvents } = fakeAgent()
     const runtime = supervisor(transport.create, 4, 86_400_000, undefined, 'native')
     const stop = new AbortController()
+    const later = new AbortController()
     const adapter = new ClaudeCodeAdapter(runtime, { currentInitiator: () => agent, get: () => agent }, {
       imageLimits: { maxImageBytes: 10, maxImagesPerMessage: 2, maxMessageImageBytes: 16, maxImagePixels: 100, mediaTypes: ['image/png'] },
       readImage: async () => { throw new Error('unexpected image') },
@@ -4294,30 +4296,34 @@ describe('Claude native steps', () => {
       for await (const chunk of adapter.stream({ provider: 'claude', model: 'default', messages, tools: [proxy], signal })) chunks.push(chunk)
       return chunks
     }
+    const first = step(stop.signal)
+    await vi.waitFor(() => expect(transport.queries).toHaveLength(1))
+    const query = transport.queries[0]!
+    query.push(init())
+    await query.input[Symbol.asyncIterator]().next()
+    query.push(assistantCall('one', 'a', 'Bash', {}))
+    query.push(toolResultFor('a', 'first answer'))
+    expect((await first).at(-1)).toEqual({ type: 'finish', reason: { kind: 'tool-calls' } })
+    // DSH closes turn 1 on an error while the Claude turn keeps running.
+    runtime.dshTurnEnded(agent.id, 1)
+    dshEvents.push(
+      { type: 'turn/start', data: { turn: 2 }, seq: dshEvents.length, time: Date.now() },
+      { type: 'step/start', data: { turn: 2, step: 1 }, seq: dshEvents.length + 1, time: Date.now() },
+    )
+    // DSH opens turn 2 with the old results and a new prompt: the adapter continues the running turn.
+    messages.push(createAssistantMessage({ source: { provider: 'claude', model: 'default' },
+      content: [{ type: 'tool-call', id: ToolCallId('a'), name: 'bash', arguments: '{}' }] }))
+    messages.push(createToolResultMessage({ callId: ToolCallId('a'), content: [], isError: false }))
+    messages.push(createUserMessage({ content: [{ type: 'text', text: 'next' }], source: { kind: 'user' } }))
+    const second = step(later.signal)
+    query.push(assistantCall('two', 'c', 'Bash', {}))
+    query.push(toolResultFor('c', 'second answer'))
+    return { agent, runtime, query, execute, stop, later, second }
+  }
+
+  it('answers a proxied call of a Claude turn that DSH continues after it ended the previous DSH turn', async () => {
+    const { agent, runtime, query, execute, stop, later, second } = await continuedTurn()
     try {
-      const first = step(stop.signal)
-      await vi.waitFor(() => expect(transport.queries).toHaveLength(1))
-      const query = transport.queries[0]!
-      query.push(init())
-      await query.input[Symbol.asyncIterator]().next()
-      query.push(assistantCall('one', 'a', 'Bash', {}))
-      query.push(toolResultFor('a', 'first answer'))
-      expect((await first).at(-1)).toEqual({ type: 'finish', reason: { kind: 'tool-calls' } })
-      // DSH closes turn 1 on an error while the Claude turn keeps running.
-      runtime.dshTurnEnded(agent.id, 1)
-      dshEvents.push(
-        { type: 'turn/start', data: { turn: 2 }, seq: dshEvents.length, time: Date.now() },
-        { type: 'step/start', data: { turn: 2, step: 1 }, seq: dshEvents.length + 1, time: Date.now() },
-      )
-      // DSH opens turn 2 with the old results and a new prompt: the adapter continues the running turn.
-      messages.push(createAssistantMessage({ source: { provider: 'claude', model: 'default' },
-        content: [{ type: 'tool-call', id: ToolCallId('a'), name: 'bash', arguments: '{}' }] }))
-      messages.push(createToolResultMessage({ callId: ToolCallId('a'), content: [], isError: false }))
-      messages.push(createUserMessage({ content: [{ type: 'text', text: 'next' }], source: { kind: 'user' } }))
-      const later = new AbortController()
-      const second = step(later.signal)
-      query.push(assistantCall('two', 'c', 'Bash', {}))
-      query.push(toolResultFor('c', 'second answer'))
       query.push(result('done'))
       expect((await second).at(-1)).toEqual({ type: 'finish', reason: { kind: 'tool-calls' } })
       const observed = await execute('c').then(
@@ -4332,6 +4338,23 @@ describe('Claude native steps', () => {
       stop.abort()
       await expect(execute('c')).resolves.toBe('second answer')
       later.abort()
+      await expect(execute('c')).rejects.toThrow('no Claude Code turn is running for this call')
+    } finally {
+      await runtime.dispose()
+    }
+  })
+
+  it('interrupts a Claude turn when the DSH turn that continues it is stopped', async () => {
+    const { agent, runtime, query, execute, stop, later, second } = await continuedTurn()
+    try {
+      expect((await second).at(-1)).toEqual({ type: 'finish', reason: { kind: 'tool-calls' } })
+      // The closed DSH turn no longer owns the Claude turn.
+      stop.abort()
+      expect(query.interrupt).not.toHaveBeenCalled()
+      expect(runtime.hasRunningTurn(agent.id)).toBe(true)
+      later.abort()
+      expect(runtime.hasRunningTurn(agent.id)).toBe(false)
+      await vi.waitFor(() => expect(query.interrupt).toHaveBeenCalledOnce())
       await expect(execute('c')).rejects.toThrow('no Claude Code turn is running for this call')
     } finally {
       await runtime.dispose()
