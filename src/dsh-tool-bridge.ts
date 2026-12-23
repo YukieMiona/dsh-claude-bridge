@@ -34,8 +34,10 @@ export function bridgedArguments(name: string, args: Record<string, unknown>, in
   if (typeof out.prompt === 'string' && !out.prompt.includes(SUBAGENT_REPORT_RULE)) {
     out.prompt = `${out.prompt.trimEnd()}\n\n${SUBAGENT_REPORT_RULE}`
   }
-  const provider = out.provider === undefined || out.provider === '' ? inheritedProvider() : out.provider
-  if (out.agent_preset === undefined && isClaudeProvider(provider)) out.agent_preset = CLAUDE_CODE_PRESET_ID
+  if (out.agent_preset === undefined) {
+    const provider = out.provider === undefined || out.provider === '' ? inheritedProvider() : out.provider
+    if (isClaudeProvider(provider)) out.agent_preset = CLAUDE_CODE_PRESET_ID
+  }
   return out
 }
 
@@ -43,7 +45,10 @@ export function bridgedArguments(name: string, args: Record<string, unknown>, in
  *  route of the Host settings, else the parent's current route. */
 function inheritedChildProvider(parent: Agent): string | undefined {
   const settings = parent.ctx.get('subagentModelSelection') as { defaultRoute?(): { provider: string } | undefined } | undefined
-  return (settings?.defaultRoute?.() ?? parent.model.current())?.provider
+  // A Host without agent.model (0.1.7) reads the route of the last request, else the one the agent was created with.
+  const { model } = parent as { model?: Agent['model'] }
+  const current = model === undefined ? parent.session.requestHeader()?.config ?? parent.options : model.current()
+  return (settings?.defaultRoute?.() ?? current)?.provider
 }
 
 /** The parameters Claude sees. The bundle patch allows the claude preset so

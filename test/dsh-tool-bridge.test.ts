@@ -116,6 +116,22 @@ describe('DSH tool bridge', () => {
       expect(await presetSent(args, parentOn('other', 'claude'))).toBe('claude')
     })
 
+    it('reads the inherited route on a Host whose agents have no model member', async () => {
+      const parent = (created: string, requested?: string) => ({
+        id: 'session-1',
+        options: { provider: created, model: 'parent-model' },
+        session: { requestHeader: () => requested === undefined ? undefined : { config: { provider: requested, model: 'request-model' } } },
+        ctx: { get: () => undefined },
+      }) as unknown as Agent
+      expect(await presetSent({}, parent('claude:auto'))).toBe('claude')
+      expect(await presetSent({}, parent('claude:auto', 'other'))).toBeUndefined()
+      expect(await presetSent({}, parent('other', 'claude'))).toBe('claude')
+    })
+
+    it('does not look up the inherited route for an explicit preset', async () => {
+      expect(await presetSent({ agent_preset: 'standard' }, { id: 'session-1' } as unknown as Agent)).toBe('standard')
+    })
+
     it('keeps an explicit preset on another provider', async () => {
       expect(await presetSent({ provider: 'other', model: 'some-model', agent_preset: 'ptc' })).toBe('ptc')
     })
