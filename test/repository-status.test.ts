@@ -424,6 +424,15 @@ describe('in-progress operations', () => {
     })
     expect(fake.spawn.mock.calls[3]?.[0].argv).toContain('b0=feature/status')
   })
+
+  it('does not read a cut list of conflicts as no conflict', async () => {
+    const fake = runtime([
+      { stdout: '/repo\n/repo/.git\n/repo/.git\n' },
+      { stdout: '# branch.head main\nu UU N... 100644 100644 100644 100644 1 2 3 z.txt\n' },
+      { stdout: '1 .M N... 100644 100644 100644 1 2 ../a.txt\n', lossy: true },
+    ])
+    expect(await new RepositoryStatusService(fake, 60_000).inspect('/repo/folder')).toEqual({ status: 'unavailable', cwd: '/repo/folder' })
+  })
 })
 
 describe('repository file lines', () => {

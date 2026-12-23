@@ -697,8 +697,9 @@ export class RepositoryStatusService {
       const status = parseGitStatus(statusResult.stdout)
       if (status.conflicts !== undefined && normalizedPath(cwd) !== normalizedPath(root)) {
         // The session is asked to resolve these files, so they are named from its own folder.
-        const fromCwd = await run(this.#runtime, git, ['-c', 'status.relativePaths=true', 'status', '--porcelain=v2', '--untracked-files=no'], cwd, GIT_TIMEOUT_MS)
-        if (fromCwd.exitCode !== 0) return { status: 'unavailable', cwd: safeCwd }
+        // Those names can be far longer than the ones above: a cut list would read as no conflict.
+        const fromCwd = await run(this.#runtime, git, ['-c', 'status.relativePaths=true', 'status', '--porcelain=v2', '--untracked-files=no'], cwd, GIT_TIMEOUT_MS, MAX_RAW_DIFF_BYTES)
+        if (fromCwd.exitCode !== 0 || fromCwd.lossy) return { status: 'unavailable', cwd: safeCwd }
         status.conflicts = parseGitStatus(fromCwd.stdout).conflicts ?? []
       }
       const operation = await detectRepositoryOperation(gitDir)
