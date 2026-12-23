@@ -292,39 +292,72 @@ describe('trees and parents from task metadata', () => {
   })
 
   describe('a tree made with timeline_tree that has the title of metadata.tree', () => {
-    const plan = (tasks: Record<string, unknown>[], id = 'tree-plan') => ({ type: 'plugin:timeline/tree', data: { tree: { id, title: 'Plan', tasks } } })
-    const step = { id: 'o1', title: 'Step of the plan', status: 'active' }
-    const targets = (calls: [string, Record<string, unknown>][]) => calls.map(([name, args]) => [name, args.title ?? args.tree])
-
-    it('takes the tasks, and its own tasks stay as they are', async () => {
+    type Task = Record<string, unknown>
+    const MINE = 'claude-5e55a0c1-'
+    const plan = (tasks: Task[], id = 'tree-plan') => ({ type: 'plugin:timeline/tree', data: { tree: { id, title: 'Plan', tasks } } })
+    const marked = (tasks: Task[]) => ({ type: 'plugin:timeline/tree', data: { tree: { id: 'tree-own', title: 'Plan', description: treeDescription(listKey(KEY_SESSION)), tasks } } })
+    const removed = (treeId: string) => ({ type: 'plugin:timeline/remove', data: { treeId } })
+    // Written by the author of the tree, by another list and by a model.
+    const others = [
+      { id: 'o1', title: 'Step of the plan', status: 'active' },
+      { id: 'claude-deadbeef-1', title: 'A', status: 'active' },
+      { id: 'claude-1', title: 'A', status: 'active' },
+      { id: 'claude-notes', title: 'Notes', status: 'pending' },
+    ]
+    const sync = async (events: { type: string; data: unknown }[], records: Parameters<typeof syncClaudeTree>[2]) => {
       const calls: [string, Record<string, unknown>][] = []
-      await syncClaudeTree(ok(calls), [plan([step])], [{ id: '1', subject: 'A', status: 'pending', tree: 'Plan' }], 'metadata', KEY_SESSION)
-      expect(targets(calls)).toEqual([['timeline_tasks', 'tree-plan']])
-      expect((calls[0]![1].tasks as { id: string }[]).map(task => task.id)).toEqual(['claude-1'])
+      await syncClaudeTree(ok(calls), events, records, 'metadata', KEY_SESSION)
+      return calls.map(([name, args]) => [name, args.title ?? args.tree, ...(args.tasks === undefined ? [] : [(args.tasks as Task[]).map(({ id, title, status, parent }) => ({ id, ...(title === undefined ? {} : { title }), ...(status === undefined ? {} : { status }), ...(parent === undefined ? {} : { parent }) }))])])
+    }
+    const inPlan = (subject: string, more: Partial<Parameters<typeof syncClaudeTree>[2][number]> = {}) => ({ id: '1', subject, status: 'pending' as const, tree: 'Plan', ...more })
+
+    it('takes the tasks under ids of their own, and leaves the tasks of others alone', async () => {
+      expect(await sync([plan(others)], [inPlan('A', { status: 'in_progress' }), inPlan('B', { id: '2', parent: '1' })])).toEqual([
+        ['timeline_tasks', 'tree-plan', [{ id: `${MINE}1`, title: 'A' }, { id: `${MINE}2`, title: 'B', status: 'pending', parent: `${MINE}1` }]],
+      ])
     })
 
-    it('keeps the tasks after the only one is renamed', async () => {
-      const calls: [string, Record<string, unknown>][] = []
-      const events = [plan([step, { id: 'claude-1', title: 'A', description: 'What to do', status: 'pending' }])]
-      await syncClaudeTree(ok(calls), events, [{ id: '1', subject: 'B', description: 'What to do', status: 'pending', tree: 'Plan' }], 'metadata', KEY_SESSION)
-      expect(targets(calls)).toEqual([['timeline_tasks', 'tree-plan']])
+    it('keeps a renamed task', async () => {
+      expect(await sync([plan([...others, { id: `${MINE}1`, title: 'A', status: 'pending' }])], [inPlan('Another name')])).toEqual([
+        ['timeline_tasks', 'tree-plan', [{ id: `${MINE}1`, title: 'Another name' }]],
+      ])
     })
 
     it.each([
-      ['holds the tasks of another list', [plan([step, { id: 'claude-1', title: 'Old', status: 'active' }])]],
-      ['holds only tasks that this list does not have', [plan([step, { id: 'claude-9', title: 'Old', status: 'active' }])]],
-      ['was removed', [plan([step]), { type: 'plugin:timeline/remove', data: { treeId: 'tree-plan' } }]],
-    ])('is left alone when it %s', async (_case, events) => {
-      const calls: [string, Record<string, unknown>][] = []
-      await syncClaudeTree(ok(calls), events, [{ id: '1', subject: 'A', status: 'pending', tree: 'Plan' }], 'metadata', KEY_SESSION)
-      expect(targets(calls)).toEqual([['timeline_tree', 'Plan'], ['timeline_tasks', 'tree-new-1']])
+      ['the list is empty', []],
+      ['its task names another tree', [inPlan('A', { tree: 'Elsewhere' })]],
+    ])('retires only the task of this list when %s', async (_case, records) => {
+      const calls = await sync([plan([...others, { id: `${MINE}1`, title: 'A', status: 'active' }])], records)
+      expect(calls.filter(([, target]) => target === 'tree-plan')).toEqual([['timeline_tasks', 'tree-plan', [{ id: `${MINE}1`, status: 'retired' }]]])
     })
 
-    it('comes after a tree of this list with the same title', async () => {
-      const calls: [string, Record<string, unknown>][] = []
-      const marked = { type: 'plugin:timeline/tree', data: { tree: { id: 'tree-own', title: 'Plan', description: treeDescription(listKey(KEY_SESSION)), tasks: [] } } }
-      await syncClaudeTree(ok(calls), [marked, plan([step])], [{ id: '1', subject: 'A', status: 'pending', tree: 'Plan' }], 'metadata', KEY_SESSION)
-      expect(targets(calls)).toEqual([['timeline_tasks', 'tree-own']])
+    it('takes the tasks over from a second tree that this list started', async () => {
+      const events = [plan(others), marked([{ id: 'claude-1', title: 'A', status: 'active' }, { id: 'claude-2', title: 'B', status: 'done' }])]
+      const records = [inPlan('A', { status: 'in_progress' }), inPlan('B', { id: '2', status: 'completed' })]
+      expect(await sync(events, records)).toEqual([
+        ['timeline_tasks', 'tree-plan', [{ id: `${MINE}1`, title: 'A', status: 'active' }, { id: `${MINE}2`, title: 'B', status: 'done' }]],
+        ['timeline_tasks', 'tree-own', [{ id: 'claude-1', status: 'retired' }]],
+      ])
+      // Nothing is left to write after that.
+      expect(await sync([
+        marked([{ id: 'claude-1', title: 'A', status: 'retired' }, { id: 'claude-2', title: 'B', status: 'done' }]),
+        plan([...others, { id: `${MINE}1`, title: 'A', status: 'active' }, { id: `${MINE}2`, title: 'B', status: 'done' }]),
+      ], records)).toEqual([])
+    })
+
+    it('stays in the tree that holds the tasks when another one gets the same title', async () => {
+      const events = [plan([{ id: `${MINE}1`, title: 'A', status: 'pending' }]), plan(others, 'tree-later')]
+      expect(await sync(events, [inPlan('A', { status: 'completed' })])).toEqual([['timeline_tasks', 'tree-plan', [{ id: `${MINE}1`, status: 'done' }]]])
+    })
+
+    it('starts a tree when the user had removed that one before it held a task of this list', async () => {
+      expect(await sync([plan(others), removed('tree-plan')], [inPlan('A')])).toEqual([
+        ['timeline_tree', 'Plan'], ['timeline_tasks', 'tree-new-1', [{ id: 'claude-1', title: 'A', status: 'pending' }]],
+      ])
+    })
+
+    it('starts no tree when the user removed that one with the tasks of this list', async () => {
+      expect(await sync([plan([{ id: `${MINE}1`, title: 'A', status: 'pending' }]), removed('tree-plan')], [inPlan('A', { status: 'completed' })])).toEqual([])
     })
   })
 })

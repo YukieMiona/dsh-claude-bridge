@@ -70,7 +70,7 @@ export function timelineProgressPrompt(mode: TimelineProgressMode): string {
   }
   if (mode === 'tool') {
     return [
-      'Task progress: your tasks are mirrored into the DSH Timeline tree as ids "claude-<task id>".',
+      'Task progress: your tasks are mirrored into the DSH Timeline tree as ids "claude-<task id>". In a tree that was made with timeline_tree the id is "claude-<list key>-<task id>"; take it from the Timeline plan in the runtime context.',
       'After each step you finish, call mcp__dsh__timeline_tasks with { tasks: [{ id: "claude-<task id>", done: [stepsDone, stepsTotal], note: "<what changed>" }] }.',
       'When a task completes, also send details: one to three sentences with the outcome and evidence. Do not change status there; TaskUpdate owns status.',
       'Pass tree: the id of the task\'s tree, from the Timeline plan in the runtime context (the tree titled with the task\'s metadata.tree, or "Claude 待办").',
