@@ -207,8 +207,10 @@ export function treePatches(
     const parent = parents.get(record.id) ?? null
     const wanted = wantedStatus(record, byId, mode)
     // Units already in the tree (Claude wrote them with timeline_tasks) mean
-    // the work started; the Timeline refuses units on a pending task.
-    const status = wanted === 'pending' && (before?.done?.[0] ?? 0) > 0 ? before!.status : wanted
+    // the work started; the Timeline refuses units on a pending task. A task
+    // that comes back to this tree keeps its units too.
+    const started = before?.status === 'retired' ? 'active' : before?.status
+    const status = wanted === 'pending' && started !== undefined && (before?.done?.[0] ?? 0) > 0 ? started : wanted
     const title = clip(record.subject, TITLE_MAX)
     const description = rich ? clip(record.description ?? '', DESCRIPTION_MAX) : undefined
     const activeNote = rich && !group && status === 'active' && record.activeForm !== undefined ? clip(record.activeForm, NOTE_MAX) : undefined

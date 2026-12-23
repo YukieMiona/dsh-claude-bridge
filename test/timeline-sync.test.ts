@@ -158,6 +158,11 @@ describe('treePatches with units Claude wrote itself (tool mode)', () => {
     const before = { tasks: [{ id: 'claude-1', title: 'A', status: 'active', done: [1, 3] }] as never }
     expect(treePatches([{ id: '1', subject: 'A', status: 'pending' }], before, 'tool')).toEqual([])
   })
+
+  it('brings a retired task with units back as active', () => {
+    const before = { tasks: [{ id: 'claude-1', title: 'A', status: 'retired' as const, done: [1, 3] as const }] }
+    expect(treePatches([{ id: '1', subject: 'A', status: 'pending' }], before, 'tool')).toEqual([{ id: 'claude-1', status: 'active', note: 'Claude Code: in progress' }])
+  })
 })
 
 describe('trees and parents from task metadata', () => {
