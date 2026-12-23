@@ -33,6 +33,7 @@ import {
   type ClaudeActivityInput,
   type ClaudeTaskInfo,
   type ClaudeUsage,
+  type HandoffTiming,
   MAX_WORKFLOW_RESULT_CHARS,
   isWorkflowAgentParent,
   workflowAgentParent,
@@ -388,6 +389,7 @@ interface ActiveTurn {
   /** Whether this turn sent Claude a prompt of its own. False for a turn that
    *  only draws a scheduler-fired turn: that turn's result is then its answer. */
   promptSent?: boolean
+  handoff?: { timing: HandoffTiming; submitted: number }
   cursor: ClaudeActivityCursor
   /** Where each running task's progress line sits, by step and task id. */
   progressOrdinals: Map<string, number>
@@ -593,7 +595,39 @@ function signalAborted(signal: AbortSignal | undefined): boolean {
   return signal?.aborted === true
 }
 
+// Observe late timer ticks only during one admission attempt. Include an overdue
+// final tick even when submission runs before the next timers phase.
+function sampleAdmissionLag() {
+  const admitted = performance.now()
+  const interval = 50
+  let last = admitted
+  let peak: number | undefined
+  let at = 0
+  function observe(now: number) {
+    const lag = now - last - interval
+    last = now
+    if (lag >= 0 && (peak === undefined || lag > peak)) {
+      peak = lag
+      at = now - admitted
+    }
+  }
+  const timer = setInterval(() => observe(performance.now()), interval)
+  timer.unref?.()
+  return {
+    admitted,
+    record(timing: HandoffTiming, submitted: number) {
+      observe(submitted)
+      if (peak === undefined) return
+      timing.loopLagMaxMs = peak
+      timing.loopLagAtMs = at
+    },
+    dispose() { clearInterval(timer) },
+  }
+}
+
 interface TurnAdmission {
+  readonly queued: number
+  readonly queuedAt: number
   request: ClaudeTurnRequest
   resolve: (output: AsyncIterable<ClaudeTurnStreamEvent>) => void
   reject: (error: unknown) => void
@@ -1791,6 +1825,8 @@ export class ClaudeSupervisor {
       let complete: (() => void) | undefined
       const completion = new Promise<void>(done => { complete = done })
       const admission: TurnAdmission = {
+        queued: performance.now(),
+        queuedAt: Date.now(),
         request,
         resolve,
         reject,
@@ -1835,12 +1871,9 @@ export class ClaudeSupervisor {
       }
       const attemptedRevision = this.#admissionRevision
       admission.admitting = true
+      const lag = sampleAdmissionLag()
       try {
-        const output = await this.#runTurnAdmitted(
-          admission.request,
-          admission.waitedForCapacity,
-          admission.cancellation.signal,
-        )
+        const output = await this.#runTurnAdmitted(admission, lag)
         this.#finishTurnAdmission(admission, { output })
       } catch (error) {
         if (
@@ -1858,6 +1891,8 @@ export class ClaudeSupervisor {
           continue
         }
         this.#finishTurnAdmission(admission, { error })
+      } finally {
+        lag.dispose()
       }
     }
   }
@@ -1899,11 +1934,11 @@ export class ClaudeSupervisor {
     void operation.then(finished, finished)
   }
 
-  async #runTurnAdmitted(
-    request: ClaudeTurnRequest,
-    abortDuringAdmission: boolean,
-    cancellationSignal: AbortSignal,
-  ): Promise<AsyncIterable<ClaudeTurnStreamEvent>> {
+  async #runTurnAdmitted(admission: TurnAdmission, lag: ReturnType<typeof sampleAdmissionLag>): Promise<AsyncIterable<ClaudeTurnStreamEvent>> {
+    const { admitted } = lag
+    const timing: HandoffTiming = { admissionMs: admitted - admission.queued }
+    const { request, waitedForCapacity: abortDuringAdmission } = admission
+    const cancellationSignal = admission.cancellation.signal
     if (this.#disposed) throw new Error('dsh-claude: supervisor is disposed')
     if (cancellationSignal.aborted) throw abortFailure()
     if (signalAborted(request.signal)) throw abortFailure()
@@ -1964,7 +1999,9 @@ export class ClaudeSupervisor {
       if (kept === undefined) {
         const launch = this.#config.keeper?.()
         if (launch !== undefined) this.#restoreEnded(launch.root, sessionId)
+        const reading = performance.now()
         const projection = await this.#sidecar.read(sessionId)
+        timing.initialReadMs = performance.now() - reading
         const conversation = projection.rewind?.pending === undefined ? projection.binding?.claudeSessionId : undefined
         const received = conversation === undefined ? undefined : this.#received.get(conversation)
         if (received !== undefined && parts.every(part => part.id !== undefined && (received.has(part.id) || this.#handledFollowups.has(part.id)))) {
@@ -1984,6 +2021,7 @@ export class ClaudeSupervisor {
           abortDuringAdmission ? request.signal : undefined,
           cancellationSignal,
           kept?.dir,
+          timing,
         )
         if (kept !== undefined) {
           for (const uuid of kept.record.promptUuids) entry.sentPrompts.add(uuid)
@@ -2062,9 +2100,18 @@ export class ClaudeSupervisor {
       return this.#closedTurn(sessionId, ALREADY_SENT_TO_CLAUDE)
     }
     if (fresh.length === 0 && !drawOnly && !(endsProcess && pendingOnly.length > 0)) return closeAsSent()
+    // A model switch can initialize two entries. Sum the waits but retain
+    // only the last entry's readiness offset and its own keeper exchange.
+    const ready = (started: number) => {
+      const end = performance.now()
+      timing.initWaitMs = (timing.initWaitMs ?? 0) + (end - started)
+      timing.initReadyMs = end - admitted
+    }
     try {
+      const started = performance.now()
       const initialization = withAbort(entry.sdkInitialization, cancellationSignal)
       await (abortDuringAdmission ? withAbort(initialization, request.signal) : initialization)
+      ready(started)
     } catch (error) {
       await throwIfUnavailable()
       throw error
@@ -2115,6 +2162,8 @@ export class ClaudeSupervisor {
           request.thinkingMode,
           abortDuringAdmission ? request.signal : undefined,
           cancellationSignal,
+          undefined,
+          timing,
         )
       } catch (error) {
         await throwIfUnavailable()
@@ -2124,16 +2173,25 @@ export class ClaudeSupervisor {
       await throwIfUnavailable()
       this.#entries.set(sessionId, entry)
       try {
+        const started = performance.now()
         const initialization = withAbort(entry.sdkInitialization, cancellationSignal)
         await (abortDuringAdmission ? withAbort(initialization, request.signal) : initialization)
+        ready(started)
       } catch (error) {
         await throwIfUnavailable()
         throw error
       }
     } else {
-      await this.#syncPermissionMode(entry)
+      await this.#syncPermissionMode(entry, timing)
     }
     await throwIfUnavailable()
+    if (entry === createdForRequest && entry.process instanceof KeeperClaudeProcess) {
+      const span = entry.process.initializeSpan
+      if (span) {
+        timing.initSentMs = span.sent - admitted
+        timing.initRoundTripMs = span.received - span.sent
+      }
+    }
 
     const promptUuid = randomUUID()
     const turnEvents = request.agent.session.snapshotEvents()
@@ -2141,7 +2199,11 @@ export class ClaudeSupervisor {
     // The Host's own turn start, so the working line agrees with the Host's
     // clock and the closing line; the CLI may take seconds to start first.
     const hostTurnStart = turnStartTime(turnEvents, cursor.turn)
+    const reading = performance.now()
     const projection = await this.#sidecar.read(sessionId)
+    if (hostTurnStart !== undefined) timing.hostLeadMs = admission.queuedAt - hostTurnStart
+    timing.prepareMs = reading - admitted
+    timing.readMs = performance.now() - reading
     await throwIfUnavailable()
     cursor.nextOrdinal = projection.activities.reduce((next, activity) => (
       activity.turn === cursor.turn && activity.step === cursor.step
@@ -2205,15 +2267,22 @@ export class ClaudeSupervisor {
     entry.state = 'running'
     entry.lastUsedAt = Date.now()
     // The guess was at this prompt; it has been answered.
-    await this.#sidecar.writePromptSuggestion(sessionId, undefined).catch(() => undefined)
+    const clearing = performance.now()
+    await this.#sidecar.writePromptSuggestion(sessionId, undefined, timing).catch(() => undefined)
+    const snapshot = performance.now()
+    timing.suggestionMs = snapshot - clearing
+    if (timing.historyVerifyMs !== undefined) timing.suggestionVerifyMs = timing.historyVerifyMs
+    if (timing.headPublishMs !== undefined) timing.suggestionPublishMs = timing.headPublishMs
     await this.#captureWorktree(entry, cursor.turn)
+    const status = performance.now()
+    timing.snapshotMs = status - snapshot
     try {
       await this.#appendActivity(active, {
         kind: 'status',
         phase: 'started',
         title: 'Claude Code turn started',
         at: hostTurnStart ?? active.startedAt,
-      })
+      }, timing)
     } catch (error) {
       active.output.fail(error)
       entry.active = undefined
@@ -2221,6 +2290,8 @@ export class ClaudeSupervisor {
       await this.#disposeEntry(entry, 'turn start failed')
       throw error
     }
+    const composing = performance.now()
+    timing.statusMs = composing - status
     // The Host's to-do projection empties at every turn/start; a list Claude is
     // still working through carries over rather than vanishing until its next
     // update.
@@ -2306,6 +2377,15 @@ export class ClaudeSupervisor {
     this.#receive(conversation, notSent)
     const sentIds = fresh.flatMap(part => (part.id === undefined ? [] : [part.id]))
     if (sentIds.length > 0) entry.pendingIds.set(promptUuid, sentIds)
+    // A draw-only turn has no prompt. Do not attribute replayed output to new input.
+    if (!tookOverMidTurn && adoption === undefined) {
+      const submitted = performance.now()
+      timing.composeMs = submitted - composing
+      timing.submitMs = submitted - admission.queued
+      lag.record(timing, submitted)
+      active.handoff = { timing, submitted }
+      if (entry.process instanceof KeeperClaudeProcess) entry.process.measurePrompt(promptUuid, timing, submitted)
+    }
     this.#writePrompt(entry, prompt, promptUuid)
     return active.output
   }
@@ -2459,11 +2539,19 @@ export class ClaudeSupervisor {
     return mode === 'auto' && claudeModelRow(model)?.supportsAutoMode === false ? 'default' : mode
   }
 
-  async #syncPermissionMode(entry: SupervisorEntry): Promise<void> {
+  async #syncPermissionMode(entry: SupervisorEntry, timing?: HandoffTiming): Promise<void> {
+    const reading = timing ? performance.now() : 0
     const projection = await this.#sidecar.read(entry.sessionId)
+    const resolving = timing ? performance.now() : 0
     const mode = await this.#permissionModeFor(entry.ownerAgent.session.snapshotEvents(), projection.permissionMode, entry.model)
+    const resolved = timing ? performance.now() : 0
+    if (timing) {
+      timing.permissionReadMs = resolving - reading
+      timing.permissionResolveMs = resolved - resolving
+    }
     if (mode === entry.permissionMode) return
     await this.#control(entry, entry.query.setPermissionMode(mode), 'Claude Code permission mode switch')
+    if (timing) timing.permissionSwitchMs = performance.now() - resolved
     entry.permissionMode = mode
   }
 
@@ -2622,12 +2710,15 @@ export class ClaudeSupervisor {
     cancellationSignal?: AbortSignal,
     /** The directory of a keeper that already runs this session's Claude. */
     attachKeeper?: string,
+    timing?: HandoffTiming,
   ): Promise<SupervisorEntry> {
     const sessionId = agent.id as string
     const cwd = agentCwd(agent)
     const input = new AsyncQueue<SDKUserMessage>()
     const lifetime = new AbortController()
+    const importing = timing ? performance.now() : 0
     const projection = await this.#sidecar.importLegacy(sessionId, agent.session.snapshotEvents())
+    if (timing) timing.legacyImportMs = (timing.legacyImportMs ?? 0) + (performance.now() - importing)
     if (signalAborted(signal) || signalAborted(cancellationSignal)) throw abortFailure()
     const binding = projection.binding
     // A rewound session resumes at the kept turn's chain anchor, or drops its
@@ -2637,7 +2728,9 @@ export class ClaudeSupervisor {
     const pendingRewind = projection.rewind?.pending
     const forkAt = pendingRewind !== undefined && 'resumeAt' in pendingRewind ? pendingRewind.resumeAt : undefined
     const startFresh = pendingRewind !== undefined && 'fresh' in pendingRewind
+    const selecting = timing ? performance.now() : 0
     const permissionMode = await this.#permissionModeFor(agent.session.snapshotEvents(), projection.permissionMode, model)
+    if (timing) timing.initialPermissionMs = (timing.initialPermissionMs ?? 0) + (performance.now() - selecting)
     const entry = {
       sessionId,
       ownerAgent: agent,
@@ -2700,7 +2793,9 @@ export class ClaudeSupervisor {
     const cliModel = claudeModelValue(model)
     // A model change restarts the process (see runTurn), so the environment
     // chosen here holds for every turn this process runs.
+    const resolvingEnv = timing ? performance.now() : 0
     const extraEnv = await this.#processEnv(cliModel)
+    if (timing) timing.processEnvMs = (timing.processEnvMs ?? 0) + (performance.now() - resolvingEnv)
     const configuredKeeper = this.#config.keeper?.()
     const keeperLaunch = attachKeeper === undefined ? configuredKeeper : { ...configuredKeeper, attach: attachKeeper }
     if (signalAborted(signal) || signalAborted(cancellationSignal)) throw abortFailure()
@@ -2765,7 +2860,9 @@ export class ClaudeSupervisor {
       // otherwise stay on at every effort.
       settings: { teammateMode: 'in-process', ...(thinkingMode === undefined ? {} : { ultracode: thinkingMode === 'ultracode' }) } satisfies ClaudeSettings,
     }
+    const creating = timing ? performance.now() : 0
     entry.query = this.#queryFactory({ prompt: input, options })
+    if (timing) timing.queryCreateMs = (timing.queryCreateMs ?? 0) + (performance.now() - creating)
     entry.pump = this.#runDetached(() => this.#pump(entry))
     entry.sdkInitialization = withTimeout(
       entry.query.initializationResult(),
@@ -3114,6 +3211,7 @@ export class ClaudeSupervisor {
     switch (message.kind) {
       case 'text-delta':
         if (message.parentToolUseId !== undefined) return
+        this.#markFirstText(active, message.text)
         if (active.request !== undefined) active.request.streamed = true
         active.sawTextDelta = true
         active.text += message.text
@@ -3136,6 +3234,7 @@ export class ClaudeSupervisor {
         }
         if (active.request !== undefined) active.request.kept = true
         if (!active.sawTextDelta) {
+          this.#markFirstText(active, message.text)
           // Complete assistant text is the fallback when no partial text delta
           // streamed. Mark text-delta seen so that additional complete
           // assistant records sharing the same message.id (one per completed
@@ -3269,6 +3368,7 @@ export class ClaudeSupervisor {
         // counting them would double the clock against the main thread's tokens.
         if (message.parentToolUseId !== undefined) return
         if (message.phase === 'start') {
+          if (active.handoff) active.handoff.timing.firstFrameMs ??= performance.now() - active.handoff.submitted
           await this.#retractUnkeptProse(active)
           active.request = {
             segmentLength: active.segment.length,
@@ -3281,6 +3381,7 @@ export class ClaudeSupervisor {
           }
           active.requestOutputAt = undefined
         } else if (message.phase === 'token') {
+          if (active.handoff) active.handoff.timing.firstBlockMs ??= performance.now() - active.handoff.submitted
           active.requestOutputAt ??= Date.now()
           if (!active.outputStarted) {
             active.outputStarted = true
@@ -3375,6 +3476,13 @@ export class ClaudeSupervisor {
     }
   }
 
+  #markFirstText(active: ActiveTurn, text: string): void {
+    const sample = active.handoff
+    if (sample && sample.timing.firstTextMs === undefined && text.trim()) {
+      sample.timing.firstTextMs = performance.now() - sample.submitted
+    }
+  }
+
   /** The turn's accounting with its wall clock attached. The transcript draws
    *  this line itself under the plugin renderer: activities carry no
    *  timestamps, so a duration it did not measure is a duration nobody has. */
@@ -3382,6 +3490,7 @@ export class ClaudeSupervisor {
     const now = Date.now()
     return {
       ...usage,
+      ...(active.handoff ? { handoff: active.handoff.timing } : {}),
       durationMs: Math.max(0, now - active.startedAt),
       ...(active.firstOutputAt === undefined ? {} : { ttftMs: Math.max(0, active.firstOutputAt - active.startedAt) }),
       ...(active.decodeMs > 0 && active.decodeTokens > 0 ? { decodeMs: active.decodeMs, decodeTokens: active.decodeTokens } : {}),
@@ -3738,6 +3847,7 @@ export class ClaudeSupervisor {
     result: Extract<NormalizedSdkMessage, { kind: 'result' }>,
   ): Promise<void> {
     if (!active.sawTextDelta && active.text.length === 0 && result.text !== undefined) {
+      this.#markFirstText(active, result.text)
       active.text = result.text
       active.transcriptText = result.text
       await this.#upsertTranscriptText(active)
@@ -3951,6 +4061,7 @@ export class ClaudeSupervisor {
       active.output.fail(new Error(message))
     } else {
       if (!active.sawTextDelta && active.text.length === 0 && result.text !== undefined) {
+        this.#markFirstText(active, result.text)
         active.text = result.text
         active.transcriptText = result.text
         await this.#upsertTranscriptText(active)
@@ -4199,7 +4310,7 @@ export class ClaudeSupervisor {
     active.transcriptTextOrdinal = undefined
   }
 
-  async #appendActivity(active: ActiveTurn, input: ClaudeActivityInput): Promise<void> {
+  async #appendActivity(active: ActiveTurn, input: ClaudeActivityInput, timing?: HandoffTiming): Promise<void> {
     const activity = slimTaskActivity(input)
     // A task's progress line replaces its previous one. Kept as separate
     // records, a long subagent left hundreds of them, and a session's history
@@ -4242,7 +4353,7 @@ export class ClaudeSupervisor {
       turn: away?.turn ?? active.cursor.turn,
       step: away?.step ?? active.cursor.step,
       ordinal,
-    })
+    }, timing)
   }
 
   #callHomesFor(sessionId: string): CallHomes {

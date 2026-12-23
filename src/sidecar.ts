@@ -18,6 +18,7 @@ import {
   type ClaudeActivityEvent,
   type ClaudeActivityInput,
   type ClaudeActivityKind,
+  type HandoffTiming,
   type ClaudeSessionBoundEvent,
   type ClaudeTaskInfo,
   type ClaudeTasksEvent,
@@ -716,12 +717,13 @@ export class ClaudeSidecarRepository {
   appendActivity(
     sessionId: string,
     value: ClaudeActivityInput & { turn: number; step: number; ordinal: number },
+    timing?: HandoffTiming,
   ): Promise<ClaudeSidecarProjection> {
     const normalized = normalizeActivity(value)
     return this.#update(sessionId, current => ({
       ...current,
       activities: mergeActivities(current.activities, [normalized]),
-    }), false, { kind: 'activity', activity: normalized })
+    }), false, { kind: 'activity', activity: normalized }, timing)
   }
 
   /** Record the mode the selector picked. No delta: the projection carries
@@ -732,12 +734,12 @@ export class ClaudeSidecarRepository {
 
   /** Offer (or, with undefined, withdraw) the next-prompt suggestion. A write
    *  that changes nothing is skipped, so clearing at every turn start is free. */
-  writePromptSuggestion(sessionId: string, value: string | undefined): Promise<ClaudeSidecarProjection> {
+  writePromptSuggestion(sessionId: string, value: string | undefined, timing?: HandoffTiming): Promise<ClaudeSidecarProjection> {
     const text = value === undefined ? undefined : redactText(value, MAX_PROMPT_SUGGESTION_CHARS)
     return this.#update(sessionId, ({ promptSuggestion: _previous, ...current }) => ({
       ...current,
       ...(text === undefined ? {} : { promptSuggestion: text }),
-    }), true, text === undefined ? { kind: 'promptSuggestion' } : { kind: 'promptSuggestion', value: text })
+    }), true, text === undefined ? { kind: 'promptSuggestion' } : { kind: 'promptSuggestion', value: text }, timing)
   }
 
   writeTasks(sessionId: string, value: readonly ClaudeTaskInfo[]): Promise<ClaudeSidecarProjection> {
@@ -839,9 +841,12 @@ export class ClaudeSidecarRepository {
     change: (current: ClaudeSidecarProjection) => Omit<ClaudeSidecarProjection, 'revision' | 'schemaVersion'> & Partial<Pick<ClaudeSidecarProjection, 'revision' | 'schemaVersion'>>,
     skipUnchanged = false,
     delta?: ClaudeSidecarDelta,
+    timing?: HandoffTiming,
   ): Promise<ClaudeSidecarProjection> {
+    const queued = timing ? performance.now() : 0
     const previous = this.#pending.get(sessionId) ?? Promise.resolve()
     const operation = previous.catch(() => undefined).then(async () => {
+      if (timing) timing.stateQueueMs = (timing.stateQueueMs ?? 0) + (performance.now() - queued)
       const current = await this.#base(sessionId)
       const changed = change(current)
       if (changed.activities.length > MAX_ACTIVITIES) {
@@ -853,7 +858,7 @@ export class ClaudeSidecarRepository {
         schemaVersion: SIDECAR_SCHEMA_VERSION,
         revision: current.revision + 1,
       }
-      await this.#writeNow(sessionId, next)
+      await this.#writeNow(sessionId, next, timing)
       this.#latest.set(sessionId, Promise.resolve(next))
       if (delta !== undefined) this.#notify(sessionId, delta)
       return next
@@ -915,7 +920,8 @@ export class ClaudeSidecarRepository {
     return projection
   }
 
-  async #writeNow(sessionId: string, projection: ClaudeSidecarProjection): Promise<void> {
+  async #writeNow(sessionId: string, projection: ClaudeSidecarProjection, timing?: HandoffTiming): Promise<void> {
+    const checking = timing ? performance.now() : 0
     await mkdir(this.root, { recursive: true, mode: 0o700 })
     await chmod(this.root, 0o700)
     const target = this.#path(sessionId)
@@ -925,7 +931,8 @@ export class ClaudeSidecarRepository {
       const lock = await lockSession(target, this.#lockTimeoutMs)
       try {
         await this.#checkGeneration(sessionId, target)
-        await this.#publishProjection(sessionId, target, projection, lock, this.#history.get(sessionId))
+        if (timing) timing.stateCheckMs = (timing.stateCheckMs ?? 0) + (performance.now() - checking)
+        await this.#publishProjection(sessionId, target, projection, lock, this.#history.get(sessionId), timing)
       } finally {
         await unlockSession(lock)
       }
@@ -968,6 +975,7 @@ export class ClaudeSidecarRepository {
     projection: ClaudeSidecarProjection,
     lock: SessionLock,
     previous?: ActivityHistory,
+    timing?: HandoffTiming,
   ): Promise<void> {
     const rows = projection.activities
     // Merges preserve unchanged objects. Keep late insertions and replacements in the head,
@@ -983,28 +991,40 @@ export class ClaudeSidecarRepository {
       const stable = rows.filter(row => !hot.has(row))
       history = undefined
       if (stable.length) {
+        const rotating = timing ? performance.now() : 0
         const data = JSON.stringify(stable)
         const digest = digestOf(data)
         const slot = previous?.slot === 0 ? 1 : 0
         await assertLocked(lock)
         const version = await publish(historyPath(target, slot), data)
         history = { digest, slot, stamp: version, rows: new Set(stable) }
+        if (timing) timing.historyRotateMs = (timing.historyRotateMs ?? 0) + (performance.now() - rotating)
       }
     }
     // Equal timestamps and sizes do not prove that the on-disk bytes survived unchanged.
     // Check the raw bytes without parsing, normalizing or serializing the archived objects.
     if (history && history === previous) {
+      const start = timing ? performance.now() : 0
       const data = await readFile(historyPath(target, history.slot))
+      const hashing = timing ? performance.now() : 0
       if (digestOf(data) !== history.digest) throw new Error('dsh-claude: sidecar history checksum mismatch')
+      if (timing) {
+        const end = performance.now()
+        timing.historyReadMs = (timing.historyReadMs ?? 0) + (hashing - start)
+        timing.historyHashMs = (timing.historyHashMs ?? 0) + (end - hashing)
+        timing.historyVerifyMs = (timing.historyVerifyMs ?? 0) + (end - start)
+      }
     }
     const head = history === undefined ? projection : {
       ...projection, schemaVersion: SPLIT_SCHEMA_VERSION, history: history.digest, slot: history.slot, activities: tail,
     }
+    const headStart = timing ? performance.now() : 0
     const body = `${JSON.stringify(head)}\n`
     await assertLocked(lock)
     // A failed head rename leaves a new slot unreferenced. The next rotation replaces it.
     // Do not delete it: after a takeover of a stale lock, that slot can hold another writer's commit.
     const version = await publish(target, body)
+    if (timing) timing.headPublishMs = (timing.headPublishMs ?? 0) + (performance.now() - headStart)
     this.#generation.set(sessionId, { stamp: version, digest: digestOf(body) })
     if (history) this.#history.set(sessionId, history)
     else this.#history.delete(sessionId)

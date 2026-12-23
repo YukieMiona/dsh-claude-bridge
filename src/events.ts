@@ -32,7 +32,22 @@ export type ClaudeActivityPhase =
   | 'denied'
   | 'failed'
 
+// Only fixed, numeric durations can cross the sidecar boundary. Missing means unobserved.
+const HANDOFF_FIELDS = [
+  'hostLeadMs', 'admissionMs', 'prepareMs', 'readMs', 'suggestionMs', 'snapshotMs',
+  'statusMs', 'composeMs', 'submitMs', 'historyVerifyMs', 'sdkWriteMs', 'keeperWriteMs',
+  'firstFrameMs', 'firstBlockMs', 'firstTextMs',
+  'initialReadMs', 'legacyImportMs', 'initialPermissionMs', 'processEnvMs', 'queryCreateMs',
+  'initSentMs', 'initRoundTripMs', 'initWaitMs', 'initReadyMs',
+  'permissionReadMs', 'permissionResolveMs', 'permissionSwitchMs',
+  'stateQueueMs', 'stateCheckMs', 'historyReadMs', 'historyHashMs', 'historyRotateMs', 'headPublishMs',
+  'suggestionVerifyMs', 'suggestionPublishMs', 'loopLagMaxMs', 'loopLagAtMs',
+] as const
+export type HandoffTiming = Partial<Record<typeof HANDOFF_FIELDS[number], number>>
+
 export interface ClaudeUsage {
+  /** One sample on the existing final usage activity of an ordinary turn. */
+  handoff?: HandoffTiming
   inputTokens?: number
   outputTokens?: number
   cacheReadTokens?: number
@@ -268,7 +283,21 @@ export function normalizeActivity(
   if (detail !== undefined) normalized.detail = detail
   if (activity.text !== undefined) normalized.text = redactText(activity.text, MAX_TRANSCRIPT_TEXT_CHARS)
   if (activity.isError !== undefined) normalized.isError = activity.isError
-  if (activity.usage !== undefined) normalized.usage = { ...activity.usage }
+  if (activity.usage !== undefined) {
+    // Older readers accepted a null usage row as empty usage.
+    const { handoff, ...usage } = activity.usage ?? {}
+    normalized.usage = usage
+    if (handoff && typeof handoff === 'object' && !Array.isArray(handoff)) {
+      const durations: HandoffTiming = {}
+      for (const name of HANDOFF_FIELDS) {
+        const ms = handoff[name]
+        if (typeof ms === 'number' && Number.isFinite(ms) && ms >= 0 && ms <= Number.MAX_SAFE_INTEGER) {
+          durations[name] = Math.round(ms)
+        }
+      }
+      if (Object.keys(durations).length) normalized.usage.handoff = durations
+    }
+  }
   if (isClaudeRenderMode(activity.renderer)) normalized.renderer = activity.renderer
   if (activity.answer === true) normalized.answer = true
   if (activity.anchored === true) normalized.anchored = true
