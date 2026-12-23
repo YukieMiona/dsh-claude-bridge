@@ -11,13 +11,20 @@ import { readFileSync } from 'node:fs'
 
 export const GO_GATEWAY = 'http://127.0.0.1:3425'
 
-/** Variables that pick the endpoint, credentials or model of a Claude Code
- *  turn. A turn with a route of its own sets the ones it needs and drops the
- *  rest. */
-export const ROUTE_VARIABLE = /^(?:ANTHROPIC_|CLAUDE_CODE_USE_|AWS_BEARER_TOKEN_BEDROCK$)/u
+/** What a turn on this route gets from the Host: enough to start, to find its
+ *  folders and to reach the gateway. A list of what to drop never ends, and a
+ *  name that is missing there would hand a credential to the gateway. */
+const PASSED_ON = new RegExp(`^(?:${[
+  'PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'TERM', 'TZ', 'LANG', 'LANGUAGE', 'LC_\\w+', 'TMPDIR', 'TMP', 'TEMP',
+  'XDG_\\w+_HOME', 'XDG_RUNTIME_DIR', 'LD_LIBRARY_PATH', 'NIX_LD\\w*', 'CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_TMPDIR',
+  '(?:HTTPS?|ALL|NO)_PROXY', 'CLAUDE_CODE_PROXY_RESOLVES_HOSTS', 'NODE_EXTRA_CA_CERTS', 'SSL_CERT_(?:FILE|DIR)', 'CLAUDE_CODE_CERT_STORE',
+  // Windows
+  'PATHEXT', 'SYSTEMROOT', 'SYSTEMDRIVE', 'WINDIR', 'COMSPEC', 'USERNAME', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'APPDATA', 'LOCALAPPDATA',
+  'PROGRAMDATA', 'PROGRAMFILES(?:\\(X86\\))?', 'PROGRAMW6432', 'OS', 'PROCESSOR_ARCHITECTURE', 'NUMBER_OF_PROCESSORS', 'CLAUDE_CODE_GIT_BASH_PATH',
+].join('|')})$`, 'iu')
 
-/** Run a turn on this route with `settingSources: []`: the `env` block of a
- *  settings file overrides the environment, and with it the route. */
+/** Run a turn on this route with `settingSources: []`, so that no hook or
+ *  plugin of the user runs in it. */
 export interface GoRoute {
   readonly model: string
   readonly env: Record<string, string | undefined>
@@ -38,13 +45,15 @@ export function goRoute(
   }
   if (key.length === 0) return undefined
   const routed = model.includes('/') ? model : `opencode-go/${model}`
-  // The gateway has its own key: no Claude or other gateway credential of the Host goes into this process.
-  const rest = Object.fromEntries(Object.entries(env)
-    .filter(([name]) => !ROUTE_VARIABLE.test(name) && !name.startsWith('CLAUDE_CODE_OAUTH_')))
   return {
     model: routed,
     env: {
-      ...rest,
+      ...Object.fromEntries(Object.entries(env).filter(([name]) => PASSED_ON.test(name))),
+      // Claude Code then leaves out its saved login key, and ignores the
+      // endpoint and credentials in ~/.claude.json and in managed settings.
+      CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST: '1',
+      // The user's own opt-outs can sit in the settings that this turn does not read.
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
       ANTHROPIC_BASE_URL: env.CLAUDE_GO_GATEWAY || GO_GATEWAY,
       ANTHROPIC_AUTH_TOKEN: key,
       // Claude Code's own background helpers must stay on a model Go serves.

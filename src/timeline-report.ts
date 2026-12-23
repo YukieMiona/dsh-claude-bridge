@@ -112,7 +112,7 @@ export async function answerTimelineReport(
             // hooks, CLAUDE.md rules and the coding-agent prompt would add findings
             // to a report that must use only the record. On the Claude route user
             // settings still load, for the same authentication sources as conversation
-            // turns. The Go route has its own, which settings would override.
+            // turns. The Go route has its own.
             cwd: tmpdir(),
             abortController: attempt.controller,
             model: route?.model ?? TIMELINE_REPORT_MODEL,

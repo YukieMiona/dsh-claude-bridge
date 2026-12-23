@@ -26,7 +26,7 @@ import { query as claudeQuery, type Options as ClaudeOptions, type Query } from 
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { RECAP_RECORD_TYPE, type RecapRouteChoice } from './constants.ts'
 import { redactText } from './events.ts'
-import { attemptController, goRoute, ROUTE_VARIABLE } from './go-route.ts'
+import { attemptController, goRoute } from './go-route.ts'
 import { SESSION_TITLE_GO_MODEL, SESSION_TITLE_MODEL } from './session-title.ts'
 import { SCHEDULED_TURN_ALREADY_SHOWN } from './supervisor.ts'
 
@@ -57,6 +57,10 @@ export interface RecapRoute {
 /** magpie's id for Haiku on the signed-in Claude Code subscription. Its
  *  `auto/` group ids may pick another provider. */
 export const GATEWAY_RECAP_MODEL = 'claude/claude-haiku-5-5'
+
+/** Variables that pick the endpoint, credentials or model of a Claude Code
+ *  turn. The recap sets its own and drops the rest. */
+const ROUTE_VARIABLE = /^(?:ANTHROPIC_|CLAUDE_CODE_USE_|AWS_BEARER_TOKEN_BEDROCK$)/u
 
 function userSettingsEnv(file: string): Record<string, unknown> {
   try {

@@ -9,13 +9,16 @@ describe('OpenCode Go route for side tasks', () => {
     expect(Object.keys(route!.env).filter(name => name === 'ANTHROPIC_API_KEY' || name.startsWith('CLAUDE_CODE_OAUTH'))).toEqual([])
   })
 
-  it('drops what another gateway or cloud provider of the Host needs', () => {
-    const route = goRoute('x', {
-      ANTHROPIC_AUTH_TOKEN: 'other', ANTHROPIC_CUSTOM_HEADERS: 'x-api-key: other', ANTHROPIC_BASE_URL: 'https://gateway.example', ANTHROPIC_FOUNDRY_API_KEY: 'cloud',
-      AWS_BEARER_TOKEN_BEDROCK: 'cloud', CLAUDE_CODE_USE_BEDROCK: '1', CLAUDE_CODE_USE_VERTEX: '1', HTTPS_PROXY: 'http://proxy.example', CLAUDE_GO_KEY_FILE: '/k',
-    }, () => 'k-1')
-    expect(Object.entries(route!.env).filter(([, value]) => /other|cloud|gateway\.example/u.test(String(value)) || value === '1')).toEqual([])
-    expect(route?.env).toMatchObject({ ANTHROPIC_AUTH_TOKEN: 'k-1', ANTHROPIC_BASE_URL: 'http://127.0.0.1:3425', HTTPS_PROXY: 'http://proxy.example' })
+  it('passes on only what the turn needs to start and to reach the gateway', () => {
+    const needed = { PATH: '/bin', HOME: '/home/u', LC_ALL: 'C.UTF-8', https_proxy: 'http://proxy.example', NODE_EXTRA_CA_CERTS: '/ca.pem', SystemRoot: 'C:\\Windows', 'ProgramFiles(x86)': 'C:\\Programs' }
+    const other = {
+      ANTHROPIC_CUSTOM_HEADERS: 'x-api-key: other', ANTHROPIC_FOUNDRY_API_KEY: 'other', AWS_SECRET_ACCESS_KEY: 'other', AWS_PROFILE: 'other', GOOGLE_APPLICATION_CREDENTIALS: '/other',
+      CLAUDE_CODE_USE_BEDROCK: '1', CLAUDE_CODE_CLIENT_KEY: '/other', CLAUDE_CODE_HOST_CREDS_FILE: '/other', CLAUDE_CODE_EXTRA_BODY: '{}', CLAUDE_CODE_REMOTE: '1', GITHUB_TOKEN: 'other',
+      MY_PATH: 'other', PATH_TOKEN: 'other', NEW_SECRET: 'other',
+    }
+    const alone = goRoute('x', { CLAUDE_GO_KEY_FILE: '/k' }, () => 'k-1')!.env
+    expect(goRoute('x', { ...needed, ...other, ANTHROPIC_AUTH_TOKEN: 'other', ANTHROPIC_BASE_URL: 'https://other.example', CLAUDE_GO_KEY_FILE: '/k' }, () => 'k-1')?.env).toEqual({ ...needed, ...alone })
+    expect(alone).toMatchObject({ CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST: '1', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1' })
   })
 
   it('is off when the key file is unset, cannot be read or is empty', () => {
