@@ -75,6 +75,7 @@ import {
 // (before 0.2.1) must still load the plugin; its rows then draw themselves.
 import * as dshSession from '@deepseek-ai/dsh-session'
 import { createManagedClaudeSpawner, type ClaudeProcess } from './spawn.ts'
+import { readKeeperInfo } from './keeper-client.ts'
 import { detachedKeepers, endedKeeperRecords, hasAdoptRecord, keeperTrace, KeeperClaudeProcess, removeAdoptRecord, writeAdoptRecord, type KeeperAdoptRecord, type KeeperLaunch } from './keeper-spawn.ts'
 import { captureWorktreeTree } from './worktree-snapshot.ts'
 import { hostJobKind, hostJobProgress, type ClaudeHostJobs } from './host-jobs.ts'
@@ -487,6 +488,12 @@ interface SupervisorEntry {
   disposeReason?: string
   cwd: string
   model: string
+  /** When this Claude process started; an adopted one started under an earlier Host. */
+  processStartedAt: number
+  /** The concrete model the newest system/init named. */
+  reportedModel: string | undefined
+  /** The model whose context window this process has already reported. */
+  windowLearnedFor: string | undefined
   thinkingMode: ClaudeThinkingMode | undefined
   permissionMode: PermissionMode
   state: ClaudeSupervisorState
@@ -930,7 +937,7 @@ export class ClaudeSupervisor {
   readonly #processEnv: (model: string) => Promise<Record<string, string> | undefined>
   readonly #dshTools: (sessionId: string) => McpSdkServerConfigWithInstance | undefined
   readonly #dshToolCall: (sessionId: string) => DshToolCall | undefined
-  readonly #contextWindows = new Map<string, number>()
+  readonly #contextWindows = new Map<string, { readonly tokens: number; readonly processStartedAt: number }>()
   /** The last slash-command catalog read in each working folder, and the
    *  request in flight for a folder with no catalog yet. */
   readonly #commandCatalogs = new Map<string, readonly SlashCommand[]>()
@@ -1053,15 +1060,24 @@ export class ClaudeSupervisor {
   }
 
   /** Cache a window under both the selector id the caller asked for and the
-   *  concrete model the CLI reports, so either name resolves it later. */
-  #recordContextWindow(model: string, usage: SDKControlGetContextUsageResponse): void {
-    const contextWindow = usage.rawMaxTokens > 0 ? usage.rawMaxTokens : usage.maxTokens
-    if (contextWindow <= 0) return
-    this.#contextWindows.set(model, contextWindow)
-    this.#contextWindows.set(usage.model, contextWindow)
+   *  concrete model the CLI reports, so either name resolves it later.
+   *
+   *  A selector is an alias: a CLI update moves it to another model, and a
+   *  settings change gives the same model another window. A process reads both
+   *  once, when it starts, so the newest process holds the current answer and
+   *  an older one that is still running must not put its own back. */
+  #recordContextWindow(entry: SupervisorEntry, usage: SDKControlGetContextUsageResponse): void {
+    const tokens = usage.rawMaxTokens > 0 ? usage.rawMaxTokens : usage.maxTokens
+    if (tokens <= 0) return
+    const { processStartedAt } = entry
+    for (const name of [entry.model, usage.model]) {
+      const known = this.#contextWindows.get(name)
+      if (known === undefined || known.processStartedAt <= processStartedAt) this.#contextWindows.set(name, { tokens, processStartedAt })
+    }
   }
 
-  /** Learn a model's context window the first time a turn finishes on it.
+  /** Learn the context window once for each Claude process and each model that
+   *  the process reports, when a turn finishes on it.
    *
    *  DSH hides its context meter entirely unless the route publishes a
    *  capacity, and these numbers move with Claude releases — so none are
@@ -1074,24 +1090,26 @@ export class ClaudeSupervisor {
    *  session once per entry. And nothing is lost by waiting: the meter needs a
    *  usage sample too, and no turn has reported one before the first turn ends.
    *
-   *  Best-effort — a failure leaves the window unknown (the meter stays hidden,
-   *  exactly as before) and the next completed turn tries again. */
+   *  Best-effort — a failure keeps what is known (with nothing known, the meter
+   *  stays hidden) and the next completed turn tries again. */
   async #learnContextWindow(entry: SupervisorEntry): Promise<void> {
-    if (this.#contextWindows.has(entry.model)) return
+    const model = entry.reportedModel ?? entry.model
+    if (entry.windowLearnedFor === model) return
     try {
       const usage = await withTimeout(
         entry.query.getContextUsage(),
         CLAUDE_METADATA_TIMEOUT_MS,
         'Claude context window probe',
       )
-      this.#recordContextWindow(entry.model, usage)
+      this.#recordContextWindow(entry, usage)
+      entry.windowLearnedFor = model
     } catch {
       // Intentionally silent: this is opportunistic chrome, never turn-critical.
     }
   }
 
   contextWindow(model: string): number | undefined {
-    return this.#contextWindows.get(model)
+    return this.#contextWindows.get(model)?.tokens
   }
 
   /** Raw `/usage` payload, read over a session's existing process. Only the
@@ -2616,6 +2634,9 @@ export class ClaudeSupervisor {
       ownerAgent: agent,
       cwd,
       model,
+      processStartedAt: (attachKeeper === undefined ? undefined : readKeeperInfo(attachKeeper)?.startedAt) ?? Date.now(),
+      reportedModel: undefined,
+      windowLearnedFor: undefined,
       thinkingMode,
       permissionMode,
       state: 'starting' as ClaudeSupervisorState,
@@ -2820,6 +2841,7 @@ export class ClaudeSupervisor {
       }
       entry.initialized = true
       entry.namesPrompts = message.namesPrompts
+      if (message.model !== undefined) entry.reportedModel = message.model
       entry.claudeSessionId = message.sessionId
       entry.state = entry.active === undefined ? 'idle' : 'running'
       // A CLI without prompt lifecycle frames sends system/init as each turn
