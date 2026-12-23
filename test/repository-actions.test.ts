@@ -492,19 +492,22 @@ describe('repository branch update', () => {
     expect(argv.at(-1)).toEqual(['C:/bin/git.exe', 'push'])
   })
 
-  it('reports conflicted files and leaves the rebase in place', async () => {
+  it.each([
+    ['C:/repo', ['src/a.ts', 'src/b.ts']],
+    ['C:/repo/src/deep', ['../a.ts', '../b.ts']],
+  ])('reports conflicted files as seen from %s and leaves the rebase in place', async (cwd, conflicts) => {
     const fake = runtime([
       ...previewResults(''),
       ...previewResults(''),
       { stdout: '' },
       { stdout: '', exitCode: 1 },
-      { stdout: 'src/a.ts\nsrc/b.ts\n' },
+      { stdout: 'src/a.ts\0src/b.ts\0' },
     ])
     const service = new RepositoryActionService(fake, 'claude')
-    const preview = await service.preview('C:/repo')
-    await expect(service.execute('C:/repo', {
+    const preview = await service.preview(cwd)
+    await expect(service.execute(cwd, {
       action: 'update-branch', fingerprint: preview.fingerprint, message: '', includeUnstaged: false, baseBranch: 'master',
-    })).resolves.toEqual({ commit: head, pushed: false, conflicts: ['src/a.ts', 'src/b.ts'] })
+    })).resolves.toEqual({ commit: head, pushed: false, conflicts })
     expect(fake.spawn.mock.calls.every(call => !call[0].argv.includes('--abort'))).toBe(true)
   })
 
@@ -560,25 +563,28 @@ describe('stopped operation resolution', () => {
     const gitDir = await rebaseDir()
     const fake = runtime([
       { stdout: `C:/repo\n${gitDir}\n` },
-      { stdout: 'src/a.ts\n' },
+      { stdout: 'src/a.ts\0' },
     ])
     await expect(new RepositoryActionService(fake, 'claude').execute('C:/repo', {
       action: 'resolve-continue', fingerprint: '', message: '', includeUnstaged: false,
     })).rejects.toMatchObject({ code: 'unresolved-conflicts' })
   })
 
-  it('reports the next commit that stops instead of failing the resume', async () => {
+  it.each([
+    ['C:/repo', 'src/b.ts'],
+    ['C:/repo/docs', '../src/b.ts'],
+  ])('reports the next commit that stops instead of failing the resume, in %s', async (cwd, conflict) => {
     const gitDir = await rebaseDir()
     const fake = runtime([
       { stdout: `C:/repo\n${gitDir}\n` },
       { stdout: '' },
       { stdout: '', exitCode: 1 },
-      { stdout: 'src/b.ts\n' },
+      { stdout: 'src/b.ts\0' },
       { stdout: `${head}\n` },
     ])
-    await expect(new RepositoryActionService(fake, 'claude').execute('C:/repo', {
+    await expect(new RepositoryActionService(fake, 'claude').execute(cwd, {
       action: 'resolve-continue', fingerprint: '', message: '', includeUnstaged: false, push: true,
-    })).resolves.toEqual({ commit: head, pushed: false, conflicts: ['src/b.ts'] })
+    })).resolves.toEqual({ commit: head, pushed: false, conflicts: [conflict] })
   })
 
   it('aborts the operation and never pushes what it rolled back', async () => {

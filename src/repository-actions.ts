@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
-import { basename } from 'node:path'
+import { realpath } from 'node:fs/promises'
+import { basename, join, relative, sep } from 'node:path'
 import type { SubprocessHandle, SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import { diffFuncnameArgs } from './diff-funcname.ts'
 import { detectRepositoryOperation } from './repository-status.ts'
@@ -200,9 +201,19 @@ export function parseRepositoryActionStatus(output: string): readonly Repository
   return [...files.values()].sort((left, right) => left.path.localeCompare(right.path))
 }
 
+/** Lists the unmerged files, each name as it is and from the root. */
+const UNMERGED = ['diff', '--name-only', '-z', '--diff-filter=U', '--'] as const
+
 function conflictPaths(result: CommandResult): readonly string[] {
   if (result.exitCode !== 0 || result.lossy) return []
-  return result.stdout.split(/\r?\n/u).filter(line => line.length > 0).slice(0, 100)
+  return result.stdout.split('\0').filter(path => path.length > 0).slice(0, 100)
+}
+
+/** The same files named from the folder of the session: Claude is asked there to resolve them. */
+async function namedFrom(cwd: string, root: string, paths: readonly string[]): Promise<readonly string[]> {
+  // Git names the root without links, so the folder needs the same form.
+  const from = await realpath(cwd).catch(() => cwd)
+  return paths.map(path => relative(from, join(root, path)).split(sep).join('/'))
 }
 
 function fallbackCommitMessage(files: readonly RepositoryActionFile[]): string {
@@ -478,14 +489,14 @@ export class RepositoryActionService {
       await this.#mustRun(git, ['fetch', 'origin', '--', base], before.root, REMOTE_TIMEOUT_MS, 'fetch-failed', 'Git could not fetch the base branch.')
       const merged = await this.#run(git, method === 'rebase' ? ['rebase', '--', `origin/${base}`] : ['merge', '--no-edit', '--', `origin/${base}`], before.root, REMOTE_TIMEOUT_MS)
       if (merged.exitCode !== 0 || merged.lossy) {
-        const conflicts = conflictPaths(await this.#run(git, ['diff', '--name-only', '--diff-filter=U', '--'], before.root, GIT_TIMEOUT_MS))
+        const conflicts = conflictPaths(await this.#run(git, UNMERGED, before.root, GIT_TIMEOUT_MS))
         if (conflicts.length === 0) {
           await this.#run(git, [method, '--abort'], before.root, GIT_TIMEOUT_MS).catch(() => undefined)
           throw new RepositoryActionError('merge-failed', `Git could not ${method} the base branch.`)
         }
         // Leave the conflicted tree in place: resolving it is the next step.
         this.#invalidate(before.root)
-        return { commit: before.head, pushed: false, conflicts }
+        return { commit: before.head, pushed: false, conflicts: await namedFrom(cwd, before.root, conflicts) }
       }
       const mergedHead = (await this.#mustRun(git, ['rev-parse', 'HEAD'], before.root, GIT_TIMEOUT_MS, 'merge-failed', 'The updated commit could not be verified.')).stdout.trim()
       try {
@@ -564,7 +575,7 @@ export class RepositoryActionService {
       this.#invalidate(root)
       return { commit: await this.#head(git, root), pushed: false }
     }
-    const unmerged = conflictPaths(await this.#run(git, ['diff', '--name-only', '--diff-filter=U', '--'], root, GIT_TIMEOUT_MS))
+    const unmerged = conflictPaths(await this.#run(git, UNMERGED, root, GIT_TIMEOUT_MS))
     if (unmerged.length > 0) throw new RepositoryActionError('unresolved-conflicts', 'Resolve and stage every conflicted file before continuing.')
     // `core.editor=true` accepts the prepared message: nothing here can host an
     // editor, and a rebase that opens one would hang until the timeout.
@@ -573,8 +584,8 @@ export class RepositoryActionService {
     if (continued.exitCode !== 0 || continued.lossy) {
       // A rebase replays commit by commit, so the next one can stop on its own
       // conflicts: that is progress, not a failure, and it keeps the panel open.
-      const next = conflictPaths(await this.#run(git, ['diff', '--name-only', '--diff-filter=U', '--'], root, GIT_TIMEOUT_MS))
-      if (next.length > 0) return { commit: await this.#head(git, root), pushed: false, conflicts: next }
+      const next = conflictPaths(await this.#run(git, UNMERGED, root, GIT_TIMEOUT_MS))
+      if (next.length > 0) return { commit: await this.#head(git, root), pushed: false, conflicts: await namedFrom(cwd, root, next) }
       const reason = continued.stderr.split(/\r?\n/u).map(line => line.trim()).filter(line => line.length > 0).at(-1)
       throw new RepositoryActionError('continue-failed', reason === undefined || reason.length === 0 ? `Git could not continue the ${operation}.` : reason)
     }
