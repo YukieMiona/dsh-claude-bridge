@@ -14,7 +14,9 @@
  *
  *  A tree made with timeline_tree has no list key and can hold the tasks of
  *  its author and of several lists. When metadata.tree names one, the tasks go
- *  there, and each task's id carries the key instead (sharedPrefix). */
+ *  there, and each task's id carries the key instead (sharedPrefix). Not in
+ *  the mode `tool`: Claude writes to its tasks by id there and does not know
+ *  the key, so they stay in a tree of the list. */
 import type { ClaudeTaskRecord } from './claude-tasks.ts'
 
 export const CLAUDE_TODO_TREE_TITLE = 'Claude 待办'
@@ -321,7 +323,7 @@ export async function syncClaudeTree(
   // would split one plan. A removed tree that held tasks of this list stays
   // removed, and no other one is started in its place.
   const treeFor = (title: string): (TreeSnapshot & { removed: boolean }) | undefined => {
-    const named = shared.filter(tree => tree.title === title)
+    const named = mode === 'tool' ? [] : shared.filter(tree => tree.title === title)
     const live = named.filter(tree => !tree.removed)
     return live.findLast(holdsTasks) ?? live.at(-1) ?? own.get(title) ?? named.findLast(holdsTasks)
   }

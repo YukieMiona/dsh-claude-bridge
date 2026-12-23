@@ -304,9 +304,9 @@ describe('trees and parents from task metadata', () => {
       { id: 'claude-1', title: 'A', status: 'active' },
       { id: 'claude-notes', title: 'Notes', status: 'pending' },
     ]
-    const sync = async (events: { type: string; data: unknown }[], records: Parameters<typeof syncClaudeTree>[2]) => {
+    const sync = async (events: { type: string; data: unknown }[], records: Parameters<typeof syncClaudeTree>[2], mode: Parameters<typeof syncClaudeTree>[3] = 'metadata') => {
       const calls: [string, Record<string, unknown>][] = []
-      await syncClaudeTree(ok(calls), events, records, 'metadata', KEY_SESSION)
+      await syncClaudeTree(ok(calls), events, records, mode, KEY_SESSION)
       return calls.map(([name, args]) => [name, args.title ?? args.tree, ...(args.tasks === undefined ? [] : [(args.tasks as Task[]).map(({ id, title, status, parent }) => ({ id, ...(title === undefined ? {} : { title }), ...(status === undefined ? {} : { status }), ...(parent === undefined ? {} : { parent }) }))])])
     }
     const inPlan = (subject: string, more: Partial<Parameters<typeof syncClaudeTree>[2][number]> = {}) => ({ id: '1', subject, status: 'pending' as const, tree: 'Plan', ...more })
@@ -348,6 +348,15 @@ describe('trees and parents from task metadata', () => {
     it('stays in the tree that holds the tasks when another one gets the same title', async () => {
       const events = [plan([{ id: `${MINE}1`, title: 'A', status: 'pending' }]), plan(others, 'tree-later')]
       expect(await sync(events, [inPlan('A', { status: 'completed' })])).toEqual([['timeline_tasks', 'tree-plan', [{ id: `${MINE}1`, status: 'done' }]]])
+    })
+
+    it('does not take the tasks when Claude writes to them itself', async () => {
+      const events = [plan([...others, { id: `${MINE}1`, title: 'A', status: 'pending' }])]
+      expect(await sync(events, [inPlan('A')], 'tool')).toEqual([
+        ['timeline_tree', 'Plan'], ['timeline_tasks', 'tree-new-1', [{ id: 'claude-1', title: 'A', status: 'pending' }]],
+        // Written before the mode changed.
+        ['timeline_tasks', 'tree-plan', [{ id: `${MINE}1`, status: 'retired' }]],
+      ])
     })
 
     it('starts a tree when the user had removed that one before it held a task of this list', async () => {
