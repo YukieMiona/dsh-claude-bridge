@@ -463,6 +463,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     ctx.effect(() => mountLateStepInputs(
       ctx,
       {
+        isBusy: sessionId => supervisor.isBusy(sessionId),
         canSteer: sessionId => supervisor.canSteer(sessionId),
         deliverSteering: (sessionId, prompt, messageIds) => supervisor.deliverSteering(sessionId, prompt, messageIds),
         wasSteered: (sessionId, messageId) => supervisor.wasSteered(sessionId, messageId),

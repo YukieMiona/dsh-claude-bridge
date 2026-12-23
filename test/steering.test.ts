@@ -267,7 +267,7 @@ describe('input between Claude steps', () => {
     return { agent: agent as unknown as Agent, raw: agent, nextTurn, followups, opened }
   }
 
-  function mountStep(target: { holds?: boolean; canSteer?: boolean; delivery?: 'delivered' | 'unavailable'; steered?: readonly string[] } = {}) {
+  function mountStep(target: { holds?: boolean; canSteer?: boolean; busy?: boolean; delivery?: 'delivered' | 'unavailable'; steered?: readonly string[] } = {}) {
     const handlers: Record<string, (...args: never[]) => unknown> = {}
     const stops: string[] = []
     const ctx = {
@@ -288,6 +288,7 @@ describe('input between Claude steps', () => {
       holdsSteps: () => target.holds ?? true,
       dropSteps,
       canSteer: () => target.canSteer ?? false,
+      isBusy: () => target.busy ?? false,
       deliverSteering: deliverSteering as never,
       wasSteered: (_sessionId: string, messageId: string) => (target.steered ?? []).includes(messageId),
     }, attachments as never, message => { warnings.push(message) })
@@ -339,6 +340,27 @@ describe('input between Claude steps', () => {
     expect(deliverSteering.mock.calls[0]?.[2]).toEqual(['m-1'])
     expect(dropSteps).not.toHaveBeenCalled()
     expect(nextTurn).toEqual([])
+  })
+
+  it('keeps the held steps and leaves the prompt when the running Claude turn takes no prompt', async () => {
+    // Codex on PR #10 (2026-12-17), seen live on 2026-12-10: at its steering
+    // bound the Claude turn still runs, the held steps were dropped, and the
+    // new Claude turn failed with ClaudeTurnBusyError. The prompt and the
+    // held answer were lost.
+    for (const target of [{ canSteer: false, busy: true }, { canSteer: true, busy: true, delivery: 'unavailable' as const }]) {
+      const { agent, nextTurn } = stepAgent()
+      const { preStep, dropSteps } = mountStep(target)
+      const prompt = userMessage('new question', 'm-1')
+      expect(ids(await preStep(agent, [prompt], 1))).toEqual(['ctx-1'])
+      expect(dropSteps).not.toHaveBeenCalled()
+      expect(nextTurn).toEqual([prompt])
+      // A first step with no prompt draws the held steps too.
+      const alone = stepAgent()
+      const mounted = mountStep(target)
+      expect(ids(await mounted.preStep(alone.agent, [], 1))).toEqual(['ctx-1'])
+      expect(mounted.dropSteps).not.toHaveBeenCalled()
+      expect(alone.nextTurn).toEqual([])
+    }
   })
 
   it('keeps the held steps of a running Claude turn for a first step with no prompt', async () => {

@@ -2760,6 +2760,7 @@ describe('Claude supervisor', () => {
     const owner = fakeAgent()
     const runtime = supervisor(transport.create)
     expect(runtime.canSteer('dsh-session-1')).toBe(false)
+    expect(runtime.isBusy('dsh-session-1')).toBe(false)
     expect(runtime.deliverSteering('dsh-session-1', 'anyone there')).toBe('unavailable')
     const output = await runtime.runTurn({ agent: owner.agent, prompt: 'long task' })
     const query = transport.queries[0]!
@@ -2773,9 +2774,13 @@ describe('Claude supervisor', () => {
     // The ownership set is bounded: past the cap the caller keeps its message.
     expect(runtime.canSteer('dsh-session-1')).toBe(false)
     expect(runtime.deliverSteering('dsh-session-1', 'one too many')).toBe('unavailable')
+    // At its bound the turn still holds the session: a new turn is refused
+    // (Codex on PR #10, 2026-12-17).
+    expect(runtime.isBusy('dsh-session-1')).toBe(true)
     query.push(result('done'))
     await collect(output)
     expect(runtime.deliverSteering('dsh-session-1', 'turn is over')).toBe('unavailable')
+    expect(runtime.isBusy('dsh-session-1')).toBe(false)
     await runtime.dispose()
   })
 

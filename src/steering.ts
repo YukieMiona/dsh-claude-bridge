@@ -124,6 +124,7 @@ export function mountClaudeSteering(
 /** What the step hook needs: the supervisor's steering, and the steps the
  *  adapter holds of a Claude turn (adapter `holdsSteps`, `dropSteps`). */
 interface LateInputTarget extends SteeringTarget {
+  isBusy: ClaudeSupervisor['isBusy']
   wasSteered: ClaudeSupervisor['wasSteered']
   holdsSteps(sessionId: string): boolean
   dropSteps(sessionId: string): void
@@ -270,18 +271,22 @@ export function mountLateStepInputs(
     if (event.step <= 1) {
       // Step 1 opens a turn, and its input is that turn's prompt. Steps still
       // held belong to a turn that DSH ended between two steps (a stop, a
-      // failure). They go on only while that Claude turn runs and takes this
-      // prompt as steering. Otherwise they are dropped and the prompt starts
-      // a Claude turn: drawn as a continuation, they swallowed the prompt
-      // sent after a stop (PR #10 review, 2026-12-17). A sentinel wakeup
-      // waits for that turn's end here too (Codex on PR #10, 2026-12-17).
+      // failure). They go on while that Claude turn runs and takes this
+      // prompt as steering. A sentinel wakeup waits for that turn's end here
+      // too (Codex on PR #10, 2026-12-17).
       const joined = target.canSteer(sessionId)
-        && (joining.length === 0 || await steer(sessionId, joining, event.signal, 'starts a turn of its own'))
-      if (!joined) {
-        target.dropSteps(sessionId)
-        return decision
-      }
-      return without(prompts.filter(message => !joining.includes(message)))
+        && (joining.length === 0 || await steer(sessionId, joining, event.signal, 'waits for the next turn, or starts one'))
+      if (joined) return without(prompts.filter(message => !joining.includes(message)))
+      // A Claude turn that still holds the session takes no prompt (its
+      // steering bound, a stop on its way), and a new turn fails with
+      // ClaudeTurnBusyError: the held steps go on, and the input waits for
+      // the next turn (2026-12-10; Codex on PR #10, 2026-12-17).
+      if (target.isBusy(sessionId)) return without(prompts)
+      // The Claude turn ended: the held steps are dropped and the prompt
+      // starts a Claude turn. Drawn as a continuation, they swallowed the
+      // prompt sent after a stop (PR #10 review, 2026-12-17).
+      target.dropSteps(sessionId)
+      return decision
     }
     // A later step follows a step of the same turn, so the held steps are
     // this turn's, and input claimed for the step comes late.

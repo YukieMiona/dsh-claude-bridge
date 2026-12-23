@@ -532,7 +532,8 @@ export class ClaudeCodeAdapter extends LlmAdapter {
       // `mountLateStepInputs`). When the Claude turn ended in between (Stop,
       // failure), its events end this step the same way. Steps of a DSH turn
       // that ended are dropped before the next turn's first step, unless the
-      // Claude turn still runs and took that turn's prompt.
+      // Claude turn still holds the session: it took that turn's prompt, or
+      // the prompt waits for the next turn.
       if (continuesStep(options.messages, pending.callIds)) {
         this.#supervisor.continueTurn(agent)
         yield* this.#drain(pending.events, true, options.signal, agentId)
