@@ -259,6 +259,17 @@ describe('trees and parents from task metadata', () => {
       .toEqual([{ id: 'claude-2', status: 'done', note: 'Claude Code: completed' }])
   })
 
+  it('moves a step out of a deleted group in status mode', () => {
+    const before = { tasks: [
+      { id: 'claude-1', title: 'Goal', status: 'active' as const },
+      { id: 'claude-2', title: 'Step', status: 'active' as const, parent: 'claude-1' },
+    ] }
+    expect(treePatches([{ id: '2', subject: 'Step', status: 'in_progress' }], before, 'status')).toEqual([
+      { id: 'claude-2', parent: null, note: 'Claude Code: moved' },
+      { id: 'claude-1', status: 'retired', note: 'Claude Code: task deleted' },
+    ])
+  })
+
   it('brings a retired group back before its steps in status mode too', async () => {
     const calls: [string, Record<string, unknown>][] = []
     const tree = { id: 'tree-1', title: CLAUDE_TODO_TREE_TITLE, description: treeDescription(listKey(KEY_SESSION)), tasks: [

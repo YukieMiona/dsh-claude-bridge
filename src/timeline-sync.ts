@@ -154,12 +154,17 @@ function parentsOf(records: readonly ClaudeTaskRecord[], prefix: string): Readon
   return result
 }
 
-/** The tree parent of each record after a write. Status mode sends no
- *  structure, so there it is the one that a richer mode left in the tree. */
+/** The tree parent of each record after a write. Status mode copies no
+ *  structure, so there it is the one that a richer mode left in the tree,
+ *  except a task of this list that is no longer in it. */
 function parentsAfter(records: readonly ClaudeTaskRecord[], tree: Pick<TreeSnapshot, 'tasks'> | undefined, mode: TimelineProgressMode, prefix: string): ReadonlyMap<string, string | null> {
   if (mode !== 'status') return parentsOf(records, prefix)
   const known = new Map((tree?.tasks ?? []).map(task => [task.id, task.parent ?? null]))
-  return new Map(records.map(record => [record.id, known.get(`${prefix}${record.id}`) ?? null]))
+  const listed = new Set(records.map(record => `${prefix}${record.id}`))
+  return new Map(records.map(record => {
+    const parent = known.get(`${prefix}${record.id}`) ?? null
+    return [record.id, parent !== null && parent.startsWith(prefix) && !listed.has(parent) ? null : parent]
+  }))
 }
 
 /** Records in an order where each parent comes before its children. */
@@ -243,7 +248,7 @@ export function treePatches(
     // a rename too costs nothing and keeps the atomic batch from a refusal.
     if (before.title !== title) { patch.title = title; notes.push('Claude Code: renamed') }
     if (description !== undefined && (before.description ?? '') !== description) patch.description = description
-    if (rich && (before.parent ?? null) !== parent) { patch.parent = parent; notes.push('Claude Code: moved') }
+    if ((before.parent ?? null) !== parent) { patch.parent = parent; notes.push('Claude Code: moved') }
     if (!group && before.status !== status) { patch.status = status; notes.push(STATUS_NOTE[status]) }
     if (done !== undefined && (before.done?.[0] !== done[0] || before.done?.[1] !== done[1])) {
       patch.done = done
