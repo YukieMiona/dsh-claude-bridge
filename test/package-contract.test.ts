@@ -18,6 +18,13 @@ describe('published package contract', () => {
     expect(patch).not.toContain('id: agent-presets')
   })
 
+  it('lets a Claude session start a child in the claude preset, with standard as the default', async () => {
+    const patch = await readFile(join(root, 'cordis.patch.yml'), 'utf8')
+    expect(patch).toMatch(/^\s+agentPreset: standard$/mu)
+    const allowed = /^\s+allowedAgentPresets: \[(.*)\]$/mu.exec(patch)?.[1]?.split(', ')
+    expect(allowed).toEqual(['standard', 'ptc', 'claude'])
+  })
+
   it('contains no legacy claude-code-cli runtime or migration identifier', async () => {
     const paths = [
       'src/constants.ts',

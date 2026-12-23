@@ -58,6 +58,55 @@ describe('DSH tool bridge', () => {
     expect(bridgedArguments('send_message', { message: 'go on' })).toEqual({ message: 'go on' })
   })
 
+  describe('subagent preset', () => {
+    const presetField = { type: 'string', enum: ['standard', 'ptc', 'claude'], description: 'Agent preset for this child. Omit to use standard.' }
+    const subagentHost = () => registry({
+      getAll: () => [{
+        name: 'subagent',
+        description: 'Delegate.',
+        parameters: {
+          type: 'object',
+          properties: { prompt: { type: 'string' }, agent_preset: presetField, provider: { type: 'string' }, model: { type: 'string' } },
+          required: ['prompt'],
+        },
+      }],
+    })
+    async function presetSent(args: Record<string, unknown>): Promise<unknown> {
+      const host = subagentHost()
+      const [spawn] = bridgedDshTools(host, () => agent, ['subagent'])
+      await spawn!.handler({ prompt: 'Review the diff.', ...args } as never, {})
+      return (JSON.parse(host.execute.mock.calls[0]![0].calls[0].arguments) as { agent_preset?: unknown }).agent_preset
+    }
+
+    it.each(['claude', 'claude:auto'])('starts a child on the %s route with the claude preset', async provider => {
+      expect(await presetSent({ provider, model: 'some-model' })).toBe('claude')
+    })
+
+    it('keeps an explicit preset on a Claude route', async () => {
+      expect(await presetSent({ provider: 'claude:auto', model: 'some-model', agent_preset: 'standard' })).toBe('standard')
+    })
+
+    it.each([
+      ['another provider', { provider: 'other', model: 'some-model' }],
+      ['a provider whose id only starts like claude', { provider: 'claudette', model: 'some-model' }],
+      ['no provider', {}],
+    ])('leaves the preset to DSH for %s', async (_case, args) => {
+      expect(await presetSent(args)).toBeUndefined()
+    })
+
+    it('keeps an explicit preset on another provider', async () => {
+      expect(await presetSent({ provider: 'other', model: 'some-model', agent_preset: 'ptc' })).toBe('ptc')
+    })
+
+    it('does not offer the claude preset as a choice', () => {
+      // The claude preset has no DSH file tools, so a child on another model
+      // could not work in it.
+      const [spawn] = bridgedDshTools(subagentHost(), () => agent, ['subagent'])
+      const preset = spawn!.inputSchema.agent_preset as unknown as { safeParse(value: unknown): { success: boolean } }
+      expect(['standard', 'ptc', undefined, 'claude'].map(value => preset.safeParse(value).success)).toEqual([true, true, true, false])
+    })
+  })
+
   it('reports a failed call as an MCP error', async () => {
     const host = registry({ execute: vi.fn(async (input: { calls: readonly { id: string }[] }) => ({ results: [{ callId: input.calls[0]!.id, result: { isError: true, content: [{ type: 'text', text: 'bad target' }] } }] })) })
     const [watch] = bridgedDshTools(host, () => agent, ['sentinel_watch'])
