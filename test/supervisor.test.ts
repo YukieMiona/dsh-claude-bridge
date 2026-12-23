@@ -859,6 +859,29 @@ describe('Claude supervisor', () => {
       await runtime.dispose()
     })
 
+    it('asks again when a question fails after another turn has ended', async () => {
+      const transport = factory()
+      const owner = fakeAgent()
+      const runtime = supervisor(transport.create)
+      const first = await runtime.runTurn({ agent: owner.agent, prompt: 'one', model: 'opus' })
+      const query = transport.queries[0]!
+      let fail = (_: Error): void => undefined
+      query.getContextUsage.mockImplementationOnce(() => new Promise((_resolve, reject) => { fail = reject }))
+      query.getContextUsage.mockResolvedValue(usage('claude-opus-a', 340_000))
+      query.push(init('claude-session-1', '/workspace', 'claude-opus-a'))
+      query.push(result('one'))
+      await collect(first)
+      await vi.waitFor(() => expect(query.getContextUsage).toHaveBeenCalledTimes(1))
+      const second = await runtime.runTurn({ agent: owner.agent, prompt: 'two', model: 'opus' })
+      query.push(result('two'))
+      await collect(second)
+      await nextMillisecond()
+      fail(new Error('no answer'))
+      await vi.waitFor(async () => expect(await published(runtime)).toBe(340_000))
+      expect(query.getContextUsage).toHaveBeenCalledTimes(2)
+      await runtime.dispose()
+    })
+
     it('does not hold the next turn back while it waits for the window', async () => {
       const transport = factory()
       const owner = fakeAgent()

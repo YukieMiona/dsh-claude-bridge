@@ -438,9 +438,10 @@ describe('Claude across a Host restart', { timeout: 20_000 }, () => {
   })
 
   it.each([
-    ['a known start time', true],
-    ['no readable start time', false],
-  ])('keeps the window of a newer process when an adopted, older Claude with %s reports its own', async (_case, readable) => {
+    ['a known start time', 0],
+    ['a start time ahead of the clock', 3_600_000],
+    ['no readable start time', undefined],
+  ])('keeps the window of a newer process when an adopted, older Claude with %s reports its own', async (_case, ahead) => {
     const root = fixtureRoot()
     const first = harness(root)
     const turn = first.supervisor.runTurn({ agent: first.agent, prompt: 'hi', model: 'opus' })
@@ -462,12 +463,17 @@ describe('Claude across a Host restart', { timeout: 20_000 }, () => {
     await until(() => second.supervisor.contextWindow('opus') === 680_000)
 
     // The kept Claude started before the new one, although this Host attached to it later.
-    const info = join(detachedKeepers(join(root, 'keepers'))[0]!.dir, 'keeper.json')
+    const { dir } = detachedKeepers(join(root, 'keepers'))[0]!
+    const info = join(dir, 'keeper.json')
+    if (ahead !== undefined) {
+      const known = readKeeperInfo(dir)!
+      writeFileSync(info, JSON.stringify({ ...known, startedAt: known.startedAt + ahead }))
+    }
     await second.supervisor.adoptKeepers(async () => {
-      if (!readable) renameSync(info, `${info}.away`)
+      if (ahead === undefined) renameSync(info, `${info}.away`)
       return second.agent
     }, join(root, 'keepers'))
-    if (!readable) renameSync(`${info}.away`, info)
+    if (ahead === undefined) renameSync(`${info}.away`, info)
     const kept = second.supervisor.runTurn({ agent: second.agent, prompt: 'again', model: 'opus' })
     await until(() => second.queries.length === 2 && second.queries[1]!.sent.length === 1)
     second.queries[1]!.getContextUsage.mockResolvedValue({ rawMaxTokens: 340_000, maxTokens: 340_000, model: 'claude-opus-a' })
