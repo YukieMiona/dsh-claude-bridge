@@ -1,3 +1,4 @@
+import { spawn, type ChildProcess } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -161,6 +162,20 @@ export class ManagedClaudeProcess extends EventEmitter implements ClaudeProcess 
   stderrTail(): string {
     return this.handle.collected.stderr?.readFrom(0).text ?? ''
   }
+}
+
+/** Starts the process of an SDK query as the SDK does, and hands out the child,
+ *  so that its owner can end it at once. */
+export function spawnQueryProcess(options: SpawnOptions, running: (child: ChildProcess) => void): SpawnedProcess {
+  const child = spawn(options.command, options.args, {
+    cwd: options.cwd,
+    env: options.env,
+    signal: options.signal,
+    stdio: ['pipe', 'pipe', 'ignore'],
+    windowsHide: true,
+  })
+  running(child)
+  return child
 }
 
 export type SpawnObserver = (process: ClaudeProcess, options: SpawnOptions) => void

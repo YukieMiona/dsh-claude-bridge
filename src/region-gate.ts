@@ -184,6 +184,9 @@ export interface RegionGateOptions {
 /** The SDK's `query`, as a helper takes it. */
 export type HelperQuery = (params: { prompt: string | AsyncIterable<SDKUserMessage>; options: ClaudeOptions }) => Query
 
+/** Starts a helper's query. `running` takes what ends its process at once. */
+export type HelperStart = (params: Parameters<HelperQuery>[0], running: (end: () => void) => void) => Query
+
 export class RegionGate {
   readonly #options: RegionGateOptions
   /** The last "supported" answer, and the proxy it came through. */
@@ -245,17 +248,20 @@ export class RegionGate {
 
   /** Run a helper that starts Claude through the SDK, outside the subprocess
    *  runtime, so that its process ends with the others. */
-  async helper<T>(run: (query: HelperQuery) => Promise<T>, start: HelperQuery): Promise<T> {
+  async helper<T>(run: (query: HelperQuery) => Promise<T>, start: HelperStart): Promise<T> {
     const releases: (() => void)[] = []
     let stopped: ClaudeRegionBlockedError | undefined
     const query: HelperQuery = params => {
       // A helper tries a second route when the first one fails: not after a stop.
       if (stopped !== undefined) throw stopped
+      let end = (): void => {}
       releases.push(this.watch(error => {
         stopped = error
+        // An abort alone leaves the process 2 s, and it goes on with its requests.
+        end()
         params.options.abortController?.abort()
       }))
-      return start(params)
+      return start(params, next => { end = next })
     }
     try {
       return await run(query)

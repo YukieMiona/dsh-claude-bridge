@@ -2,7 +2,7 @@ import { getCACertificates, setDefaultCACertificates } from 'node:tls'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Query } from '@anthropic-ai/claude-agent-sdk'
 import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
-import { ClaudeRegionBlockedError, RegionGate, withRegionWatch, type HelperQuery, type RegionGateOptions } from '../src/region-gate.ts'
+import { ClaudeRegionBlockedError, RegionGate, withRegionWatch, type HelperStart, type RegionGateOptions } from '../src/region-gate.ts'
 import { CERT, closeTraceServers, proxyServer, traceServer } from './region-trace.ts'
 
 const releases: (() => void)[] = []
@@ -282,8 +282,11 @@ describe('while a Claude process runs', () => {
   it('ends an SDK helper and lets it take no second route', async () => {
     const { trace, gate } = await setup({ recheckMs: 10 })
     const started: AbortController[] = []
-    const start: HelperQuery = ({ options }) => {
+    const ends: string[] = []
+    const start: HelperStart = ({ options }, running) => {
       started.push(options.abortController!)
+      options.abortController!.signal.addEventListener('abort', () => { ends.push('aborted') })
+      running(() => { ends.push('process ended') })
       return {} as Query
     }
     const helper = gate.helper(async query => {
@@ -296,7 +299,8 @@ describe('while a Claude process runs', () => {
     trace.answer = () => 'CN'
     await expect(helper).rejects.toBeInstanceOf(ClaudeRegionBlockedError)
     expect(started).toHaveLength(1)
-    expect(started[0]!.signal.aborted).toBe(true)
+    // The process first: an abort alone lets it go on for a while.
+    expect(ends).toEqual(['process ended', 'aborted'])
   })
 
   it('ends a Claude that a service started with the runtime, and no other command', async () => {

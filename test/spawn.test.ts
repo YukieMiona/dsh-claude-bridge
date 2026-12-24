@@ -1,3 +1,4 @@
+import type { ChildProcess } from 'node:child_process'
 import { PassThrough } from 'node:stream'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { SpawnOptions } from '@anthropic-ai/claude-agent-sdk'
@@ -12,6 +13,7 @@ import {
   hostSpawnEnv,
   hostGitConfigGlobal,
   type HostSpawnProbe,
+  spawnQueryProcess,
 } from '../src/spawn.ts'
 import { withoutSecrets } from '../src/claude-setup.ts'
 
@@ -226,5 +228,22 @@ describe('managed spawner', () => {
   it('hands executable lookup a PATH even when the Host has none', () => {
     expect(toolPathEnv({}).PATH).toContain('/usr/bin')
     expect(toolPathEnv({ PATH: '/x' }).PATH?.startsWith('/x')).toBe(true)
+  })
+})
+
+describe('the process of an SDK query', () => {
+  it('talks over its pipes, and its owner can end it at once', async () => {
+    const children: ChildProcess[] = []
+    const script = "process.on('SIGTERM', () => {}); process.stdin.on('data', text => process.stdout.write('got ' + text)); setInterval(() => {}, 1000)"
+    const started = spawnQueryProcess(
+      { command: process.execPath, args: ['-e', script], cwd: process.cwd(), env: { PATH: process.env.PATH }, signal: new AbortController().signal },
+      child => { children.push(child) },
+    )
+    const answer = new Promise<string>(done => { started.stdout.once('data', (text: Buffer) => { done(text.toString()) }) })
+    started.stdin.write('hello')
+    expect(await answer).toBe('got hello')
+    const exit = new Promise(done => { started.once('exit', (code, signal) => { done([code, signal]) }) })
+    children[0]!.kill('SIGKILL')
+    expect(await exit).toEqual([null, 'SIGKILL'])
   })
 })

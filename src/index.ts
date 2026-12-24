@@ -55,7 +55,8 @@ import { mountPhoneNotices, PhoneNotifier, PhoneNoticeStore } from './phone-noti
 import { registerClaudePhoneNoticeRoutes } from './phone-notices-routes.ts'
 import { awaySummaryOn, awaySummaryRoute, regionGuardOn } from './live-settings.ts'
 import { claudeProxy, claudeProxyVariables, missingProxyVariables } from './claude-proxy.ts'
-import { RegionGate, withRegionWatch, type HelperQuery } from './region-gate.ts'
+import { spawnQueryProcess } from './spawn.ts'
+import { RegionGate, withRegionWatch, type HelperQuery, type HelperStart } from './region-gate.ts'
 import { registerClaudeBackgroundTaskRoute } from './background-task-routes.ts'
 import { registerClaudePermissionModeRoute } from './permission-mode-routes.ts'
 import { claudePermissionMode, type ClaudePermissionModeView, type ClaudePermissionSelector } from './permission-mode.ts'
@@ -324,9 +325,16 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     { ...spec, env: { ...spec.env, ...missingProxyVariables({ ...process.env, ...spec.env }, proxyVariables()) } }
   ))
   // The `env` of an SDK query replaces the Host's environment.
-  const startHelper: HelperQuery = ({ prompt, options }) => {
+  const startHelper: HelperStart = ({ prompt, options }, running) => {
     const env = options.env ?? process.env
-    return claudeQuery({ prompt, options: { ...options, env: { ...env, ...missingProxyVariables(env, proxyVariables()) } } })
+    return claudeQuery({
+      prompt,
+      options: {
+        ...options,
+        env: { ...env, ...missingProxyVariables(env, proxyVariables()) },
+        ...(regionGuardOn() ? { spawnClaudeCodeProcess: spec => spawnQueryProcess(spec, child => { running(() => { child.kill('SIGKILL') }) }) } : {}),
+      },
+    })
   }
   const claudeHelper = async <T>(run: (executablePath: string, query: HelperQuery) => Promise<T>): Promise<T> => {
     const path = await locateClaude()
