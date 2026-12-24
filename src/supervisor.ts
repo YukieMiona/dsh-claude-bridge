@@ -2753,29 +2753,29 @@ export class ClaudeSupervisor {
     this.#nativeTurns.clear()
     for (const sessionId of [...this.#loops.keys()]) this.#clearLoop(sessionId)
     this.#notifyCapacityChange()
-    const cancelled = [...pendingAdmissions, ...pendingMetadata]
     const ended = entries.map(entry => this.#disposeEntry(entry, PLUGIN_UNLOADED))
     // Beside the wait for the processes, not after it: a closed query ends its
     // pump at once, and both waits have to fit in what DSH allows.
-    const written = withTimeout(this.#writeRest(entries, cancelled), SIDECAR_DRAIN_TIMEOUT_MS, 'Claude sidecar drain')
+    const written = withTimeout(this.#writeRest(entries), SIDECAR_DRAIN_TIMEOUT_MS, 'Claude sidecar drain')
       .catch((error: unknown) => {
         this.#logger?.warn(`dsh-claude: rows can be missing after this unload: ${error instanceof Error ? error.message : String(error)}`)
       })
-    await Promise.allSettled([...cancelled, ...ended, written])
+      .then(() => this.#sidecar.close())
+    await Promise.allSettled([...pendingAdmissions, ...pendingMetadata, ...ended, written])
   }
 
-  /** Put on disk what ended entries still have to write, then write no more.
+  /** Put on disk what ended entries still have to write.
    *
    *  Rows are written without waiting for them, a pump still writes for the
    *  message it had, and a changed task board can wait up to a second. A
    *  reload starts the next supervisor in this process at once, and its first
    *  write failed while one of these was under way; a Host that exits would
    *  lose them. */
-  async #writeRest(entries: readonly SupervisorEntry[], cancelled: readonly Promise<unknown>[]): Promise<void> {
-    await Promise.allSettled([...cancelled, ...entries.map(entry => entry.pump)])
+  async #writeRest(entries: readonly SupervisorEntry[]): Promise<void> {
+    await Promise.allSettled(entries.map(entry => entry.pump))
     await Promise.allSettled(entries.map(entry => entry.workflowReading))
     await Promise.all(entries.filter(entry => entry.taskSnapshotTimer !== undefined).map(entry => this.#flushTasksSnapshot(entry)))
-    await this.#sidecar.close()
+    await this.#sidecar.drain()
   }
 
   async #makeRoom(): Promise<void> {

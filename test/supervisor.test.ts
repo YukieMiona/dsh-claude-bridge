@@ -391,7 +391,7 @@ describe('Claude supervisor', () => {
     await collect(opening)
     await first.dispose()
     // A total as an earlier version recorded it: doubled, and with no counter.
-    await sidecar.appendActivity(owner.agent.id as string, {
+    await new ClaudeSidecarRepository({ root }).appendActivity(owner.agent.id as string, {
       turn: 1, step: 1, ordinal: 9_000, kind: 'usage', phase: 'completed', title: 'Claude usage', usage: { cumulativeCostUsd: 62.51 },
     })
 
@@ -2432,6 +2432,12 @@ describe('Claude supervisor', () => {
     expect(performance.now() - started).toBeLessThan(4_500)
     expect(warnings).toContainEqual(expect.stringContaining('rows can be missing after this unload'))
     await collect(output).catch(() => undefined)
+
+    // The write that waited gave up: the next supervisor does not meet it.
+    await rm(`${file}.lock`)
+    const next = new ClaudeSidecarRepository({ root: sidecarRoots.at(-1)! })
+    await next.appendActivity('dsh-session-1', { kind: 'status', phase: 'completed', title: 'first row after the reload', turn: 2, step: 1, ordinal: 0 })
+    expect((await next.read('dsh-session-1')).activities.at(-1)?.title).toBe('first row after the reload')
   }, 15_000)
 
   it('awaits and cancels an admission still importing sidecar state during plugin disposal', async () => {
@@ -2991,7 +2997,7 @@ describe('Claude supervisor', () => {
     await runtime.dispose()
 
     // A new process (a DSH restart) reads the same files from the start again.
-    const sidecar = sidecars.get(runtime)!
+    const sidecar = new ClaudeSidecarRepository({ root: sidecars.get(runtime)!.root })
     const again = supervisor(transport.create, 4, 60_000, sidecar)
     const againDir = join(sidecarRoots.at(-1)!, 'claude-config', 'projects', '-work', 'claude-session-1', 'subagents', 'workflows', 'wf_1')
     await mkdir(againDir, { recursive: true })
