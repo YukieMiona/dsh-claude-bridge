@@ -360,6 +360,8 @@ type HelperQuery = (params: {
 type HelperStart = (params: Parameters<HelperQuery>[0], running: (end: () => void) => void) => Query;
 /** One Claude process under the check. */
 interface RegionWatch {
+  /** The proxy the process started with. It can hold a password. */
+  readonly proxy: string | undefined;
   /** Call when the process has ended. */
   release(): void;
   /** Whether the proxy changed since the process started. Claude Code then
@@ -378,8 +380,11 @@ declare class RegionGate {
   /** A Claude process runs until its watch is released. While one does, the region is asked again and again, and `stop` ends the process on
    *  an unsupported answer. No answer ends nothing: a short fault of the check
    *  must not end a turn. A process that no start asked about (a kept Claude
-   *  taken back after a restart) is asked about at once. */
-  watch(stop: (error: ClaudeRegionBlockedError) => void): RegionWatch;
+   *  taken back after a restart) is asked about at once.
+   *  @param start - for such a process, the proxy it started with. */
+  watch(stop: (error: ClaudeRegionBlockedError) => void, start?: {
+    readonly proxy: string | undefined;
+  }): RegionWatch;
   /** Call when the switch may have changed. Turned on with processes running,
    *  it asks at once. */
   refresh(): void;
