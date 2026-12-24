@@ -849,7 +849,8 @@ describe('Claude Code /loop under the supervisor', () => {
   async function refusedLoop(before: readonly SDKMessage[] = []) {
     const questions: Array<(resetAt: number | undefined) => void> = []
     const limitResetAt = vi.fn(() => new Promise<number | undefined>(resolve => { questions.push(resolve) }))
-    const h = harness(60_000, [], limitResetAt)
+    const saves: Array<[string, SavedLoop | undefined]> = []
+    const h = harness(60_000, saves, limitResetAt)
     const refuse = async (stream: AsyncIterable<unknown>): Promise<boolean | undefined> => {
       const asked = limitResetAt.mock.calls.length
       let open: boolean | undefined
@@ -864,7 +865,7 @@ describe('Claude Code /loop under the supervisor', () => {
     await vi.waitFor(() => { expect(query.sent).toHaveLength(1) })
     for (const message of before) query.push(message)
     const openAtTheEnd = await refuse(stream)
-    return { ...h, query, openAtTheEnd, refuse, answer: (resetAt: number | undefined) => { questions.shift()!(resetAt) } }
+    return { ...h, query, saves, openAtTheEnd, refuse, answer: (resetAt: number | undefined) => { questions.shift()!(resetAt) } }
   }
 
   it('ends a turn that the gateway refused at once, and restarts its loop at the reset time', async () => {
@@ -951,6 +952,7 @@ describe('Claude Code /loop under the supervisor', () => {
     const h = await refusedLoop()
     const stream = await h.supervisor.runTurn({ agent: h.agent, prompt: 'stop the loop', model: 'default' })
     await vi.waitFor(() => { expect(h.query.sent).toHaveLength(2) })
+    const saved = h.saves.length
     h.query.push({
       type: 'assistant',
       message: { role: 'assistant', content: [{ type: 'tool_use', id: 'tool-stop', name: 'ScheduleWakeup', input: { stop: true } }] },
@@ -960,7 +962,7 @@ describe('Claude Code /loop under the supervisor', () => {
       message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tool-stop', content: 'stopped' }] },
       tool_use_result: { stopped: true },
     } as SDKMessage)
-    await vi.advanceTimersByTimeAsync(1_000)
+    await vi.waitFor(() => { expect(h.saves.length).toBeGreaterThan(saved) })
     h.answer(Date.now() + 3_600_000)
     await vi.advanceTimersByTimeAsync(1_000)
     h.query.push(result('Stopped.', { user_message_uuid: h.query.sent[1]?.uuid }))
