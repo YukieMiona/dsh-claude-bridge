@@ -131,9 +131,9 @@ Anthropic 只支持[部分地区](https://www.anthropic.com/legal/supported-regi
 - 它只看网络。它判断不了你人在哪里，或者受雇于谁。
 - 两次检查之间最长隔 60 秒。
 - 它不读取单个项目设置文件里的代理。
+- 如果用 `ANTHROPIC_BASE_URL` 设置了网关，它不知道网关走哪条线路。
 - 本插件以外运行的 Claude Code 不在检查范围内。DSH 重启期间，仍在运行的 Claude 没有检查。
 - 它无法通过 SOCKS 代理查询，所以 Claude 不会启动。
-- 在 Windows 上要设置 `HTTPS_PROXY`，不能只开系统代理。会话标题这类短请求不走系统代理。
 
 ## 更多
 

@@ -17,7 +17,7 @@ import { join } from 'node:path'
 import type { Duplex } from 'node:stream'
 import { isIP, type LookupFunction } from 'node:net'
 import { connect as tlsConnect } from 'node:tls'
-import { query as claudeQuery, type Options as ClaudeOptions, type Query, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk'
+import type { Options as ClaudeOptions, Query, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk'
 import type { SubprocessRuntime, SubprocessSpawnSpec } from '@deepseek-ai/dsh-subprocess'
 import { helpLine, regionUnknownHelp, regionUnsupportedHelp } from './setup-help.ts'
 import { SUPPORTED_REGIONS } from './supported-regions.ts'
@@ -42,6 +42,7 @@ const CLAUDE_API_HOST = 'api.anthropic.com'
 const TRACE_PATH = '/cdn-cgi/trace'
 const MAX_TRACE_CHARS = 4 * 1024
 const PROXY_NAMES = ['https_proxy', 'HTTPS_PROXY', 'http_proxy', 'HTTP_PROXY'] as const
+const NO_PROXY_NAMES = ['no_proxy', 'NO_PROXY'] as const
 
 /** Who is asked for the region. A test puts a local server here. */
 export interface TraceEndpoint {
@@ -83,34 +84,29 @@ function settingsEnv(file: string): Record<string, string> {
   }
 }
 
-function firstSet(env: Readonly<Record<string, string | undefined>>, names: readonly string[]): string | undefined {
-  for (const name of names) {
-    const value = env[name]?.trim()
-    if (value !== undefined && value !== '') return value
-  }
-  return undefined
-}
-
+/** Whether a NO_PROXY value keeps Claude Code's requests off the proxy, as
+ *  Claude Code reads it: `*` only when it stands alone, and no `*.` form. */
 function bypasses(noProxy: string): boolean {
-  return noProxy.toLowerCase().split(/[\s,]+/u).some(entry => {
-    if (entry === '*') return true
-    const host = entry.replace(/:443$/u, '').replace(/^\*(?=\.)/u, '')
-    return host.startsWith('.') ? `.${CLAUDE_API_HOST}`.endsWith(host) : host === CLAUDE_API_HOST
-  })
+  if (noProxy.trim() === '*') return true
+  return noProxy.toLowerCase().split(/[\s,]+/u).some(entry => (
+    entry.startsWith('.') ? `.${CLAUDE_API_HOST}`.endsWith(entry) : entry === CLAUDE_API_HOST || entry === `${CLAUDE_API_HOST}:443`
+  ))
 }
 
 /** The proxy that Claude Code's requests to Anthropic go through, or undefined
  *  when they go out directly. */
 export function claudeProxy(sources: ProxySources = {}): string | undefined {
-  const env = sources.env ?? process.env
-  const settings = settingsEnv(sources.settingsFile ?? join(process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), '.claude'), 'settings.json'))
-  // The system proxy reaches a child only when the Host names none (system-proxy.ts).
-  const system = hasProxyEnv(env) ? undefined : sources.systemProxy
-  const proxy = firstSet(settings, PROXY_NAMES) ?? firstSet(env, PROXY_NAMES) ?? system?.HTTPS_PROXY
-  if (proxy === undefined) return undefined
-  const names = ['no_proxy', 'NO_PROXY']
-  const noProxy = firstSet(settings, names) ?? firstSet(env, names) ?? system?.NO_PROXY
-  return noProxy !== undefined && bypasses(noProxy) ? undefined : proxy
+  const host = sources.env ?? process.env
+  const env: Readonly<Record<string, string | undefined>> = {
+    ...host,
+    // The system proxy reaches a child only when the Host names none (system-proxy.ts).
+    ...(hasProxyEnv(host) ? undefined : sources.systemProxy),
+    // Claude Code replaces its environment with these name by name, also with
+    // an empty value, and then takes the first proxy that is set.
+    ...settingsEnv(sources.settingsFile ?? join(process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), '.claude'), 'settings.json')),
+  }
+  if (NO_PROXY_NAMES.some(name => bypasses(env[name] ?? ''))) return undefined
+  return PROXY_NAMES.map(name => env[name]?.trim()).find(value => value !== undefined && value !== '')
 }
 
 // --- the question ---
@@ -296,7 +292,7 @@ export class RegionGate {
 
   /** Run a helper that starts Claude through the SDK, outside the subprocess
    *  runtime, so that its process ends with the others. */
-  async helper<T>(run: (query: HelperQuery) => Promise<T>, start: HelperQuery = claudeQuery): Promise<T> {
+  async helper<T>(run: (query: HelperQuery) => Promise<T>, start: HelperQuery): Promise<T> {
     const releases: (() => void)[] = []
     let stopped: ClaudeRegionBlockedError | undefined
     const query: HelperQuery = params => {

@@ -28,7 +28,7 @@ describe('the starts of Claude', () => {
 
   it('pass the plugin\'s lookups on only behind the gate', () => {
     expect(index.match(/resolveClaudeExecutable\(/gu)).toHaveLength(1)
-    expect(index).toContain('await regionGate.ensure()\n    return findClaude()')
+    expect(index).toContain('await systemProxyKnown\n    await regionGate.ensure()\n    return findClaude()')
     expect(index).toContain('locateExecutable: locateClaude,')
     // The lookup that asks nothing: its definition, the log line at start, a
     // Claude that already runs in a keeper, and the return of the gated one.
@@ -46,6 +46,11 @@ describe('the starts of Claude', () => {
       expect(calls.length, helper).toBeGreaterThan(0)
       for (const line of calls) expect(line, helper).toContain('claudeHelper(')
     }
+  })
+
+  it('send an SDK helper through the proxy that the check asks through', () => {
+    expect(index).toContain('withSystemProxyEnv(params.options, systemProxy)')
+    expect(index.match(/\bclaudeQuery\(/gu)).toHaveLength(1)
   })
 
   it('give the services that start Claude themselves the watched runtime', () => {

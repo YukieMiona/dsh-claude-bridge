@@ -2,6 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { createDshToolBridge, dshToolCaller, type DshToolRegistry } from './dsh-tool-bridge.ts'
 import { dirname, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { query as claudeQuery } from '@anthropic-ai/claude-agent-sdk'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import type {} from '@deepseek-ai/dsh-attachment'
@@ -66,7 +67,7 @@ import { registerClaudeUpdateRoutes } from './update-routes.ts'
 import { registerClaudeWarmRoute } from './warm-start-routes.ts'
 import { canonicalClaudeSelection, claudeModelRow, claudeModelsOf, claudeModelValue, ensureClaudeModels, latestClaudeModels, onClaudeLineup, probeClaudeModels, recordGatewayModels } from './model-catalog.ts'
 import { withElectronNodeRunner } from './windows-job-runner.ts'
-import { detectWindowsSystemProxy, withSystemProxy, type ProxyEnv } from './system-proxy.ts'
+import { detectWindowsSystemProxy, withSystemProxy, withSystemProxyEnv, type ProxyEnv } from './system-proxy.ts'
 import { normalizePlanUsage, probePlanUsage, recordPlanUsage, type PlanUsageReport } from './plan-usage.ts'
 import { registerPlanUsageRoute } from './plan-usage-routes.ts'
 import { claudeGateway, claudeLimitResetAt, gatewayProcessEnv, isGatewayModel, readGatewayModels, readMagpieQuotas } from './magpie.ts'
@@ -256,12 +257,12 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   // Every subprocess this plugin starts goes through one runtime so the
   // Desktop 2.0.7 Windows Job runner workaround applies to all of them, and so
   // each inherits the system proxy when the Host passes none (see
-  // system-proxy.ts). Detection runs in the background: the first Claude turn
-  // comes long after it settles, and boot is not held on the registry.
+  // system-proxy.ts). Detection runs in the background, so boot is not held on
+  // the registry; a start of Claude waits for it.
   const runner = withElectronNodeRunner(ctx.subprocess)
   let systemProxy: ProxyEnv | undefined
   const subprocess = withSystemProxy(runner, () => systemProxy)
-  void detectWindowsSystemProxy(runner).then(proxy => {
+  const systemProxyKnown = detectWindowsSystemProxy(runner).then(proxy => {
     systemProxy = proxy
     if (proxy !== undefined) ctx.logger.info('dsh-claude: child processes use the Windows system proxy')
   })
@@ -310,6 +311,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   // sits here (region-gate.ts). With its switch off it asks nothing.
   const regionGate = new RegionGate({ enabled: () => regionGuardOn(), proxy: () => claudeProxy({ systemProxy }) })
   const locateClaude = async (): Promise<string> => {
+    await systemProxyKnown
     await regionGate.ensure()
     return findClaude()
   }
@@ -318,7 +320,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   const claudeRuntime = withRegionWatch(subprocess, regionGate, executable => claudePaths.has(executable))
   const claudeHelper = async <T>(run: (executablePath: string, query: HelperQuery) => Promise<T>): Promise<T> => {
     const path = await locateClaude()
-    return regionGate.helper(query => run(path, query))
+    return regionGate.helper(query => run(path, query), params => claudeQuery({ ...params, options: withSystemProxyEnv(params.options, systemProxy) }))
   }
   const supervisorConfig = {
     nativeToolRows: () => nativeToolRowsSupport,

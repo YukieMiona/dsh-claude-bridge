@@ -110,3 +110,11 @@ export function withSystemProxy(runtime: SubprocessRuntime, proxy: () => ProxyEn
     },
   })
 }
+
+/** The same for a query of the SDK, which starts Claude Code outside the
+ *  subprocess runtime. Its `env` replaces the Host's environment. */
+export function withSystemProxyEnv<T extends { readonly env?: Record<string, string | undefined> }>(options: T, proxy: ProxyEnv | undefined): T {
+  const env = options.env ?? process.env
+  if (proxy === undefined || hasProxyEnv(process.env) || hasProxyEnv(env)) return options
+  return { ...options, env: { ...env, ...proxy } }
+}

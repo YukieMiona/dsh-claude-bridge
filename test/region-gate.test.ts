@@ -194,9 +194,10 @@ describe('the proxy Claude Code uses', () => {
   })
 
   it('takes the settings file before the environment, and the environment before the system proxy', async () => {
-    const settingsFile = await settings({ HTTP_PROXY: 'http://settings', NOT_A_STRING: 1 })
+    const settingsFile = await settings({ HTTPS_PROXY: 'http://settings', NOT_A_STRING: 1 })
     const systemProxy = { HTTPS_PROXY: 'http://system', HTTP_PROXY: 'http://system' }
-    expect(claudeProxy({ settingsFile, env: { https_proxy: 'http://host' }, systemProxy })).toBe('http://settings')
+    expect(claudeProxy({ settingsFile, env: { HTTPS_PROXY: 'http://host' }, systemProxy })).toBe('http://settings')
+    expect(claudeProxy({ settingsFile, env: {}, systemProxy })).toBe('http://settings')
     const none = await settings({})
     expect(claudeProxy({ settingsFile: none, env: { https_proxy: 'http://host' }, systemProxy })).toBe('http://host')
     expect(claudeProxy({ settingsFile: none, env: {}, systemProxy })).toBe('http://system')
@@ -204,12 +205,26 @@ describe('the proxy Claude Code uses', () => {
     expect(claudeProxy({ settingsFile: none, env: { ALL_PROXY: 'socks5://x' }, systemProxy })).toBeUndefined()
   })
 
-  it.each(['*', 'api.anthropic.com', 'localhost,.anthropic.com', '*.anthropic.com', 'api.anthropic.com:443', 'a.test API.ANTHROPIC.COM'])('goes out directly when NO_PROXY is %s', async noProxy => {
+  // What Claude Code 2.1.357 did with both places set.
+  it('replaces the environment by the settings file name by name, not as a whole', async () => {
+    expect(claudeProxy({ settingsFile: await settings({ HTTPS_PROXY: 'http://settings' }), env: { https_proxy: 'http://host' } })).toBe('http://host')
+    expect(claudeProxy({ settingsFile: await settings({ HTTP_PROXY: 'http://settings' }), env: { HTTPS_PROXY: 'http://host' } })).toBe('http://host')
+    expect(claudeProxy({ settingsFile: await settings({ HTTPS_PROXY: '' }), env: { HTTPS_PROXY: 'http://host' } })).toBeUndefined()
+    expect(claudeProxy({ settingsFile: await settings({ NO_PROXY: 'a.test' }), env: { HTTPS_PROXY: 'http://host', NO_PROXY: 'api.anthropic.com' } })).toBe('http://host')
+  })
+
+  it('goes out directly when one of the two spellings of NO_PROXY says so', async () => {
+    const settingsFile = await settings(undefined)
+    expect(claudeProxy({ settingsFile, env: { HTTPS_PROXY: 'http://p', no_proxy: 'a.test', NO_PROXY: 'api.anthropic.com' } })).toBeUndefined()
+    expect(claudeProxy({ settingsFile, env: { HTTPS_PROXY: 'http://p', no_proxy: 'api.anthropic.com', NO_PROXY: 'a.test' } })).toBeUndefined()
+  })
+
+  it.each(['*', 'api.anthropic.com', 'localhost,.anthropic.com', 'api.anthropic.com:443', 'a.test API.ANTHROPIC.COM'])('goes out directly when NO_PROXY is %s', async noProxy => {
     const settingsFile = await settings(undefined)
     expect(claudeProxy({ settingsFile, env: { HTTPS_PROXY: 'http://p', NO_PROXY: noProxy } })).toBeUndefined()
   })
 
-  it.each(['', 'localhost,127.0.0.1', 'anthropic.com.example', '.example.com', 'console.anthropic.com'])('keeps the proxy when NO_PROXY is "%s"', async noProxy => {
+  it.each(['', 'localhost,127.0.0.1', 'anthropic.com', '*.anthropic.com', 'a.test,*', 'anthropic.com.example', '.example.com', 'console.anthropic.com'])('keeps the proxy when NO_PROXY is "%s"', async noProxy => {
     const settingsFile = await settings(undefined)
     expect(claudeProxy({ settingsFile, env: { HTTPS_PROXY: 'http://p', NO_PROXY: noProxy } })).toBe('http://p')
   })
