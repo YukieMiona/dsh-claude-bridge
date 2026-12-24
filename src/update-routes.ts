@@ -146,7 +146,7 @@ export function compareVersions(left: string, right: string): number {
 }
 
 async function registryLatest(signal: AbortSignal): Promise<string> {
-  const response = await fetch('https://registry.npmjs.org/%40norman-else%2Fdsh-claude', {
+  const response = await fetch(`https://registry.npmjs.org/${encodeURIComponent(PLUGIN_PACKAGE_NAME)}`, {
     headers: { accept: 'application/vnd.npm.install-v1+json' },
     signal,
   })
