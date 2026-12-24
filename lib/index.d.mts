@@ -358,6 +358,14 @@ type HelperQuery = (params: {
 }) => Query;
 /** Starts a helper's query. `running` takes what ends its process at once. */
 type HelperStart = (params: Parameters<HelperQuery>[0], running: (end: () => void) => void) => Query;
+/** One Claude process under the check. */
+interface RegionWatch {
+  /** Call when the process has ended. */
+  release(): void;
+  /** Whether the proxy changed since the process started. Claude Code then
+   *  sends some requests through the old one and some through the new one. */
+  rerouted(): boolean;
+}
 declare class RegionGate {
   #private;
   constructor(options: RegionGateOptions);
@@ -367,12 +375,11 @@ declare class RegionGate {
   ensure(): Promise<void>;
   /** The kept "supported" answer, else a new one; callers at one time share it. */
   check(): Promise<Verdict>;
-  /** A Claude process runs until the returned function is called. While one
-   *  does, the region is asked again and again, and `stop` ends the process on
+  /** A Claude process runs until its watch is released. While one does, the region is asked again and again, and `stop` ends the process on
    *  an unsupported answer. No answer ends nothing: a short fault of the check
    *  must not end a turn. A process that no start asked about (a kept Claude
    *  taken back after a restart) is asked about at once. */
-  watch(stop: (error: ClaudeRegionBlockedError) => void): () => void;
+  watch(stop: (error: ClaudeRegionBlockedError) => void): RegionWatch;
   /** Call when the switch may have changed. Turned on with processes running,
    *  it asks at once. */
   refresh(): void;
