@@ -19,6 +19,16 @@ export function installedClaudePaths(platform: NodeJS.Platform = process.platfor
   return platform === 'darwin' ? [native, '/opt/homebrew/bin/claude', '/usr/local/bin/claude'] : [native]
 }
 
+/** What a person types in a terminal to start this Claude Code. The installer
+ *  can leave its folder out of PATH, and then `claude` alone is not found. */
+export function terminalCommand(path: string, platform: NodeJS.Platform = process.platform, searchPath: string = process.env.PATH ?? ''): string {
+  const { delimiter, dirname } = platform === 'win32' ? win32 : posix
+  if (searchPath.split(delimiter).includes(dirname(path))) return 'claude'
+  // PowerShell, the default terminal of Windows, starts a quoted path only after `&`.
+  if (platform === 'win32') return `& "${path}"`
+  return /^[\w@%+=:,./-]+$/u.test(path) ? path : `'${path.replaceAll("'", `'\\''`)}'`
+}
+
 /** A `.cmd` or `.bat` file, which Node does not start without a shell. DSH uses
  *  no shell, so a search goes on past it: a native install can come later. */
 export function isWindowsShim(path: string): boolean {

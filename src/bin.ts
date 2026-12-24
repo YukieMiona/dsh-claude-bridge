@@ -4,8 +4,8 @@ import { access } from 'node:fs/promises'
 import { constants } from 'node:fs'
 import { delimiter, isAbsolute, join } from 'node:path'
 import { spawnSync } from 'node:child_process'
-import { installedClaudePaths, isWindowsShim, parseClaudeVersion, preferNativeWindowsBinary } from './claude-setup.ts'
-import { CLAUDE_INSTALL_STEPS, CLAUDE_MISSING_HELP, CLAUDE_SIGN_IN_HELP, type HelpText } from './setup-help.ts'
+import { installedClaudePaths, isWindowsShim, parseClaudeVersion, preferNativeWindowsBinary, terminalCommand } from './claude-setup.ts'
+import { CLAUDE_INSTALL_STEPS, CLAUDE_MISSING_HELP, claudeSignInHelp, type HelpText } from './setup-help.ts'
 
 // A person runs this command in a terminal, outside the Host. No
 // `@deepseek-ai` package resolves there: import one only inside the command
@@ -73,12 +73,12 @@ async function doctor(): Promise<number> {
   process.stdout.write(`Claude Code ${version}: ${path}\n`)
   const state = signedIn(path)
   if (state === false) {
-    say(CLAUDE_SIGN_IN_HELP)
+    say(claudeSignInHelp(terminalCommand(path)))
     return 1
   }
   say(state === true
     ? { zh: '已登录。可以在 DSH 里使用 Claude 了。', en: 'Signed in. Claude is ready to use in DSH.' }
-    : { zh: '无法判断是否已登录。请在终端输入 claude 查看。', en: 'Cannot tell whether you are signed in. Run claude in a terminal to check.' })
+    : { zh: `无法判断是否已登录。请在终端输入 ${terminalCommand(path)} 查看。`, en: `Cannot tell whether you are signed in. Run ${terminalCommand(path)} in a terminal to check.` })
   return 0
 }
 

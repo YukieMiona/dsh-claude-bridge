@@ -22,6 +22,7 @@ import type { ApprovalService } from '@deepseek-ai/dsh-user-approval'
 import type { UserQuestionService } from '@deepseek-ai/dsh-user-questions'
 import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import { AsyncQueue } from './async-queue.ts'
+import { terminalCommand } from './claude-setup.ts'
 import { signInHelp } from './setup-help.ts'
 import { isGatewayModel } from './magpie.ts'
 import { isClaudeProvider, API_RETRY_TITLE, CLAUDE_CODE_PROVIDER, DEFAULT_CLAUDE_RENDER_MODE, TASK_TOOL_NAMES, type ClaudeRenderMode } from './constants.ts'
@@ -499,6 +500,8 @@ interface SupervisorEntry {
   ownerAgent: Agent
   /** Set when the plugin ends the process itself, naming the caller's cause. */
   disposeReason?: string
+  /** The Claude Code that this process runs. */
+  executablePath: string
   cwd: string
   model: string
   /** Higher for a process that started later (#processRank). */
@@ -2906,6 +2909,7 @@ export class ClaudeSupervisor {
     const entry = {
       sessionId,
       ownerAgent: agent,
+      executablePath,
       cwd,
       model,
       processRank: this.#processRank(attachKeeper),
@@ -4222,7 +4226,7 @@ export class ClaudeSupervisor {
       const reported = (collected !== undefined && collected.length > 0 ? collected : undefined)
         ?? result.failureDetail
         ?? (result.terminalReason !== undefined ? `Claude Code failed the turn (${result.terminalReason})` : 'Claude Code failed the turn')
-      const message = signInHelp(reported) ?? reported
+      const message = signInHelp(reported, terminalCommand(entry.executablePath)) ?? reported
       await this.#appendSafely(active, {
         kind: 'error',
         phase: 'failed',

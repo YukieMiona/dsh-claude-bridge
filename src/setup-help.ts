@@ -29,9 +29,12 @@ export function claudePathHelp(path: string): HelpText {
   }
 }
 
-export const CLAUDE_SIGN_IN_HELP: HelpText = {
-  zh: '还没有登录 Claude，或者登录已过期。请在运行 DSH 的电脑上打开终端，输入 claude 并按回车，在浏览器里登录。然后回到 DSH 再发一次消息。',
-  en: 'Claude is not signed in, or the sign-in expired. On the computer that runs DSH, open a terminal, type claude, press Enter, and sign in with the browser. Then go back to DSH and send your message again.',
+/** @param command - what starts Claude Code in a terminal of this computer. */
+export function claudeSignInHelp(command: string): HelpText {
+  return {
+    zh: `还没有登录 Claude，或者登录已过期。请在运行 DSH 的电脑上打开终端，输入 ${command} 并按回车，在浏览器里登录。然后回到 DSH 再发一次消息。`,
+    en: `Claude is not signed in, or the sign-in expired. On the computer that runs DSH, open a terminal, type ${command} and press Enter, then sign in with the browser. Then go back to DSH and send your message again.`,
+  }
 }
 
 const LOGIN_ADVICE = /[\s·.]*\bplease run \/login\b\.?/iu
@@ -39,7 +42,7 @@ const LOGIN_ADVICE = /[\s·.]*\bplease run \/login\b\.?/iu
 /** What to show for a failure that Claude Code reports, or undefined to show it
  *  as it is. Claude Code answers a missing or expired sign-in with "Please run
  *  /login", a command that exists only in its own terminal. */
-export function signInHelp(reported: string): string | undefined {
+export function signInHelp(reported: string, command: string): string | undefined {
   if (!LOGIN_ADVICE.test(reported)) return undefined
-  return `${helpLine(CLAUDE_SIGN_IN_HELP)} (${reported.replace(LOGIN_ADVICE, '')})`
+  return `${helpLine(claudeSignInHelp(command))} (${reported.replace(LOGIN_ADVICE, '')})`
 }
