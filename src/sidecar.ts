@@ -539,6 +539,7 @@ export class ClaudeSidecarRepository {
   readonly root: string
   readonly legacyRoot: string | undefined
   readonly #pending = new Map<string, Promise<unknown>>()
+  #closed = false
   /** Latest durable projection per session; disk is read once and written through. */
   readonly #latest = new Map<string, Promise<ClaudeSidecarProjection>>()
   readonly #history = new Map<string, ActivityHistory>()
@@ -623,11 +624,13 @@ export class ClaudeSidecarRepository {
     return this.#flushLive(sessionId)
   }
 
-  /** Settles when every row handed over so far is on disk or was refused.
-   *  Whoever writes these files next must not meet a write of this one. */
-  async drain(): Promise<void> {
+  /** Settles when every row handed over so far is on disk or was refused, and
+   *  refuses every later one. Whoever writes these files next must not meet a
+   *  write of this one, whatever here still waits for an answer. */
+  async close(): Promise<void> {
     await Promise.allSettled([...this.#live.keys()].map(sessionId => this.flushTranscriptText(sessionId)))
     while (this.#pending.size > 0) await Promise.allSettled([...this.#pending.values()])
+    this.#closed = true
   }
 
   /** How many notifications this session has published. */
@@ -853,6 +856,7 @@ export class ClaudeSidecarRepository {
     const queued = timing ? performance.now() : 0
     const previous = this.#pending.get(sessionId) ?? Promise.resolve()
     const operation = previous.catch(() => undefined).then(async () => {
+      if (this.#closed) throw new Error('dsh-claude: the sidecar is closed')
       if (timing) timing.stateQueueMs = (timing.stateQueueMs ?? 0) + (performance.now() - queued)
       const current = await this.#base(sessionId)
       const changed = change(current)

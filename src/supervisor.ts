@@ -2764,7 +2764,7 @@ export class ClaudeSupervisor {
     await Promise.allSettled([...cancelled, ...ended, written])
   }
 
-  /** Put on disk what ended entries still have to write.
+  /** Put on disk what ended entries still have to write, then write no more.
    *
    *  Rows are written without waiting for them, a pump still writes for the
    *  message it had, and a changed task board can wait up to a second. A
@@ -2775,7 +2775,7 @@ export class ClaudeSupervisor {
     await Promise.allSettled([...cancelled, ...entries.map(entry => entry.pump)])
     await Promise.allSettled(entries.map(entry => entry.workflowReading))
     await Promise.all(entries.filter(entry => entry.taskSnapshotTimer !== undefined).map(entry => this.#flushTasksSnapshot(entry)))
-    await this.#sidecar.drain()
+    await this.#sidecar.close()
   }
 
   async #makeRoom(): Promise<void> {

@@ -2384,6 +2384,34 @@ describe('Claude supervisor', () => {
     expect(tasks?.tasks.map(task => task.taskId)).toEqual(['task-1', 'task-2'])
   })
 
+  it('writes nothing more once an unload has returned', async () => {
+    const transport = factory()
+    const owner = fakeAgent()
+    const runtime = supervisor(transport.create)
+    const output = await runtime.runTurn({ agent: owner.agent, prompt: 'a slow command' })
+    transport.queries[0]!.push(init())
+    transport.queries[0]!.push({
+      type: 'assistant', parent_tool_use_id: null, session_id: 'claude-session-1',
+      message: { role: 'assistant', content: [{ type: 'tool_use', id: 'call-1', name: 'Bash', input: { command: 'sleep 600' } }] },
+    } as unknown as SDKMessage)
+    await vi.waitFor(async () => {
+      expect((await projection(runtime)).activities.some(row => row.toolUseId === 'call-1')).toBe(true)
+    })
+    // A request that Claude answers late, and a row that waits for the answer.
+    let answer = (_moved: boolean): void => {}
+    transport.queries[0]!.backgroundTasks.mockImplementationOnce(() => new Promise(resolve => { answer = resolve }))
+    const moved = runtime.backgroundToolCall('dsh-session-1', 'call-1')
+    await vi.waitFor(() => { expect(transport.queries[0]!.backgroundTasks).toHaveBeenCalled() })
+    await runtime.dispose()
+    await collect(output).catch(() => undefined)
+    const root = sidecarRoots.at(-1)!
+    const { revision } = await new ClaudeSidecarRepository({ root }).read('dsh-session-1')
+
+    answer(true)
+    await moved
+    expect((await new ClaudeSidecarRepository({ root }).read('dsh-session-1')).revision).toBe(revision)
+  })
+
   it('stops waiting for a write, and says so, before DSH ends the process', async () => {
     const transport = factory()
     const owner = fakeAgent()
@@ -2391,7 +2419,8 @@ describe('Claude supervisor', () => {
     const runtime = supervisor(transport.create, 4, 60_000, undefined, 'plugin', warnings)
     const output = await runtime.runTurn({ agent: owner.agent, prompt: 'long task' })
     // Another live process holds the session file: a write waits 5 s for it.
-    await sidecars.get(runtime)!.drain()
+    await sidecars.get(runtime)!.flushTranscriptText('dsh-session-1')
+    await projection(runtime)
     const file = join(sidecarRoots.at(-1)!, `${Buffer.from('dsh-session-1').toString('base64url')}.json`)
     await writeFile(`${file}.lock`, `${hostname()}\n${process.pid}\n${randomUUID()}\n`)
     transport.queries[0]!.push(init())
