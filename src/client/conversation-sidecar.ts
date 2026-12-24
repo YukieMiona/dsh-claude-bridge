@@ -4,6 +4,7 @@ import type { TurnTailOwnerProps } from '@deepseek-ai/dsh-client-ui-chat/client'
 import { isWorkflowAgentParent, type ClaudeActivityEvent, type ClaudeActivityPhase, type ClaudeTaskInfo, type ClaudeTaskStatus, type ClaudeUsage, type ClaudeWorkflowProgress } from '../events.ts'
 import { API_RETRY_TITLE, CALL_RECORD_TYPE, PROSE_MARK, PROSE_RECORD_TYPE, RECAP_RECORD_TYPE, TASK_TOOL_NAMES, isClaudeProvider } from '../constants.ts'
 import { isProjectedTaskActivity } from './task-projection.ts'
+import { drawnProse, turnCutShort } from './undrawn-prose.ts'
 
 export interface ClaudeSubcall {
   toolUseId: string
@@ -77,6 +78,11 @@ export type ClaudeTranscriptItem =
 
 export interface ClaudeTurnMarker {
   readonly turn: number
+  /** Only on a turn DSH cut short: the Claude prose it drew (undrawn-prose.ts). */
+  readonly drawn?: string
+  /** The log holds no Claude message for this cut turn. Prose the sidecar has
+   *  for it still shows; nothing else marks the turn as Claude's. */
+  readonly proseOnly?: true
 }
 
 export interface ClaudeActivityStepMarker {
@@ -92,8 +98,10 @@ export interface ClaudeCallMarker extends ClaudeActivityStepMarker {
   readonly ordinal?: number
 }
 
-interface ClaudeTurnProjectionState extends ClaudeTurnMarker {
+interface ClaudeTurnProjectionState {
+  readonly turn: number
   readonly claude: boolean
+  readonly cutShort: boolean
 }
 
 declare module '@deepseek-ai/dsh-client-ui-conversation/client' {
@@ -1145,30 +1153,39 @@ export const claudeRecapDefinition: ConversationNodeDefinition<ClaudeRecapData &
   },
 }
 
-/** Publish a marker for turns containing standard assistant output from the Claude adapter. */
+/** Publish a marker for turns containing standard assistant output from the
+ *  Claude adapter, and for every turn DSH cut short. */
 export const claudeTurnDefinition: ConversationNodeDefinition<ClaudeTurnProjectionState> = {
   kind: 'claudeCode',
   match(event) {
     if (event.type === 'turn/start') return { id: String(event.data.turn), role: 'start' }
+    if (event.type === 'turn/end') return { id: String(event.data.turn), role: 'update' }
     if (event.type !== 'assistant/message' || !isClaudeProvider(event.data.message.source.provider)) return null
     return { id: String(event.data.turn), role: 'update' }
   },
   start(_context, match) {
     if (match.event.type !== 'turn/start') throw new Error('Claude turn marker requires turn/start')
-    return { turn: match.event.data.turn, claude: false }
+    return { turn: match.event.data.turn, claude: false, cutShort: false }
   },
   update(context, match) {
-    if (match.event.type !== 'assistant/message') throw new Error('Claude turn marker update requires assistant/message')
-    return context.state.claude ? context.state : { turn: context.state.turn, claude: true }
+    const { state } = context
+    if (match.event.type === 'turn/end') return turnCutShort(match.event.data.reason) ? { ...state, cutShort: true } : state
+    if (match.event.type !== 'assistant/message') throw new Error('Claude turn marker update requires assistant/message or turn/end')
+    return state.claude ? state : { ...state, claude: true }
   },
   buildLocationData(context, scope) {
-    if (scope !== 'turn' || context.state?.claude !== true) return null
-    const value: ClaudeTurnMarker = { turn: context.state.turn }
-    return { kind: 'turn', turn: context.state.turn, key: 'claudeCode', value }
+    const { state } = context
+    if (scope !== 'turn' || state === undefined || (!state.claude && !state.cutShort)) return null
+    const value: ClaudeTurnMarker = {
+      turn: state.turn,
+      ...(state.cutShort ? { drawn: drawnProse(context.matches) } : {}),
+      ...(state.claude ? {} : { proseOnly: true }),
+    }
+    return { kind: 'turn', turn: state.turn, key: 'claudeCode', value }
   },
 }
 
-/** Only Claude-produced turns render the sidecar-backed tail. The turn tail is
+/** Only turns with a marker render the sidecar-backed tail. The turn tail is
  *  a list Slot since Host 0.1.7, so every entry sees every turn and filters here. */
 export function selectClaudeTurn(owner: Pick<TurnTailOwnerProps, 'turn'>): ClaudeTurnMarker | null {
   return owner.turn.data.get('claudeCode') ?? null
