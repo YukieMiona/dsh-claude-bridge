@@ -350,8 +350,20 @@ export function registerClaudeProjectionRoute(
         reviewComments: meta.reviewComments,
       })
     }
+    /** Sessions whose snapshot could not be read, and whether another attempt
+     *  runs. The page judges no hole in the count of a session before its
+     *  snapshot, so the interval below tries again until it is out. */
+    const unread = new Map<string, boolean>()
     const writeSnapshot = async (sessionId: string, offered?: LaneHeld): Promise<void> => {
-      const projection = await sidecar.read(sessionId)
+      let projection: ClaudeSidecarProjection
+      try {
+        projection = await sidecar.read(sessionId)
+      } catch (error) {
+        if (!unread.has(sessionId)) ctx.logger?.warn?.(`dsh-claude: no snapshot of ${sessionId} for the page yet: ${error instanceof Error ? error.message : String(error)}`)
+        unread.set(sessionId, false)
+        throw error
+      }
+      unread.delete(sessionId)
       const seq = sidecar.sequence(sessionId)
       // The page already holds exactly this state: nothing written since its
       // snapshot (revision), and nothing published (count). Sending the
@@ -446,12 +458,17 @@ export function registerClaudeProjectionRoute(
       // keeping bytes on a carrier between turns, and an idle connection the
       // far end reaps is the ending that costs the Client its transcript.
       writeLine({ type: 'ping' })
+      for (const [sessionId, trying] of unread) {
+        if (trying) continue
+        unread.set(sessionId, true)
+        void writeSnapshot(sessionId).catch(() => undefined)
+      }
       if (sweeping) return
       sweeping = true
       void (async () => {
         for (const sessionId of sessionIds) {
           if (closed) return
-          await refreshMeta(sessionId)
+          if (!unread.has(sessionId)) await refreshMeta(sessionId)
         }
       })().catch(() => undefined).finally(() => { sweeping = false })
     }, META_REFRESH_MS)

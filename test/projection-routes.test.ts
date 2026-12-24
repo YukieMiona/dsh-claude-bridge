@@ -253,6 +253,38 @@ describe('Claude sidecar projection route', () => {
     vi.useRealTimers()
   })
 
+  it('sends the snapshot of a session later when it could not be read at first', async () => {
+    // The page takes no hole for a loss before the snapshot of a session. With
+    // the failure swallowed it waited for a line that never came.
+    vi.useFakeTimers()
+    const ctx = context()
+    const failures = { 'session/a': 2 } as Record<string, number>
+    const sidecar = {
+      read: async (sessionId: string) => {
+        if ((failures[sessionId] ?? 0) > 0) {
+          failures[sessionId]! -= 1
+          throw new Error('missing sidecar head')
+        }
+        return { schemaVersion: 1 as const, revision: 1, activities: [] }
+      },
+      sequence: () => 7,
+      subscribe: () => () => {},
+    } as unknown as ClaudeSidecarRepository
+    registerClaudeProjectionRoute(ctx, sidecar, () => true)
+    const res = response()
+    const snapshots = () => lines(res).filter(line => line.type === 'snapshot').map(line => [line.session, line.seq])
+    void ctx.handler(request(multi('session/a', 'session/b')), res)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(snapshots()).toEqual([['session/b', 7]])
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(snapshots()).toEqual([['session/b', 7]])
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(snapshots()).toEqual([['session/b', 7], ['session/a', 7]])
+    await vi.advanceTimersByTimeAsync(3 * 5_000)
+    expect(snapshots()).toHaveLength(2)
+    vi.useRealTimers()
+  })
+
   it('carries every session on one stream, stamping each line with its session', async () => {
     const ctx = context()
     const listeners = new Map<string, (delta: unknown) => void>()
