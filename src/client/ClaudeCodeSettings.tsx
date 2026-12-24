@@ -141,6 +141,15 @@ interface SessionReadiness {
   subscribe(listener: () => void): () => void
 }
 
+/** The Host or the network was slow, so the same read can work a moment later. */
+function ranOutOfTime(error: unknown): boolean {
+  return error instanceof PluginRequestError && (error.reason === 'timeout' || error.reason === 'starved' || error.status === 504)
+}
+
+function readSettings(): Promise<unknown> {
+  return pluginRead(CLAUDE_GLOBAL_SETTINGS_PATH, 'fast')
+}
+
 /** Retry a timed-out boot GET once, after the initial session traffic settles. */
 export function startClientSettings(list: SessionReadiness | undefined): () => void {
   cancelBootRead?.()
@@ -160,11 +169,10 @@ export function startClientSettings(list: SessionReadiness | undefined): () => v
   async function read(first: boolean): Promise<void> {
     let payload: unknown
     try {
-      payload = await pluginRead(CLAUDE_GLOBAL_SETTINGS_PATH, 'fast')
+      payload = await readSettings()
     } catch (error) {
       if (cancelBootRead !== dispose) return
-      if (!first || !(error instanceof PluginRequestError)
-        || !(error.reason === 'timeout' || error.reason === 'starved' || error.status === 504)) return dispose()
+      if (!first || !ranOutOfTime(error)) return dispose()
       // A timer can spend the only retry while the Host is still starting.
       if (list?.getSnapshot().phase === 'pending') {
         const whenReady = () => { if (list.getSnapshot().phase === 'ready') retry() }
@@ -393,7 +401,10 @@ export function ClaudeCodeSettings({ t, pluginConfig }: ClaudeCodeSettingsInject
     setGlobalSettingsError(undefined)
     try {
       const payload = changes === undefined
-        ? await pluginRead(CLAUDE_GLOBAL_SETTINGS_PATH, 'fast')
+        ? await readSettings().catch(error => {
+          if (ranOutOfTime(error)) return readSettings()
+          throw error
+        })
         : await pluginWrite(CLAUDE_GLOBAL_SETTINGS_PATH, 'fast', undefined, { method: 'PATCH', json: { changes } })
       if (!isGlobalSettingsView(payload)) throw new Error('Invalid global settings response')
       setGlobalSettings(payload)
