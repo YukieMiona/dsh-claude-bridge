@@ -1677,7 +1677,8 @@ describe('Claude supervisor', () => {
       description: 'Explore the repo', task_type: 'local_agent', session_id: 'claude-session-1',
     } as unknown as SDKMessage)
     // The turn stays open while its background work runs; the jobs register now.
-    void collect(output)
+    // The unload below ends it.
+    void collect(output).catch(() => undefined)
     await vi.waitFor(() => { expect(started).toHaveLength(2) })
     expect(started).toEqual([
       { kind: 'bash', label: 'pnpm check > check.log 2>&1' },
