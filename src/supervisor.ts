@@ -928,7 +928,13 @@ export const SCHEDULED_TURN_ALREADY_SHOWN = '_This scheduled run is shown in the
 
 /** A session's scheduler bookkeeping. It outlives any one process: the
  *  fallback must still fire after the process that held the schedule is gone. */
-type LoopState = LoopSchedule & { fallback?: ReturnType<typeof setTimeout> }
+type LoopState = LoopSchedule & {
+  fallback?: ReturnType<typeof setTimeout>
+  /** The turn a usage limit refused, while the gateway is asked when its
+   *  window starts again. A newer turn of the loop clears it: from then on
+   *  the loop goes by that turn, and the answer is out of date. */
+  refused?: ActiveTurn
+}
 
 export class ClaudeSupervisor {
   readonly #entries = new Map<string, SupervisorEntry>()
@@ -1489,6 +1495,7 @@ export class ClaudeSupervisor {
 
   #applySchedule(entry: SupervisorEntry, active: ActiveTurn | undefined, call: { toolName: string; input: unknown }, output: unknown): void {
     const loop = this.#loop(entry.sessionId)
+    delete loop.refused
     if (active !== undefined) active.loopTurn = true
     if (call.toolName === 'ScheduleWakeup') {
       const wakeup = scheduledWakeup(call.input, output)
@@ -1573,6 +1580,7 @@ export class ClaudeSupervisor {
     const loop = this.#loops.get(entry.sessionId)
     let wakeup: PendingWakeup | undefined
     let onlyCronPrompt: string | undefined
+    if (message.source === 'loop_wakeup' || message.source === 'schedule_wakeup') delete loop?.refused
     if (loop !== undefined && message.source === 'loop_wakeup') {
       wakeup = loop.wakeup
       if (wakeup !== undefined) {
@@ -1676,7 +1684,7 @@ export class ClaudeSupervisor {
    *  (HTTP 429), with no rate-limit event to carry the reset time. Ask the
    *  gateway when the window starts again, so the loop restarts then. The turn
    *  is over by now, and DSH or the owner can open the next one meanwhile. So
-   *  the answer counts only while the loop is the one that was refused. */
+   *  the answer counts only while this turn is the last one of its loop. */
   async #afterRefusedLoopTurn(
     entry: SupervisorEntry,
     active: ActiveTurn,
@@ -1685,11 +1693,10 @@ export class ClaudeSupervisor {
   ): Promise<void> {
     const loop = this.#loops.get(entry.sessionId)
     if (loop === undefined) return
-    const { command } = loop
+    loop.refused = active
     const resetAt = await limitResetAt().catch(() => undefined)
-    if (this.#loops.get(entry.sessionId) !== loop || loop.command !== command) return
-    // A newer turn of the loop decides at its own end.
-    if (this.#entries.get(entry.sessionId)?.active?.loopTurn === true) return
+    if (this.#loops.get(entry.sessionId) !== loop || loop.refused !== active) return
+    delete loop.refused
     if (resetAt !== undefined) active.rateLimitResetAt = resetAt
     this.#afterLoopTurn(entry, active, result)
   }
@@ -2478,7 +2485,16 @@ export class ClaudeSupervisor {
     const prompt = request.inputs === undefined ? fresh[0]!.prompt : request.inputs.compose(fresh)
     const text = promptText(prompt).trim()
     if (isLoopCommand(text)) {
-      this.#loop(sessionId).command = text
+      const loop = this.#loop(sessionId)
+      loop.command = text
+      // This turn takes the place of one that a usage limit refused, and of
+      // the restart planned for it. Left there, the restart ran this command
+      // again after its loop had ended.
+      delete loop.refused
+      if (loop.wakeup?.synthetic === true) {
+        delete loop.wakeup
+        this.#armLoopFallback(sessionId, undefined)
+      }
       active.loopTurn = true
       this.#persistLoop(sessionId)
     }
