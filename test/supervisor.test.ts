@@ -5215,75 +5215,91 @@ describe('Claude native steps', () => {
 
 describe('Claude native steps: Host log', () => {
   type Row = { type: string; data: Record<string, unknown>; seq: number; surfaceOp?: string; sourceEventSeqs?: number[] }
+  const T = 1_700_000_000_000
+  const call = (messageId: string, id: string, name: string, input: unknown = {}) => ({
+    type: 'assistant',
+    message: { id: messageId, role: 'assistant', content: [{ type: 'tool_use', id, name, input }] },
+  }) as SDKMessage
+  const answer = (id: string, text: string) => ({
+    type: 'user',
+    message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: text }] },
+    tool_use_result: text,
+  }) as SDKMessage
 
-  // A step that holds both a proxied call (rows the loop writes) and a call
-  // the plugin writes as rows must load through the installed Host.
-  it.runIf(existsSync(HOST_ENTRY))('writes a mixed step that the installed Host loads', async () => {
+  /** One Claude turn whose Bash calls run through the steps of a DSH loop. */
+  const start = async () => {
     const transport = factory()
     const owner = fakeAgent()
     const runtime = supervisor(transport.create, 4, 60_000, undefined, 'native')
     Object.assign(configs.get(runtime)!, { nativeToolRows: () => ({ ok: true, reason: '' }) })
     const output = await runtime.runTurn({ agent: owner.agent, prompt: 'look around', proxiedTools: new Set(['Bash']) })
     const query = transport.queries[0]!
-    const call = (messageId: string, id: string, name: string, input: unknown) => ({
-      type: 'assistant',
-      message: { id: messageId, role: 'assistant', content: [{ type: 'tool_use', id, name, input }] },
-    }) as SDKMessage
-    const answer = (id: string, text: string) => ({
-      type: 'user',
-      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: text }] },
-      tool_use_result: text,
-    }) as SDKMessage
-    const T = 1_700_000_000_000
+    const iterator = output[Symbol.asyncIterator]()
     const tail = (type: string, data: unknown, extra: object = {}) => {
       owner.events.push({ type, data, seq: owner.events.length, time: T, ...extra })
       return owner.events.length - 1
     }
     tail('user/message', { content: [{ type: 'text', text: 'look around' }], source: { kind: 'user' }, role: 'user', id: 'u1' }, { surfaceOp: 'append' })
     query.push(init())
-    query.push(call('msg-1', 'tool-1', 'Bash', { command: 'ls' }))
-    query.push(call('msg-1', 'tool-2', 'Grep', { pattern: 'x' }))
-    query.push(answer('tool-1', 'listed'))
-    query.push(answer('tool-2', 'found'))
-    const iterator = output[Symbol.asyncIterator]()
-    for (;;) {
-      const next = await iterator.next()
-      if (next.done === true || next.value.type === 'tool-calls') break
+    return {
+      owner,
+      runtime,
+      query,
+      rows: (): Row[] => JSON.parse(JSON.stringify(owner.events.filter(event => !event.type.startsWith('plugin:')))),
+      /** Read Claude's events up to the calls of one step, and write the rows
+       *  of the loop for it: its message, the calls, the results, its end. */
+      runStep: async (step: number) => {
+        for (;;) {
+          const next = await iterator.next()
+          if (next.done === true) throw new Error('the turn ended before the step')
+          if (next.value.type !== 'tool-calls') continue
+          const calls = next.value.calls
+          tail('assistant/message', {
+            turn: 1,
+            step,
+            message: JSON.parse(JSON.stringify(createAssistantMessage({
+              content: calls.map(({ id, name, arguments: args }) => ({ type: 'tool-call', id: ToolCallId(id), name, arguments: args })),
+              source: { provider: 'claude', model: 'default' },
+            } as never))),
+            stream: [],
+          }, { surfaceOp: 'append' })
+          const seqs = calls.map(({ id, name, arguments: args }) => tail('tool/call', { turn: 1, step, callId: id, name, arguments: args }))
+          for (const [at, { id }] of calls.entries()) {
+            const { text, isError } = await runtime.proxyResult(owner.agent, output, id, new AbortController().signal)
+            tail('tool/result', {
+              turn: 1,
+              step,
+              message: JSON.parse(JSON.stringify(createToolResultMessage({ callId: ToolCallId(id), content: [{ type: 'text', text }], isError }))),
+            }, { surfaceOp: 'append', sourceEventSeqs: [seqs[at]!] })
+          }
+          tail('step/end', { turn: 1, step })
+          return
+        }
+      },
+      startStep: (step: number) => {
+        tail('step/start', { turn: 1, step })
+        runtime.continueTurn(owner.agent)
+      },
+      /** Claude answers in the open step, and the turn ends. */
+      finish: async (step: number) => {
+        query.push(result('done'))
+        while ((await iterator.next()).done !== true) { /* the rest of the turn */ }
+        tail('assistant/message', {
+          turn: 1,
+          step,
+          message: { role: 'assistant', source: { kind: 'model', provider: 'claude', model: 'default' }, id: 'answer', content: [{ type: 'text', text: 'done' }] },
+          stream: [],
+        }, { surfaceOp: 'append' })
+        tail('step/end', { turn: 1, step })
+        tail('turn/end', { turn: 1, reason: { kind: 'completed' } })
+        await runtime.dispose()
+      },
     }
-    // What the loop writes for the step: its message, the call, the result.
-    tail('assistant/message', {
-      turn: 1,
-      step: 1,
-      message: JSON.parse(JSON.stringify(createAssistantMessage({ content: [{ type: 'tool-call', id: ToolCallId('tool-1'), name: 'bash', arguments: '{"command":"ls"}' }], source: { provider: 'claude', model: 'default' } } as never))),
-      stream: [],
-    }, { surfaceOp: 'append' })
-    const callSeq = tail('tool/call', { turn: 1, step: 1, callId: 'tool-1', name: 'bash', arguments: '{"command":"ls"}' })
-    const proxied = await runtime.proxyResult(owner.agent, output, 'tool-1', new AbortController().signal)
-    tail('tool/result', {
-      turn: 1,
-      step: 1,
-      message: JSON.parse(JSON.stringify(createToolResultMessage({ callId: ToolCallId('tool-1'), content: [{ type: 'text', text: proxied.text }], isError: proxied.isError }))),
-    }, { surfaceOp: 'append', sourceEventSeqs: [callSeq] })
-    tail('step/end', { turn: 1, step: 1 })
-    tail('step/start', { turn: 1, step: 2 })
-    runtime.continueTurn(owner.agent)
-    query.push(result('done'))
-    for (;;) {
-      const next = await iterator.next()
-      if (next.done === true) break
-    }
-    tail('assistant/message', {
-      turn: 1,
-      step: 2,
-      message: { role: 'assistant', source: { kind: 'model', provider: 'claude', model: 'default' }, id: 'answer', content: [{ type: 'text', text: 'done' }] },
-      stream: [],
-    }, { surfaceOp: 'append' })
-    tail('step/end', { turn: 1, step: 2 })
-    tail('turn/end', { turn: 1, reason: { kind: 'completed' } })
-    await runtime.dispose()
+  }
 
+  /** Load the rows as the installed Host loads a session log. */
+  const load = async (rows: readonly Row[]) => {
     const loader = (await hostLogLoader(HOST_ENTRY))!
-    const rows: Row[] = JSON.parse(JSON.stringify(owner.events.filter(event => !event.type.startsWith('plugin:'))))
     const restore = loader.createRestore({
       type: 'session', version: loader.currentVersion, id: 'session-00000000-0000-4000-8000-000000000002',
       createdAt: T, cwd: '/', isSeeded: false, delegationDepth: 0, agentPreset: 'claude',
@@ -5293,8 +5309,67 @@ describe('Claude native steps: Host log', () => {
       loader.admitRow(line)
       restore.decodeRow(line)
     }
-    expect(() => loader.assertRelationships(restore.finish())).not.toThrow()
-    expect(rows.filter(row => row.type === 'tool/call').map(row => [row.data.step, row.data.callId])).toEqual([[1, 'tool-2'], [1, 'tool-1']])
+    loader.assertRelationships(restore.finish())
+  }
+  const placed = (rows: readonly Row[], type: string) => rows
+    .filter(row => row.type === type)
+    .map(row => [row.data.step, row.data.callId ?? (row.data.message as { source: { callId: string } }).source.callId])
+
+  // A step that holds both a proxied call (rows the loop writes) and a call
+  // the plugin writes as rows must load through the installed Host.
+  it.runIf(existsSync(HOST_ENTRY))('writes a mixed step that the installed Host loads', async () => {
+    const turn = await start()
+    turn.query.push(call('msg-1', 'tool-1', 'Bash', { command: 'ls' }))
+    turn.query.push(call('msg-1', 'tool-2', 'Grep', { pattern: 'x' }))
+    turn.query.push(answer('tool-1', 'listed'))
+    turn.query.push(answer('tool-2', 'found'))
+    await turn.runStep(1)
+    turn.startStep(2)
+    await turn.finish(2)
+    const rows = turn.rows()
+    await expect(load(rows)).resolves.toBeUndefined()
+    expect(placed(rows, 'tool/call')).toEqual([[1, 'tool-2'], [1, 'tool-1']])
+  })
+
+  // Claude Code runs a tool while the response still streams: the result of
+  // tool-1 comes before two more calls of the same response.
+  it.runIf(existsSync(HOST_ENTRY))('writes a log that the installed Host loads when a result comes between the calls of a response', async () => {
+    const turn = await start()
+    turn.query.push(call('msg-1', 'tool-1', 'Bash'))
+    turn.query.push(call('msg-1', 'tool-2', 'Bash'))
+    turn.query.push(answer('tool-1', 'one'))
+    turn.query.push(call('msg-1', 'tool-3', 'Bash'))
+    turn.query.push(call('msg-1', 'tool-4', 'mcp__memory__read'))
+    turn.query.push(answer('tool-2', 'two'))
+    turn.query.push(answer('tool-4', 'four'))
+    turn.query.push(answer('tool-3', 'three'))
+    await turn.runStep(1)
+    turn.startStep(2)
+    await turn.runStep(2)
+    turn.startStep(3)
+    await turn.finish(3)
+    const rows = turn.rows()
+    await expect(load(rows)).resolves.toBeUndefined()
+    expect(placed(rows, 'tool/result').sort()).toEqual([[1, 'tool-1'], [1, 'tool-2'], [1, 'tool-4'], [2, 'tool-3']])
+  })
+
+  it.runIf(existsSync(HOST_ENTRY))('writes no row after a step has ended, also when the next one starts late', async () => {
+    const turn = await start()
+    turn.query.push(call('msg-1', 'tool-1', 'Bash'))
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      turn.query.push(answer('tool-1', 'one'))
+      await turn.runStep(1)
+      await vi.advanceTimersByTimeAsync(STEP_GATE_TIMEOUT_MS)
+    } finally {
+      vi.useRealTimers()
+    }
+    turn.query.push(call('msg-2', 'tool-2', 'Grep', { pattern: 'x' }))
+    turn.query.push(answer('tool-2', 'found'))
+    await vi.waitFor(() => { expect(turn.query.queued(() => true)).toBe(false) })
+    turn.startStep(2)
+    await turn.finish(2)
+    await expect(load(turn.rows())).resolves.toBeUndefined()
   })
 })
 

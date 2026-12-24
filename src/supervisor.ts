@@ -2389,6 +2389,7 @@ export class ClaudeSupervisor {
         () => active.cursor,
         { provider: CLAUDE_CODE_PROVIDER, model },
         pluginRecordWriter(request.agent.session),
+        () => active.steps?.between === true,
       )
     }
     if (active.native && request.proxiedTools !== undefined && request.proxiedTools.size > 0) {
@@ -3454,6 +3455,7 @@ export class ClaudeSupervisor {
           // a call record instead, with their prose before it, so the card
           // draws in call order; without one it stays in the step's group.
           const hostRow = active.rows?.call(message.toolUseId, message.toolName, message.input, rowProse(active)) === true
+          if (hostRow) active.steps?.rowWritten(message.toolUseId)
           const placed = hostRow ? 'row' : active.rows?.anchor(message.toolUseId, message.toolName, rowProse(active)) ?? 'none'
           if (placed !== 'none') {
             active.segment.length = 0
