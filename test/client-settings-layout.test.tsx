@@ -198,14 +198,41 @@ describe('settings page states', () => {
     vi.unstubAllGlobals()
   })
 
-  it('says a failed first read failed to load, and retries', async () => {
+  /** Let the first `failures.length` reads of the settings fail, one error each; returns how many reads came. */
+  function failReads(...failures: Error[]): { count: () => number; restore: () => void } {
     const read = vi.mocked(transport.pluginRead)
     const real = read.getMockImplementation()!
-    let failed = false
+    let count = 0
     read.mockImplementation(async (path: string, ...rest: unknown[]) => {
-      if (!failed && path.endsWith('/settings/global')) { failed = true; throw new transport.PluginRequestError('timeout', 'The plugin route did not answer inside its budget.') }
+      if (path.endsWith('/settings/global')) {
+        const failure = failures[count++]
+        if (failure !== undefined) throw failure
+      }
       return (real as (...args: unknown[]) => unknown)(path, ...rest)
     })
+    return { count: () => count, restore: () => { read.mockImplementation(real) } }
+  }
+  const late = () => new transport.PluginRequestError('timeout', 'The plugin route did not answer inside its budget.')
+
+  it('reads again after one read ran out of time, and shows no failure', async () => {
+    const reads = failReads(late())
+    const page = await render()
+    expect(reads.count()).toBe(2)
+    expect(page.querySelector('[role=alert]')).toBeNull()
+    expect(row(page, 'permissionSelector')).not.toBeNull()
+    reads.restore()
+  })
+
+  it('does not repeat a read that the Host refused', async () => {
+    const reads = failReads(new transport.PluginRequestError('http', 'global settings are not valid JSON', 400))
+    const page = await render()
+    expect(reads.count()).toBe(1)
+    expect(page.querySelector('[role=alert]')).not.toBeNull()
+    reads.restore()
+  })
+
+  it('says that the settings failed to load when the second read fails too, and retries on a click', async () => {
+    const reads = failReads(late(), late())
     const page = await render()
     const alert = page.querySelector('[data-group="' + en.groupPermissions + '"] [role=alert]')!
     expect(alert.textContent).toContain(`${en.loadFailed}: ${en.failureTimeout}`)
@@ -213,7 +240,7 @@ describe('settings page states', () => {
     await act(async () => { (alert.querySelector('button') as HTMLElement).click() })
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
     expect(row(page, 'permissionSelector')).not.toBeNull()
-    read.mockImplementation(real)
+    reads.restore()
   })
 
   it('puts a refused write on its own row, in the reader\'s words', async () => {
