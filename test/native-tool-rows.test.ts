@@ -305,6 +305,8 @@ describe('hostToolName for bridged DSH tools (experiment dshToolCards)', () => {
   it('uses the DSH card name for known tools when on, and leaves others alone', () => {
     expect(hostToolName('mcp__dsh__subagent', true)).toBe('subagent')
     expect(hostToolName('mcp__dsh__timeline_tasks', true)).toBe('timeline_tasks')
+    expect(hostToolName('mcp__dsh__timeline_read', true)).toBe('timeline_read')
+    expect(hostToolName('mcp__dsh__timeline_pull', true)).toBe('timeline_pull')
     expect(hostToolName('mcp__dsh__sentinel_watch', true)).toBe('mcp__dsh__sentinel_watch')
     expect(hostToolName('mcp__other__subagent', true)).toBe('mcp__other__subagent')
     expect(hostToolName('Bash', true)).toBe('bash')

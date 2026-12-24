@@ -7,9 +7,9 @@
  *  user's transcript and context. A separate one-shot turn reads a flattened,
  *  size-capped copy of what the session log holds since the owner left.
  *
- *  Route: the Claude subscription only, on the title tier. A side-task gateway
- *  route would send a wider slice of session text to another provider.
- *  `recapRoutes` is the one place to add a route.
+ *  Route: the Claude subscription, on the title tier. The Settings page can put
+ *  the OpenCode Go route (go-route.ts) first. It is not the default, because it
+ *  sends a wider slice of session text than a title to another provider.
  *
  *  The turn loads no settings file. A user settings `env` block overrides the
  *  endpoint and the `haiku` alias of the process environment, and on a host
@@ -24,9 +24,10 @@ import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { query as claudeQuery, type Options as ClaudeOptions, type Query } from '@anthropic-ai/claude-agent-sdk'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
-import { RECAP_RECORD_TYPE } from './constants.ts'
-import { attemptController } from './go-route.ts'
-import { SESSION_TITLE_MODEL } from './session-title.ts'
+import { RECAP_RECORD_TYPE, type RecapRouteChoice } from './constants.ts'
+import { redactText } from './events.ts'
+import { attemptController, goRoute } from './go-route.ts'
+import { SESSION_TITLE_GO_MODEL, SESSION_TITLE_MODEL } from './session-title.ts'
 import { SCHEDULED_TURN_ALREADY_SHOWN } from './supervisor.ts'
 
 /** Lines the plugin writes in place of an answer; they report no work. */
@@ -71,8 +72,10 @@ function userSettingsEnv(file: string): Record<string, unknown> {
   }
 }
 
-/** The routes tried in order. Only the Claude subscription today. */
+/** The routes tried in order: the Claude subscription, after the OpenCode Go
+ *  route when that is the choice and its key is set up here. */
 export function recapRoutes(
+  choice: RecapRouteChoice,
   settingsFile = join(homedir(), '.claude', 'settings.json'),
   base: NodeJS.ProcessEnv = process.env,
 ): RecapRoute[] {
@@ -80,15 +83,20 @@ export function recapRoutes(
   for (const [name, value] of Object.entries(base)) {
     if (!ROUTE_VARIABLE.test(name)) env[name] = value
   }
+  const go = choice === 'opencode-go' ? goRoute(SESSION_TITLE_GO_MODEL, env) : undefined
+  if (choice === 'opencode-go' && go === undefined) {
+    console.warn('dsh-claude: recaps are set to OpenCode Go, but CLAUDE_GO_KEY_FILE gives no key; Claude writes this one')
+  }
+  const first = go === undefined ? [] : [go]
   const settings = userSettingsEnv(settingsFile)
   const gateway = settings.ANTHROPIC_BASE_URL
-  if (typeof gateway !== 'string' || gateway.length === 0) return [{ model: AWAY_RECAP_MODEL, env }]
+  if (typeof gateway !== 'string' || gateway.length === 0) return [...first, { model: AWAY_RECAP_MODEL, env }]
   env.ANTHROPIC_BASE_URL = gateway
   for (const name of ['ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY'] as const) {
     const value = settings[name]
     if (typeof value === 'string') env[name] = value
   }
-  return [{ model: GATEWAY_RECAP_MODEL, env }]
+  return [...first, { model: GATEWAY_RECAP_MODEL, env }]
 }
 
 interface LooseEvent {
@@ -213,6 +221,8 @@ export function seqBefore(events: readonly SessionEvent[], time: number): number
 
 export interface AwaySummaryRequest {
   readonly context: string
+  /** The route chosen on the Settings page. */
+  readonly route: RecapRouteChoice
   readonly signal?: AbortSignal
 }
 
@@ -222,7 +232,7 @@ export async function summarizeAway(
   executablePath: string,
   request: AwaySummaryRequest,
   factory: (params: { prompt: string; options: ClaudeOptions }) => Query = claudeQuery,
-  routes: readonly RecapRoute[] = recapRoutes(),
+  routes: readonly RecapRoute[] = recapRoutes(request.route),
 ): Promise<string> {
   if (request.context.trim().length === 0) throw new Error('dsh-claude: the recap request carried no text')
   request.signal?.throwIfAborted()
@@ -272,6 +282,10 @@ export async function summarizeAway(
         failure = error
       } finally {
         attempt.done()
+      }
+      const next = routes[at + 1]
+      if (next !== undefined) {
+        console.warn(`dsh-claude: away recap on ${route.model} failed, ${next.model} is next: ${redactText(failure instanceof Error ? failure.message : String(failure), 200)}`)
       }
     }
     throw failure

@@ -96,7 +96,12 @@ export function mountClaudeSteering(
       // The same builder an ordinary send uses, so image limits and the wording
       // a file arrives with cannot drift between a steered message and a turn.
       const prompt = await resolveDirectUserPrompt([message], attachments as SteeringAttachments)
-      if (supervisor.deliverSteering(sessionId, prompt, [message.id as string]) === 'delivered') {
+      const outcome = supervisor.deliverSteering(sessionId, prompt, [message.id as string])
+      if (outcome === 'next-turn') {
+        agent.inbox.append('next-turn', message)
+        return
+      }
+      if (outcome === 'delivered') {
         await record(agent, message)
         return
       }
@@ -126,8 +131,8 @@ export function mountClaudeSteering(
 interface LateInputTarget extends SteeringTarget {
   isBusy: ClaudeSupervisor['isBusy']
   wasSteered: ClaudeSupervisor['wasSteered']
-  holdsSteps(sessionId: string): boolean
-  dropSteps(sessionId: string): void
+  holdsSteps(agent: Agent): boolean
+  dropSteps(agent: Agent): void
 }
 
 /** Decide, before DSH opens a step, where the input it claimed for the next
@@ -256,7 +261,7 @@ export function mountLateStepInputs(
     if (decision.kind !== 'enter') return decision
     const { agent } = event
     const sessionId = agent.id as string
-    if (!target.holdsSteps(sessionId)) return decision
+    if (!target.holdsSteps(agent)) return decision
     const prompts = event.messages.filter(message => isPromptMessage(message) && !target.wasSteered(sessionId, message.id as string))
     // The same split as the steering bridge: a sentinel wakeup waits for the
     // next turn even while Claude can take input.
@@ -285,7 +290,7 @@ export function mountLateStepInputs(
       // The Claude turn ended: the held steps are dropped and the prompt
       // starts a Claude turn. Drawn as a continuation, they swallowed the
       // prompt sent after a stop (PR #10 review, 2026-12-17).
-      target.dropSteps(sessionId)
+      target.dropSteps(agent)
       return decision
     }
     // A later step follows a step of the same turn, so the held steps are

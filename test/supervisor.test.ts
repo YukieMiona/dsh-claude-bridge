@@ -15,7 +15,9 @@ import type {
 } from '@anthropic-ai/claude-agent-sdk'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SubprocessHandle } from '@deepseek-ai/dsh-subprocess'
-import { ToolCallId, createAssistantMessage, createToolResultMessage } from '@deepseek-ai/dsh-llm'
+import { ToolCallId, createAssistantMessage, createToolResultMessage, createUserMessage, type Message, type StreamChunk } from '@deepseek-ai/dsh-llm'
+import { ClaudeCodeAdapter } from '../src/adapter.ts'
+import { STEP_GATE_TIMEOUT_MS, proxyToolDefinitions } from '../src/native-steps.ts'
 import { hostLogLoader } from '../src/native-tool-rows.ts'
 import { AsyncQueue } from '../src/async-queue.ts'
 import { latestClaudeModels, resetClaudeModels } from '../src/model-catalog.ts'
@@ -225,12 +227,13 @@ class DeferredImportSidecar extends ClaudeSidecarRepository {
   }
 }
 
-const init = (sessionId = 'claude-session-1', cwd = '/workspace') => ({
+const init = (sessionId = 'claude-session-1', cwd = '/workspace', model?: string) => ({
   type: 'system',
   subtype: 'init',
   session_id: sessionId,
   claude_code_version: '2.1.233',
   cwd,
+  ...(model === undefined ? {} : { model }),
 }) as SDKMessage
 
 const delta = (text: string) => ({
@@ -732,6 +735,181 @@ describe('Claude supervisor', () => {
     await runtime.dispose()
   })
 
+  describe('when a selector moves to another model or window', () => {
+    const usage = (model: string, rawMaxTokens: number) => ({
+      categories: [], totalTokens: 0, maxTokens: rawMaxTokens, rawMaxTokens, percentage: 0, gridRows: [], model,
+      memoryFiles: [], mcpTools: [], agents: [], isAutoCompactEnabled: true, apiUsage: null,
+    })
+    const published = async (runtime: ClaudeSupervisor) => {
+      const { agent } = fakeAgent()
+      const adapter = new ClaudeCodeAdapter(runtime, { currentInitiator: () => agent, get: () => agent }, { open: async () => { throw new Error('unused') } } as never, () => 'claude')
+      return (await adapter.resolveModel('claude', 'opus')).context?.contextWindow
+    }
+    const nextMillisecond = () => new Promise(resolve => setTimeout(resolve, 5))
+
+    it('publishes the new window after a turn on the model the CLI now reports', async () => {
+      const transport = factory()
+      const owner = fakeAgent()
+      const runtime = supervisor(transport.create)
+      const first = await runtime.runTurn({ agent: owner.agent, prompt: 'one', model: 'opus' })
+      const query = transport.queries[0]!
+      query.getContextUsage.mockResolvedValue(usage('claude-opus-a', 340_000))
+      query.push(init('claude-session-1', '/workspace', 'claude-opus-a'))
+      query.push(result('one'))
+      await collect(first)
+      await vi.waitFor(async () => expect(await published(runtime)).toBe(340_000))
+
+      // The refresh fails once: the known window stays, and the next turn asks again.
+      const second = await runtime.runTurn({ agent: owner.agent, prompt: 'two', model: 'opus' })
+      query.getContextUsage.mockRejectedValueOnce(new Error('probe unavailable'))
+      query.push(init('claude-session-1', '/workspace', 'claude-opus-b'))
+      query.push(result('two'))
+      await collect(second)
+      await vi.waitFor(() => expect(query.getContextUsage).toHaveBeenCalledTimes(2))
+      expect(await published(runtime)).toBe(340_000)
+
+      const third = await runtime.runTurn({ agent: owner.agent, prompt: 'three', model: 'opus' })
+      query.getContextUsage.mockResolvedValue(usage('claude-opus-b', 680_000))
+      query.push(init('claude-session-1', '/workspace', 'claude-opus-b'))
+      query.push(result('three'))
+      await collect(third)
+      await vi.waitFor(async () => expect(await published(runtime)).toBe(680_000))
+      expect(runtime.contextWindow('claude-opus-a')).toBe(340_000)
+      expect(query.getContextUsage).toHaveBeenCalledTimes(3)
+      await runtime.dispose()
+    })
+
+    it('takes the window of a newer process, also when an older one reports later', async () => {
+      const transport = factory()
+      const runtime = supervisor(transport.create)
+      const older = await runtime.runTurn({ agent: fakeAgent('older').agent, prompt: 'one', model: 'opus' })
+      await nextMillisecond()
+      const newer = await runtime.runTurn({ agent: fakeAgent('newer').agent, prompt: 'two', model: 'opus' })
+      const [olderQuery, newerQuery] = [transport.queries[0]!, transport.queries[1]!]
+      olderQuery.getContextUsage.mockResolvedValue(usage('claude-opus-a', 340_000))
+      // The same model, another configured window.
+      newerQuery.getContextUsage.mockResolvedValue(usage('claude-opus-a', 420_000))
+
+      newerQuery.push(init('newer-session', '/workspace', 'claude-opus-a'))
+      newerQuery.push(result('two', 'newer-session'))
+      await collect(newer)
+      await vi.waitFor(async () => expect(await published(runtime)).toBe(420_000))
+
+      olderQuery.push(init('older-session', '/workspace', 'claude-opus-a'))
+      olderQuery.push(result('one', 'older-session'))
+      await collect(older)
+      await vi.waitFor(() => expect(olderQuery.getContextUsage).toHaveBeenCalledTimes(1))
+      await nextMillisecond()
+      expect(await published(runtime)).toBe(420_000)
+      expect(runtime.contextWindow('claude-opus-a')).toBe(420_000)
+
+      await nextMillisecond()
+      const newest = await runtime.runTurn({ agent: fakeAgent('newest').agent, prompt: 'three', model: 'opus' })
+      transport.queries[2]!.getContextUsage.mockResolvedValue(usage('claude-opus-b', 680_000))
+      transport.queries[2]!.push(init('newest-session', '/workspace', 'claude-opus-b'))
+      transport.queries[2]!.push(result('three', 'newest-session'))
+      await collect(newest)
+      await vi.waitFor(async () => expect(await published(runtime)).toBe(680_000))
+      await runtime.dispose()
+    })
+
+    it('takes the window of the later process when the clock was set back', async () => {
+      const transport = factory()
+      const runtime = supervisor(transport.create)
+      const real = Date.now
+      const older = await runtime.runTurn({ agent: fakeAgent('older').agent, prompt: 'one', model: 'opus' })
+      const clock = vi.spyOn(Date, 'now').mockImplementation(() => real() - 60_000)
+      try {
+        const newer = await runtime.runTurn({ agent: fakeAgent('newer').agent, prompt: 'two', model: 'opus' })
+        const [olderQuery, newerQuery] = [transport.queries[0]!, transport.queries[1]!]
+        olderQuery.getContextUsage.mockResolvedValue(usage('claude-opus-a', 340_000))
+        newerQuery.getContextUsage.mockResolvedValue(usage('claude-opus-a', 420_000))
+        newerQuery.push(init('newer-session', '/workspace', 'claude-opus-a'))
+        newerQuery.push(result('two', 'newer-session'))
+        await collect(newer)
+        await vi.waitFor(async () => expect(await published(runtime)).toBe(420_000))
+        olderQuery.push(init('older-session', '/workspace', 'claude-opus-a'))
+        olderQuery.push(result('one', 'older-session'))
+        await collect(older)
+        await vi.waitFor(() => expect(olderQuery.getContextUsage).toHaveBeenCalledTimes(1))
+        await nextMillisecond()
+        expect(await published(runtime)).toBe(420_000)
+      } finally {
+        clock.mockRestore()
+        await runtime.dispose()
+      }
+    })
+
+    it('asks again after an answer that holds no window', async () => {
+      const transport = factory()
+      const owner = fakeAgent()
+      const runtime = supervisor(transport.create)
+      const first = await runtime.runTurn({ agent: owner.agent, prompt: 'one', model: 'opus' })
+      const query = transport.queries[0]!
+      query.getContextUsage.mockResolvedValueOnce(usage('claude-opus-a', 0)).mockResolvedValue(usage('claude-opus-a', 340_000))
+      query.push(init('claude-session-1', '/workspace', 'claude-opus-a'))
+      query.push(result('one'))
+      await collect(first)
+      await vi.waitFor(() => expect(query.getContextUsage).toHaveBeenCalledTimes(1))
+      await nextMillisecond()
+      expect(await published(runtime)).toBeUndefined()
+      const second = await runtime.runTurn({ agent: owner.agent, prompt: 'two', model: 'opus' })
+      query.push(result('two'))
+      await collect(second)
+      await vi.waitFor(async () => expect(await published(runtime)).toBe(340_000))
+      await runtime.dispose()
+    })
+
+    it.each([
+      ['the same model', 'claude-opus-a', 340_000],
+      ['another model', 'claude-opus-b', 680_000],
+    ])('asks again when a question fails after another turn has ended on %s', async (_case, model, tokens) => {
+      const transport = factory()
+      const owner = fakeAgent()
+      const runtime = supervisor(transport.create)
+      const first = await runtime.runTurn({ agent: owner.agent, prompt: 'one', model: 'opus' })
+      const query = transport.queries[0]!
+      let fail = (_: Error): void => undefined
+      query.getContextUsage.mockImplementationOnce(() => new Promise((_resolve, reject) => { fail = reject }))
+      query.getContextUsage.mockResolvedValue(usage(model, tokens))
+      query.push(init('claude-session-1', '/workspace', 'claude-opus-a'))
+      query.push(result('one'))
+      await collect(first)
+      await vi.waitFor(() => expect(query.getContextUsage).toHaveBeenCalledTimes(1))
+      const second = await runtime.runTurn({ agent: owner.agent, prompt: 'two', model: 'opus' })
+      query.push(init('claude-session-1', '/workspace', model))
+      query.push(result('two'))
+      await collect(second)
+      await nextMillisecond()
+      fail(new Error('no answer'))
+      await vi.waitFor(async () => expect(await published(runtime)).toBe(tokens))
+      expect(query.getContextUsage).toHaveBeenCalledTimes(2)
+      await runtime.dispose()
+    })
+
+    it('does not hold the next turn back while it waits for the window', async () => {
+      const transport = factory()
+      const owner = fakeAgent()
+      const runtime = supervisor(transport.create)
+      const first = await runtime.runTurn({ agent: owner.agent, prompt: 'one', model: 'opus' })
+      const query = transport.queries[0]!
+      let answer = (_: ReturnType<typeof usage>): void => undefined
+      query.getContextUsage.mockImplementationOnce(() => new Promise(resolve => { answer = resolve as typeof answer }))
+      query.push(init('claude-session-1', '/workspace', 'claude-opus-a'))
+      query.push(result('one'))
+      await collect(first)
+      await vi.waitFor(() => expect(query.getContextUsage).toHaveBeenCalledTimes(1))
+      const second = await runtime.runTurn({ agent: owner.agent, prompt: 'two', model: 'opus' })
+      query.push(result('two'))
+      await expect(collect(second)).resolves.toContainEqual({ type: 'complete', text: 'two' })
+      // The turn that ended meanwhile did not ask a second time.
+      expect(query.getContextUsage).toHaveBeenCalledTimes(1)
+      answer(usage('claude-opus-a', 340_000))
+      await vi.waitFor(async () => expect(await published(runtime)).toBe(340_000))
+      await runtime.dispose()
+    })
+  })
+
   it('keeps a turn alive when the context window probe fails', async () => {
     const transport = factory()
     const owner = fakeAgent()
@@ -839,6 +1017,196 @@ describe('Claude supervisor', () => {
       }),
     }))
     await runtime.dispose()
+  })
+
+  it('separates cold handoff initialization from a later permission switch and stops sampling on exit', async () => {
+    const owner = fakeAgent()
+    let now = 0
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => now)
+    const intervals = vi.spyOn(globalThis, 'setInterval')
+    const cleared = vi.spyOn(globalThis, 'clearInterval')
+    const transport = factory()
+    let release = () => {}
+    const gate = new Promise<void>(resolve => { release = resolve })
+    const runtime = supervisor(args => {
+      const query = transport.create(args)
+      now += 12
+      const fake = transport.queries[0]!
+      const init = fake.initializationResult.getMockImplementation()!
+      fake.initializationResult.mockImplementationOnce(async () => { await gate; return init() })
+      fake.setPermissionMode.mockImplementation(async () => { now += 87; return undefined })
+      return query
+    })
+    try {
+      const cold = runtime.runTurn({ agent: owner.agent, prompt: 'cold' })
+      await vi.waitFor(() => expect(transport.queries[0]?.initializationResult).toHaveBeenCalledOnce())
+      now += 125
+      release()
+      const output = await cold
+      const query = transport.queries[0]!
+      query.push(init()); query.push(result('first'))
+      await collect(output)
+      const first = (await projection(runtime)).activities.find(row => row.kind === 'usage')?.usage?.handoff
+      expect(first).toMatchObject({ queryCreateMs: 12, initWaitMs: 125, initReadyMs: 137, prepareMs: 137,
+        initialReadMs: 0, legacyImportMs: 0, initialPermissionMs: 0, processEnvMs: 0, permissionReadMs: 0, permissionResolveMs: 0 })
+      expect(first).not.toHaveProperty('permissionSwitchMs')
+      expect(first).not.toHaveProperty('initRoundTripMs')
+      owner.events.push({ type: 'sandbox/mode', data: { mode: 'danger-full-access' }, seq: 2, time: Date.now() },
+        { type: 'turn/start', data: { turn: 2 }, seq: 3, time: Date.now() },
+        { type: 'step/start', data: { turn: 2, step: 1 }, seq: 4, time: Date.now() })
+      const warm = await runtime.runTurn({ agent: owner.agent, prompt: 'warm' })
+      query.push(result('second'))
+      await collect(warm)
+      expect(query.setPermissionMode).toHaveBeenCalledOnce()
+      const second = (await projection(runtime)).activities.find(row => row.turn === 2 && row.kind === 'usage')?.usage?.handoff
+      expect(second).toMatchObject({ initWaitMs: 0, permissionSwitchMs: 87, prepareMs: 87, loopLagMaxMs: 37 })
+      expect(second).not.toHaveProperty('queryCreateMs')
+      expect(second).not.toHaveProperty('initSentMs')
+      expect(second).not.toHaveProperty('initialPermissionMs')
+      await runtime.dispose()
+      await expect(runtime.runTurn({ agent: owner.agent, prompt: 'disposed' })).rejects.toThrow()
+      const probes = intervals.mock.calls.flatMap((args, i) => args[1] === 50 ? [intervals.mock.results[i]!.value] : [])
+      expect(probes.length).toBeGreaterThanOrEqual(2)
+      for (const probe of probes) expect(cleared).toHaveBeenCalledWith(probe)
+    } finally {
+      release()
+      cleared.mockRestore(); intervals.mockRestore(); clock.mockRestore()
+      await runtime.dispose()
+    }
+  })
+
+  it('attributes handoff waits once, only to the prompt that was submitted', async () => {
+    const transport = factory()
+    const owner = fakeAgent()
+    let now = 0
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => now)
+    const root = join(tmpdir(), `dsh-claude-supervisor-${randomUUID()}`)
+    sidecarRoots.push(root)
+    const store = new HookedSidecar(root, row => {
+      if (row.kind === 'status' && row.phase === 'started') now += 35
+    })
+    const clear = store.writePromptSuggestion.bind(store)
+    vi.spyOn(store, 'writePromptSuggestion').mockImplementation((id, value) => {
+      now += 15
+      return clear(id, value)
+    })
+    const runtime = supervisor(transport.create, 4, 60_000, store)
+    try {
+      const output = await runtime.runTurn({ agent: owner.agent, prompt: 'sample' })
+      const query = transport.queries[0]!
+      query.push(init())
+      query.push({ ...delta('child'), parent_tool_use_id: 'child' } as SDKMessage)
+      query.push(delta('  '))
+      query.push(delta('first'))
+      query.push(delta('second'))
+      query.push(result('firstsecond'))
+      await collect(output)
+      const history = await new ClaudeSidecarRepository({ root }).read('dsh-session-1')
+      const records = history.activities.filter(row => row.kind === 'usage')
+      expect(records).toHaveLength(1)
+      expect(records[0]?.usage?.handoff).toMatchObject({
+        admissionMs: 0, prepareMs: 0, readMs: 0, suggestionMs: 15, snapshotMs: 0, statusMs: 35, composeMs: 0,
+        submitMs: 50, firstTextMs: 0,
+      })
+      expect(records[0]?.usage?.handoff).not.toHaveProperty('keeperWriteMs')
+    } finally {
+      clock.mockRestore()
+      await runtime.dispose()
+    }
+  })
+
+  it('keeps the first main handoff milestones across later requests and ignores child and blank text', async () => {
+    const transport = factory()
+    const { agent } = fakeAgent()
+    const runtime = supervisor(transport.create)
+    let now = 0
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => now)
+    const original = AsyncQueue.prototype.next
+    const stamps = new WeakMap<object, number>()
+    const reader = vi.spyOn(AsyncQueue.prototype, 'next').mockImplementation(async function (this: AsyncQueue<unknown>) {
+      const r = await original.call(this)
+      if (!r.done && r.value && typeof r.value === 'object') now = stamps.get(r.value) ?? now
+      return r
+    })
+    try {
+      const output = await runtime.runTurn({ agent, prompt: 'sample' })
+      const query = transport.queries[0]!
+      const frame = (ms: number, event: Record<string, unknown>, parent: string | null = null) => {
+        const m = { type: 'stream_event', event, parent_tool_use_id: parent } as SDKMessage
+        stamps.set(m, ms)
+        query.push(m)
+      }
+      const start = { type: 'message_start', message: {} }
+      const prose = (text: string) => ({ type: 'content_block_delta', delta: { type: 'text_delta', text } })
+      query.push(init())
+      frame(2, start, 'child')
+      frame(3, prose('child prose'), 'child')
+      frame(7, start)
+      frame(9, { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } })
+      frame(12, prose('  '))
+      frame(26, prose('main'))
+      frame(38, start)
+      frame(41, prose('more'))
+      query.push(result('more'))
+      await collect(output)
+      const usage = (await projection(runtime)).activities.find(row => row.kind === 'usage')?.usage
+      expect(usage?.handoff).toMatchObject({ firstFrameMs: 7, firstBlockMs: 9, firstTextMs: 26 })
+    } finally {
+      reader.mockRestore()
+      clock.mockRestore()
+      await runtime.dispose()
+    }
+  })
+
+  it('records the first text time of a reply that only the result carries', async () => {
+    const transport = factory()
+    const { agent } = fakeAgent()
+    const runtime = supervisor(transport.create)
+    try {
+      const output = await runtime.runTurn({ agent, prompt: 'sample' })
+      const query = transport.queries[0]!
+      query.push(init())
+      query.push(result('only from the result'))
+      await collect(output)
+      const usage = (await projection(runtime)).activities.find(row => row.kind === 'usage')?.usage
+      expect(usage?.handoff?.firstTextMs).toEqual(expect.any(Number))
+    } finally {
+      await runtime.dispose()
+    }
+  })
+
+  it('times the first text at a result that arrives while the turn goes on', async () => {
+    const transport = factory()
+    const { agent } = fakeAgent()
+    const runtime = supervisor(transport.create)
+    let now = 0
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => now)
+    const original = AsyncQueue.prototype.next
+    const stamps = new WeakMap<object, number>()
+    const reader = vi.spyOn(AsyncQueue.prototype, 'next').mockImplementation(async function (this: AsyncQueue<unknown>) {
+      const r = await original.call(this)
+      if (!r.done && r.value && typeof r.value === 'object') now = stamps.get(r.value) ?? now
+      return r
+    })
+    try {
+      const output = await runtime.runTurn({ agent, prompt: 'sample' })
+      const query = transport.queries[0]!
+      query.push(init())
+      for (const [ms, message] of [
+        [50, { ...result('so far'), queued_turn_count: 1 } as unknown as SDKMessage],
+        [100, result('the end')],
+      ] as const) {
+        stamps.set(message, ms)
+        query.push(message)
+      }
+      await collect(output)
+      const usage = (await projection(runtime)).activities.find(row => row.kind === 'usage')?.usage
+      expect(usage?.handoff?.firstTextMs).toBe(50)
+    } finally {
+      reader.mockRestore()
+      clock.mockRestore()
+      await runtime.dispose()
+    }
   })
 
   it("times the main conversation's own output, leaving out tool runs and subagents", async () => {
@@ -1167,6 +1535,87 @@ describe('Claude supervisor', () => {
         }] },
       })
     })
+    await runtime.dispose()
+  })
+
+  const RESUME_PROMPT = '前一模型已达限额。请按最后一条用户指令继续，避免重复操作。'
+  const LIMIT_FAILURES: Record<string, readonly [text: string, terminalReason: string]> = {
+    'other error': ['API Error: 500', 'api_error'],
+    'deferred, then other error': ['API Error: 500', 'api_error'],
+    // The CLI's own wordings (2.1.353): the reason alone, and texts other than the 5-hour line.
+    'blocking_limit reason': ['Usage limit reached', 'blocking_limit'],
+    'usage limit text': ["You've hit your usage limit", 'api_error'],
+    'typographic apostrophe': ['You’ve reached your Fable limit for this week', 'api_error'],
+  }
+
+  it.each([
+    'switch', 'deferred', 'withdrawn', 'unchanged', 'cancelled', 'busy', 'new turn', 'gateway', 'other error',
+    'changed again', 'deferred and queued', 'deferred, then other error', 'blocking_limit reason', 'usage limit text',
+    'typographic apostrophe',
+  ])('handles a subscription limit after a model selection: %s', async scenario => {
+    const transport = factory()
+    const { agent } = fakeAgent()
+    const runtime = supervisor(transport.create)
+    const followup = vi.fn()
+    const selection = { provider: 'claude:auto', model: 'auto/gpt-6.3-astra' }
+    let current = selection
+    const pending = { id: 'new-input', content: [{ type: 'text', text: 'report progress' }] }
+    const queued = { id: 'queued-1', content: [{ type: 'text', text: 'queued message' }] }
+    const nextTurn: Array<{ id: string }> = scenario === 'busy' ? [queued] : []
+    let release!: () => void
+    const idle = new Promise<void>(resolve => { release = resolve })
+    Object.assign(agent, {
+      followup, whenIdle: () => idle, model: { current: () => current },
+      inbox: {
+        nextStep: [], nextTurn,
+        remove: (id: string) => {
+          const index = nextTurn.findIndex(item => item.id === id)
+          if (index >= 0) nextTurn.splice(index, 1)
+          return index >= 0
+        },
+      },
+    })
+    const output = await runtime.runTurn({ agent, prompt: 'original request', model: scenario === 'gateway' ? 'auto/other' : 'opus' })
+    if (scenario !== 'unchanged') agent.session.append('model/selection', selection)
+    const query = transport.queries[0]!
+    query.push(init())
+    if (['deferred', 'withdrawn', 'deferred and queued', 'deferred, then other error'].includes(scenario)) {
+      await vi.waitFor(() => expect(runtime.canSteer(agent.id)).toBe(true))
+      expect(runtime.deliverSteering(agent.id, 'report progress', [pending.id])).toBe('next-turn')
+      if (scenario !== 'withdrawn') nextTurn.push(pending)
+      // The owner queued another message behind the kept one.
+      if (scenario === 'deferred and queued') nextTurn.push(queued)
+    }
+    const [error, terminalReason] = LIMIT_FAILURES[scenario] ?? ["You've hit your 5-hour limit · resets 7:10am", 'api_error']
+    query.push({ ...result(error), is_error: true, terminal_reason: terminalReason } as SDKMessage)
+    await expect(collect(output)).rejects.toThrow(error)
+    expect(followup).not.toHaveBeenCalled()
+    agent.session.append('turn/end', { turn: 1, reason: { kind: scenario === 'cancelled' ? 'aborted' : 'error' } } as never)
+    if (scenario === 'new turn') agent.session.append('turn/start', { turn: 2 })
+    if (scenario === 'changed again') current = { provider: 'claude', model: 'opus' }
+    release()
+    await new Promise(resolve => setImmediate(resolve))
+    // Queued input opens the resumed turn; the tail is sent again to wake the driver in order.
+    const sent = scenario === 'deferred' ? pending
+      : scenario === 'busy' || scenario === 'deferred and queued' ? queued
+        : ['switch', 'blocking_limit reason', 'usage limit text', 'typographic apostrophe'].includes(scenario) ? RESUME_PROMPT
+          : undefined
+    expect(followup).toHaveBeenCalledTimes(sent === undefined ? 0 : 1)
+    if (typeof sent === 'string') expect(followup.mock.calls[0]![0].content[0].text).toBe(sent)
+    else if (sent !== undefined) expect(followup).toHaveBeenCalledWith(sent)
+    // A kept message waits in the queue after another error, as DSH keeps queued input after a failed turn.
+    if (scenario === 'deferred and queued' || scenario === 'deferred, then other error') expect(nextTurn).toEqual([pending])
+    if (sent !== undefined) {
+      expect(JSON.stringify(followup.mock.calls)).not.toContain('original request')
+      agent.session.append('turn/start', { turn: 2 })
+      agent.session.append('step/start', { turn: 2, step: 1 })
+      const next = await runtime.runTurn({ agent, prompt: followup.mock.calls[0]![0].content[0].text, model: selection.model })
+      expect(transport.queries).toHaveLength(2)
+      expect(transport.queries[1]!.options).toMatchObject({ resume: 'claude-session-1', model: selection.model })
+      transport.queries[1]!.push(init())
+      transport.queries[1]!.push(result('continued'))
+      await collect(next)
+    }
     await runtime.dispose()
   })
 
@@ -3647,9 +4096,162 @@ describe('Claude native renderer mirroring', () => {
     expect(JSON.stringify(events.filter(event => event.type !== 'live-text'))).not.toContain('invoke')
     expect(events.filter(event => event.type === 'live-text' || event.type === 'live-reset').slice(0, 3)).toEqual([
       { type: 'live-text', text: '<invoke name="Bash">' },
-      { type: 'live-reset' },
+      { type: 'live-reset', retracted: 20 },
       { type: 'live-text', text: 'Listing first.' },
     ])
+    await runtime.dispose()
+  })
+
+  // A Stop hook (a reply check) refuses Claude's reply and asks for a
+  // rewrite. The refused reply streamed and was kept as an assistant
+  // message; drawn beside the rewrite, DSH showed the answer twice.
+  it('drops a reply a Stop hook refused and keeps the rewrite', async () => {
+    const transport = factory()
+    const owner = fakeAgent()
+    const runtime = nativeRows(transport.create)
+    const output = await runtime.runTurn({ agent: owner.agent, prompt: 'answer' })
+    const query = transport.queries[0]!
+    const start = { type: 'stream_event', event: { type: 'message_start', message: {} } } as unknown as SDKMessage
+    const said = (text: string) => ({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text }] } } as SDKMessage)
+    query.push(init())
+    query.push(start)
+    query.push(delta('Listing first.'))
+    query.push(toolCallMessage)
+    query.push(toolResultMessage)
+    query.push(start)
+    query.push(delta('Draft answer.'))
+    query.push(said('Draft answer.'))
+    query.push({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: 'Stop hook feedback:\nRewrite the same reply.\n[dsh-claude replace-reply]' }] } } as SDKMessage)
+    query.push(start)
+    query.push(delta('Final answer.'))
+    query.push(said('Final answer.'))
+    query.push(result('Final answer.'))
+    const events = await collect(output)
+
+    expect(JSON.stringify(events.filter(event => event.type !== 'live-text'))).not.toContain('Draft')
+    expect(events.filter(event => event.type === 'live-text' || event.type === 'live-reset').slice(-3)).toEqual([
+      { type: 'live-text', text: 'Draft answer.' },
+      { type: 'live-reset', retracted: 13 },
+      { type: 'live-text', text: 'Final answer.' },
+    ])
+    expect(JSON.stringify(owner.events)).not.toContain('Draft')
+    await runtime.dispose()
+  })
+
+  // Without tool rows the prose streams as text deltas into the adapter's
+  // buffer: the reset says how much of its tail the refused reply was, so
+  // the prose of earlier requests stays.
+  it('tells the adapter how much prose a refused reply retracts without tool rows', async () => {
+    const transport = factory()
+    const owner = fakeAgent()
+    const runtime = native(transport.create)
+    const output = await runtime.runTurn({ agent: owner.agent, prompt: 'answer' })
+    const query = transport.queries[0]!
+    const start = { type: 'stream_event', event: { type: 'message_start', message: {} } } as unknown as SDKMessage
+    const said = (text: string) => ({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text }] } } as SDKMessage)
+    query.push(init())
+    query.push(start)
+    query.push(delta('Let me check.'))
+    query.push(said('Let me check.'))
+    query.push(start)
+    query.push(delta('Draft answer.'))
+    query.push(said('Draft answer.'))
+    query.push({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: 'Stop hook feedback:\nRewrite the same reply.\n[dsh-claude replace-reply]' }] } } as SDKMessage)
+    query.push(start)
+    query.push(delta('Final answer.'))
+    query.push(said('Final answer.'))
+    query.push(result('Final answer.'))
+    const events = await collect(output)
+
+    expect(events.filter(event => event.type === 'text-delta' || event.type === 'live-reset')).toEqual([
+      { type: 'text-delta', text: 'Let me check.' },
+      { type: 'text-delta', text: 'Draft answer.' },
+      { type: 'live-reset', retracted: 13 },
+      { type: 'text-delta', text: 'Final answer.' },
+    ])
+    await runtime.dispose()
+  })
+
+  // The rewrite can start with a tool call, which closes the transcript
+  // segment: the refused draft must not stay in that segment's text row.
+  it('clears the transcript row of a refused reply when the rewrite starts with a tool call', async () => {
+    const transport = factory()
+    const owner = fakeAgent()
+    const runtime = nativeRows(transport.create)
+    const output = await runtime.runTurn({ agent: owner.agent, prompt: 'answer' })
+    const query = transport.queries[0]!
+    const start = { type: 'stream_event', event: { type: 'message_start', message: {} } } as unknown as SDKMessage
+    query.push(init())
+    query.push(start)
+    query.push(delta('Draft answer.'))
+    query.push({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'Draft answer.' }] } } as SDKMessage)
+    query.push({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: 'Stop hook feedback:\nRewrite the same reply.\n[dsh-claude replace-reply]' }] } } as SDKMessage)
+    query.push(start)
+    query.push(toolCallMessage)
+    query.push(toolResultMessage)
+    query.push(start)
+    query.push(delta('Final answer.'))
+    query.push({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'Final answer.' }] } } as SDKMessage)
+    query.push(result('Final answer.'))
+    await collect(output)
+
+    const view = JSON.stringify(await projection(runtime))
+    expect(view).not.toContain('Draft')
+    expect(view).toContain('Final answer.')
+    await runtime.dispose()
+  })
+
+  // Session 7e3af452, 2026-12-18: the hook asked only to add what English
+  // notes said; dropping the refused reply lost a 2406-character answer and
+  // kept the 224-character supplement. Only the replace-reply mark replaces it.
+  it('keeps a refused reply when the Stop hook asks for something other than a rewrite', async () => {
+    const transport = factory()
+    const owner = fakeAgent()
+    const runtime = nativeRows(transport.create)
+    const output = await runtime.runTurn({ agent: owner.agent, prompt: 'answer' })
+    const query = transport.queries[0]!
+    const start = { type: 'stream_event', event: { type: 'message_start', message: {} } } as unknown as SDKMessage
+    const said = (text: string) => ({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text }] } } as SDKMessage)
+    query.push(init())
+    query.push(start)
+    query.push(delta('Full answer.'))
+    query.push(said('Full answer.'))
+    query.push({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: 'Stop hook feedback:\nProgress notes were in English. Write any later notes in Chinese; give in Chinese what the notes said.' }] } } as SDKMessage)
+    query.push(start)
+    query.push(delta('Supplement.'))
+    query.push(said('Supplement.'))
+    query.push(result('Supplement.'))
+    const events = await collect(output)
+
+    expect(events.filter(event => event.type === 'live-reset')).toEqual([])
+    // The turn's final text holds each reply once.
+    const complete = events.find(event => event.type === 'complete')
+    const text = complete !== undefined && 'text' in complete ? String(complete.text) : ''
+    expect(text.split('Full answer.').length - 1).toBe(1)
+    expect(text.split('Supplement.').length - 1).toBe(1)
+    await runtime.dispose()
+  })
+
+  // With a /goal set, a refused stop is one more round: the text before it
+  // is progress toward the goal, not a reply to rewrite.
+  it('keeps the text before a refused stop while a goal runs', async () => {
+    const transport = factory()
+    const owner = fakeAgent()
+    const runtime = nativeRows(transport.create)
+    const output = await runtime.runTurn({ agent: owner.agent, prompt: '/goal finish it' })
+    const query = transport.queries[0]!
+    const start = { type: 'stream_event', event: { type: 'message_start', message: {} } } as unknown as SDKMessage
+    query.push(init())
+    query.push(start)
+    query.push(delta('Round one done.'))
+    query.push({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'Round one done.' }] } } as SDKMessage)
+    query.push({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: 'Stop hook feedback:\nnot yet' }] } } as SDKMessage)
+    query.push(start)
+    query.push(delta('Round two done.'))
+    query.push(result('Round two done.'))
+    const events = await collect(output)
+
+    expect(events.filter(event => event.type === 'live-reset')).toEqual([])
     await runtime.dispose()
   })
 
@@ -4007,11 +4609,275 @@ describe('Claude native steps', () => {
     type: 'assistant',
     message: { id: messageId, role: 'assistant', content: [{ type: 'tool_use', id, name, input }] },
   }) as SDKMessage
-  const toolResultFor = (id: string, text: string) => ({
+  const toolResultFor = (id: string, text: string, isError = false) => ({
     type: 'user',
-    message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: text }] },
+    message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: text, is_error: isError }] },
     tool_use_result: text,
   }) as SDKMessage
+
+  async function lateDispatch() {
+    const transport = factory()
+    const { agent } = fakeAgent()
+    const runtime = supervisor(transport.create, 4, 86_400_000, undefined, 'native')
+    const stop = new AbortController()
+    const adapter = new ClaudeCodeAdapter(runtime, { currentInitiator: () => agent, get: () => agent }, {
+      imageLimits: { maxImageBytes: 10, maxImagesPerMessage: 2, maxMessageImageBytes: 16, maxImagePixels: 100, mediaTypes: ['image/png'] },
+      readImage: async () => { throw new Error('unexpected image') },
+      fileHostPath: () => undefined,
+    }, () => 'claude', undefined, async () => 'native', undefined, undefined, undefined, () => true)
+    const proxy = proxyToolDefinitions((caller, callId, signal) => adapter.proxyResult(caller, callId, signal)).find(tool => tool.name === 'bash')!
+    const execute = (callId: string, caller: Agent = agent, signal = new AbortController().signal) =>
+      proxy.execute({}, { agent: caller, callId, signal })
+    const messages: Message[] = [createUserMessage({ content: [{ type: 'text', text: 'inspect' }], source: { kind: 'user' } })]
+    async function step() {
+      const chunks: StreamChunk[] = []
+      for await (const chunk of adapter.stream({ provider: 'claude', model: 'default', messages, tools: [proxy], signal: stop.signal })) chunks.push(chunk)
+      return chunks
+    }
+    function answer(...ids: string[]) {
+      messages.push(createAssistantMessage({ source: { provider: 'claude', model: 'default' },
+        content: ids.map(id => ({ type: 'tool-call', id: ToolCallId(id), name: 'bash', arguments: '{}' })) }))
+      for (const id of ids) messages.push(createToolResultMessage({ callId: ToolCallId(id), content: [], isError: id === 'b' }))
+    }
+    const first = step()
+    await vi.waitFor(() => expect(transport.queries).toHaveLength(1))
+    const query = transport.queries[0]!
+    query.push(init())
+    await query.input[Symbol.asyncIterator]().next()
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      query.push(assistantCall('one', 'a', 'Bash', {}))
+      query.push(assistantCall('one', 'b', 'Bash', {}))
+      query.push(toolResultFor('b', 'error on line 2\n', true))
+      query.push(toolResultFor('a', '  first\nsecond\n'))
+      query.push(assistantCall('two', 'c', 'Bash', {}))
+      query.push(toolResultFor('c', 'last'))
+      query.push(result('done'))
+      expect((await first).at(-1)).toEqual({ type: 'finish', reason: { kind: 'tool-calls' } })
+      await vi.waitFor(async () => {
+        await vi.advanceTimersByTimeAsync(STEP_GATE_TIMEOUT_MS)
+        expect(runtime.snapshots()[0]?.state).toBe('idle')
+      }, { interval: 5 })
+    } finally {
+      vi.useRealTimers()
+    }
+    return { runtime, agent, stop, execute, answer, step, query, transport }
+  }
+
+  it('returns the original answers on late dispatch across expired native step gates', async () => {
+    const { runtime, execute, answer, step, query, transport } = await lateDispatch()
+    try {
+      await expect(execute('a')).resolves.toBe('  first\nsecond\n')
+      await expect(execute('b')).rejects.toMatchObject({ message: 'error on line 2\n' })
+      await expect(execute('c')).rejects.toThrow(/no Claude Code/)
+      answer('a', 'b')
+      const second = await step()
+      expect(second).toContainEqual({ type: 'block-end', index: 0, block: { type: 'tool-call', id: 'c', name: 'bash', arguments: '{}' } })
+      await expect(execute('a')).rejects.toThrow(/no Claude Code/)
+      await expect(execute('c')).resolves.toBe('last')
+      answer('c')
+      expect((await step()).at(-1)).toEqual({ type: 'finish', reason: { kind: 'stop' } })
+      await expect(execute('c')).rejects.toThrow(/no Claude Code/)
+      expect(transport.queries).toHaveLength(1)
+      expect(query.input).toBeInstanceOf(AsyncQueue)
+      if (query.input instanceof AsyncQueue) expect(query.input.queued(() => true)).toBe(false)
+    } finally {
+      await runtime.dispose()
+    }
+  })
+
+  it('isolates late dispatch by agent, session and cancellation signal', async () => {
+    const { runtime, agent, stop, execute } = await lateDispatch()
+    try {
+      await expect(execute('a', fakeAgent().agent)).rejects.toThrow(/no Claude Code/)
+      await expect(execute('a', fakeAgent('other-session').agent)).rejects.toThrow(/no Claude Code/)
+      await expect(execute('a', agent, AbortSignal.abort())).rejects.toMatchObject({ name: 'AbortError' })
+      await expect(execute('a')).resolves.toBe('  first\nsecond\n')
+      stop.abort()
+      await expect(execute('a')).rejects.toThrow(/no Claude Code/)
+    } finally {
+      await runtime.dispose()
+    }
+  })
+
+  it.each(['turn end', 'session disposal', 'supervisor disposal', 'next turn'])('rejects late dispatch after %s', async boundary => {
+    const { runtime, agent, execute, query } = await lateDispatch()
+    try {
+      runtime.dshTurnEnded(agent.id, 0)
+      await expect(execute('a')).resolves.toBe('  first\nsecond\n')
+      if (boundary === 'turn end') runtime.dshTurnEnded(agent.id, 1)
+      if (boundary === 'session disposal') await runtime.disposeSession(agent.id)
+      if (boundary === 'supervisor disposal') await runtime.dispose()
+      if (boundary === 'next turn') {
+        const next = await runtime.runTurn({ agent, prompt: 'new request', proxiedTools: new Set(['Bash']) })
+        query.push(init())
+        query.push(assistantCall('next', 'a', 'Bash', {}))
+        query.push(toolResultFor('a', 'different answer'))
+        const iterator = next[Symbol.asyncIterator]()
+        for (;;) {
+          const event = await iterator.next()
+          expect(event.done).toBe(false)
+          if (event.value.type === 'tool-calls') break
+        }
+        await expect(runtime.proxyResult(agent, next, 'a', new AbortController().signal)).resolves.toMatchObject({ text: 'different answer' })
+      }
+      await expect(execute('a')).rejects.toThrow(/no Claude Code/)
+    } finally {
+      await runtime.dispose()
+    }
+  })
+
+  /** A Claude turn whose first DSH turn ended while it ran, now drawn by DSH turn 2 and waiting on call `c`. */
+  async function continuedTurn() {
+    const transport = factory()
+    const { agent, events: dshEvents } = fakeAgent()
+    const runtime = supervisor(transport.create, 4, 86_400_000, undefined, 'native')
+    const stop = new AbortController()
+    const later = new AbortController()
+    const adapter = new ClaudeCodeAdapter(runtime, { currentInitiator: () => agent, get: () => agent }, {
+      imageLimits: { maxImageBytes: 10, maxImagesPerMessage: 2, maxMessageImageBytes: 16, maxImagePixels: 100, mediaTypes: ['image/png'] },
+      readImage: async () => { throw new Error('unexpected image') },
+      fileHostPath: () => undefined,
+    }, () => 'claude', undefined, async () => 'native', undefined, undefined, undefined, () => true)
+    const proxy = proxyToolDefinitions((caller, callId, signal) => adapter.proxyResult(caller, callId, signal)).find(tool => tool.name === 'bash')!
+    const execute = (callId: string, caller: Agent = agent, signal = new AbortController().signal) =>
+      proxy.execute({}, { agent: caller, callId, signal })
+    const messages: Message[] = [createUserMessage({ content: [{ type: 'text', text: 'inspect' }], source: { kind: 'user' } })]
+    const step = async (signal: AbortSignal) => {
+      const chunks: StreamChunk[] = []
+      for await (const chunk of adapter.stream({ provider: 'claude', model: 'default', messages, tools: [proxy], signal })) chunks.push(chunk)
+      return chunks
+    }
+    const first = step(stop.signal)
+    await vi.waitFor(() => expect(transport.queries).toHaveLength(1))
+    const query = transport.queries[0]!
+    query.push(init())
+    await query.input[Symbol.asyncIterator]().next()
+    query.push(assistantCall('one', 'a', 'Bash', {}))
+    query.push(toolResultFor('a', 'first answer'))
+    expect((await first).at(-1)).toEqual({ type: 'finish', reason: { kind: 'tool-calls' } })
+    // DSH closes turn 1 on an error while the Claude turn keeps running.
+    runtime.dshTurnEnded(agent.id, 1)
+    dshEvents.push(
+      { type: 'turn/start', data: { turn: 2 }, seq: dshEvents.length, time: Date.now() },
+      { type: 'step/start', data: { turn: 2, step: 1 }, seq: dshEvents.length + 1, time: Date.now() },
+    )
+    // DSH opens turn 2 with the old results and a new prompt: the adapter continues the running turn.
+    messages.push(createAssistantMessage({ source: { provider: 'claude', model: 'default' },
+      content: [{ type: 'tool-call', id: ToolCallId('a'), name: 'bash', arguments: '{}' }] }))
+    messages.push(createToolResultMessage({ callId: ToolCallId('a'), content: [], isError: false }))
+    messages.push(createUserMessage({ content: [{ type: 'text', text: 'next' }], source: { kind: 'user' } }))
+    const second = step(later.signal)
+    query.push(assistantCall('two', 'c', 'Bash', {}))
+    query.push(toolResultFor('c', 'second answer'))
+    return { agent, runtime, query, execute, stop, later, second }
+  }
+
+  it('answers a proxied call of a Claude turn that DSH continues after it ended the previous DSH turn', async () => {
+    const { agent, runtime, query, execute, stop, later, second } = await continuedTurn()
+    try {
+      query.push(result('done'))
+      expect((await second).at(-1)).toEqual({ type: 'finish', reason: { kind: 'tool-calls' } })
+      const observed = await execute('c').then(
+        value => `resolved:${String(value)}`,
+        (error: unknown) => `rejected:${error instanceof Error ? error.message : String(error)}`,
+      )
+      expect(observed, `observed ${observed} (isBusy=${String(runtime.isBusy(agent.id))})`)
+        .toBe('resolved:second answer')
+      // The call of the closed DSH turn stays refused.
+      await expect(execute('a')).rejects.toThrow('no Claude Code call has this id')
+      // The continued step's signal decides: an abort of the closed turn's signal does not refuse the call.
+      stop.abort()
+      await expect(execute('c')).resolves.toBe('second answer')
+      later.abort()
+      await expect(execute('c')).rejects.toThrow('no Claude Code turn is running for this call')
+    } finally {
+      await runtime.dispose()
+    }
+  })
+
+  it('keeps a Claude turn that a DSH turn with no signal draws when an older DSH turn is stopped', async () => {
+    const { agent, runtime, query, later, second } = await continuedTurn()
+    try {
+      expect((await second).at(-1)).toEqual({ type: 'finish', reason: { kind: 'tool-calls' } })
+      expect(runtime.continueTurn(agent)).toBe(true)
+      later.abort()
+      expect(runtime.canSteer(agent.id)).toBe(true)
+      expect(query.interrupt).not.toHaveBeenCalled()
+    } finally {
+      await runtime.dispose()
+    }
+  })
+
+  it('interrupts a Claude turn when the DSH turn that continues it is stopped', async () => {
+    const { agent, runtime, query, execute, stop, later, second } = await continuedTurn()
+    try {
+      expect((await second).at(-1)).toEqual({ type: 'finish', reason: { kind: 'tool-calls' } })
+      // The closed DSH turn no longer owns the Claude turn.
+      stop.abort()
+      expect(query.interrupt).not.toHaveBeenCalled()
+      expect(runtime.canSteer(agent.id)).toBe(true)
+      later.abort()
+      expect(runtime.canSteer(agent.id)).toBe(false)
+      await vi.waitFor(() => expect(query.interrupt).toHaveBeenCalledOnce())
+      await expect(execute('c')).rejects.toThrow('no Claude Code turn is running for this call')
+    } finally {
+      await runtime.dispose()
+    }
+  })
+
+  it('keeps the native renderer stamp on a proxied TaskCreate result after the next step consumes it', async () => {
+    const transport = factory()
+    const { agent } = fakeAgent()
+    const runtime = supervisor(transport.create, 4, 86_400_000, undefined, 'native')
+    const stop = new AbortController()
+    const adapter = new ClaudeCodeAdapter(runtime, { currentInitiator: () => agent, get: () => agent }, {
+      imageLimits: { maxImageBytes: 10, maxImagesPerMessage: 2, maxMessageImageBytes: 16, maxImagePixels: 100, mediaTypes: ['image/png'] },
+      readImage: async () => { throw new Error('unexpected image') },
+      fileHostPath: () => undefined,
+    }, () => 'claude', undefined, async () => 'native', undefined, undefined, undefined, () => true)
+    const proxy = proxyToolDefinitions((caller, callId, signal) => adapter.proxyResult(caller, callId, signal)).find(tool => tool.name === 'TaskCreate')!
+    const execute = (callId: string, caller: Agent = agent, signal = new AbortController().signal) =>
+      proxy.execute({}, { agent: caller, callId, signal })
+    const messages: Message[] = [createUserMessage({ content: [{ type: 'text', text: 'plan' }], source: { kind: 'user' } })]
+    const step = async () => {
+      const chunks: StreamChunk[] = []
+      for await (const chunk of adapter.stream({ provider: 'claude', model: 'default', messages, tools: [proxy], signal: stop.signal })) chunks.push(chunk)
+      return chunks
+    }
+    try {
+      const first = step()
+      await vi.waitFor(() => expect(transport.queries).toHaveLength(1))
+      const query = transport.queries[0]!
+      query.push(init())
+      await query.input[Symbol.asyncIterator]().next()
+      query.push(assistantCall('one', 'task-1', 'TaskCreate', { subject: 's', description: 'd' }))
+      query.push(toolResultFor('task-1', 'created'))
+      expect((await first).at(-1)).toEqual({ type: 'finish', reason: { kind: 'tool-calls' } })
+      await expect(execute('task-1')).resolves.toBe('created')
+      // DSH starts step 2 while the pump is still appending the tool-result row.
+      messages.push(createAssistantMessage({ source: { provider: 'claude', model: 'default' },
+        content: [{ type: 'tool-call', id: ToolCallId('task-1'), name: 'TaskCreate', arguments: '{}' }] }))
+      messages.push(createToolResultMessage({ callId: ToolCallId('task-1'), content: [], isError: false }))
+      const second = step()
+      query.push(result('done'))
+      let secondOutcome: string
+      try {
+        const chunks = await second
+        secondOutcome = `ok:${JSON.stringify(chunks.at(-1))}`
+      } catch (error) {
+        secondOutcome = `threw:${error instanceof Error ? `${error.name}:${error.message}` : String(error)}`
+      }
+      expect(secondOutcome, `second=${secondOutcome}`).toMatch(/^ok:/)
+      await new Promise(resolve => { setTimeout(resolve, 200) })
+      const activities = (await projection(runtime)).activities
+      const resultActivity = activities.find(activity => activity.toolUseId === 'task-1' && activity.kind === 'tool-result') as { renderer?: string } | undefined
+      const seen = JSON.stringify(activities.map(activity => [activity.kind, activity.toolUseId, activity.renderer, activity.step]))
+      expect(resultActivity?.renderer, `renderer=${String(resultActivity?.renderer)} activities=${seen}`).toBe('native')
+    } finally {
+      await runtime.dispose()
+    }
+  })
 
   it('sends proxied calls as one step, answers the proxy, and holds the pump until the next step', async () => {
     const transport = factory()
@@ -4037,7 +4903,7 @@ describe('Claude native steps', () => {
     }
     expect(seen.filter(event => event.type === 'blocks')).toEqual([{ type: 'blocks', blocks: [{ type: 'text', text: 'Listing first.' }] }])
     expect(seen.at(-1)).toEqual({ type: 'tool-calls', calls: [{ id: 'tool-1', name: 'bash', arguments: '{"command":"ls -la"}' }] })
-    await expect(runtime.proxyResult('dsh-session-1', 'tool-1', new AbortController().signal)).resolves.toEqual({ text: 'listed', isError: false })
+    await expect(runtime.proxyResult(owner.agent, output, 'tool-1', new AbortController().signal)).resolves.toEqual({ text: 'listed', isError: false })
     // The Host writes the proxied call itself; only the Grep call has plugin rows.
     expect(owner.events.filter(event => event.type === 'tool/call').map(event => (event.data as { callId: string }).callId)).toEqual(['tool-2'])
 
@@ -4082,7 +4948,7 @@ describe('Claude native steps', () => {
       expect(next.done).toBe(false)
       if (next.value.type === 'tool-calls') break
     }
-    await runtime.proxyResult('dsh-session-1', 'tool-1', new AbortController().signal)
+    await runtime.proxyResult(owner.agent, output, 'tool-1', new AbortController().signal)
     owner.events.push(
       { type: 'step/end', data: { turn: 1, step: 1 }, seq: owner.events.length, time: Date.now() },
       { type: 'step/start', data: { turn: 1, step: 2 }, seq: owner.events.length + 1, time: Date.now() },
@@ -4170,7 +5036,7 @@ describe('Claude native steps: Host log', () => {
       stream: [],
     }, { surfaceOp: 'append' })
     const callSeq = tail('tool/call', { turn: 1, step: 1, callId: 'tool-1', name: 'bash', arguments: '{"command":"ls"}' })
-    const proxied = await runtime.proxyResult('dsh-session-1', 'tool-1', new AbortController().signal)
+    const proxied = await runtime.proxyResult(owner.agent, output, 'tool-1', new AbortController().signal)
     tail('tool/result', {
       turn: 1,
       step: 1,

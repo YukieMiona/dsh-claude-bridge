@@ -11,6 +11,8 @@ export type NormalizedSdkMessage =
     /** Whether this CLI reports each prompt's lifecycle, and so names the
      *  prompt a result answers (`msg_lifecycle_v1`). */
     namesPrompts: boolean
+    /** The concrete model this turn runs on, when the CLI names it. */
+    model?: string
   }
   | {
     /** A prompt the CLI was given has finished, whatever its outcome. */
@@ -19,8 +21,10 @@ export type NormalizedSdkMessage =
   }
   | {
     /** A Stop hook refused to let Claude stop and sent it back to work; with a
-     *  `/goal` set, that is one more round toward the goal. */
+     *  `/goal` set, that is one more round toward the goal. `rewrite`: the
+     *  feedback asks Claude to rewrite its reply, so the next reply replaces it. */
     kind: 'stop-refused'
+    rewrite: boolean
   }
   | { kind: 'text-delta'; text: string; parentToolUseId?: string }
   | { kind: 'assistant-text'; text: string; parentToolUseId?: string }
@@ -249,6 +253,17 @@ function normalizeAssistant(message: Record<string, unknown>): NormalizedSdkMess
   return normalized
 }
 
+/** The line a Stop hook adds when its next reply replaces the refused one.
+ *  Only this mark retracts the refused reply: guessing it from the wording
+ *  failed both ways in review, and a wrong guess deletes the reply. Without
+ *  the mark the reply stays, and the next reply is drawn after it. The
+ *  owner's reply_language_guard hook adds it to its three rewrite verdicts. */
+const REPLACE_REPLY_MARK = '[dsh-claude replace-reply]'
+
+function asksForRewrite(feedback: string): boolean {
+  return feedback.split(/\r?\n/).some(line => line.trim() === REPLACE_REPLY_MARK)
+}
+
 function normalizeUser(message: Record<string, unknown>): NormalizedSdkMessage[] {
   // CLI ≥ 2.1.238 replays prior user messages (including local-command output
   // echoes with plain string content) when resuming a session. Replays and
@@ -264,7 +279,7 @@ function normalizeUser(message: Record<string, unknown>): NormalizedSdkMessage[]
   for (const item of content) {
     const block = record(item)
     if (block?.type === 'text' && parentToolUseId === undefined && typeof block.text === 'string' && block.text.startsWith('Stop hook feedback:')) {
-      normalized.push({ kind: 'stop-refused' })
+      normalized.push({ kind: 'stop-refused', rewrite: asksForRewrite(block.text) })
       continue
     }
     if (block?.type !== 'tool_result') continue
@@ -288,8 +303,16 @@ function normalizeSystem(message: Record<string, unknown>): NormalizedSdkMessage
     const sessionId = string(message.session_id)
     const cliVersion = string(message.claude_code_version)
     const cwd = string(message.cwd)
+    const model = string(message.model)
     return sessionId !== undefined && cliVersion !== undefined && cwd !== undefined
-      ? [{ kind: 'init', sessionId, cliVersion, cwd, namesPrompts: Array.isArray(message.capabilities) && message.capabilities.includes('msg_lifecycle_v1') }]
+      ? [{
+        kind: 'init',
+        sessionId,
+        cliVersion,
+        cwd,
+        namesPrompts: Array.isArray(message.capabilities) && message.capabilities.includes('msg_lifecycle_v1'),
+        ...(model === undefined ? {} : { model }),
+      }]
       : [{ kind: 'protocol-error', title: 'Malformed Claude initialization message', detail: message }]
   }
   if (subtype === 'status') {

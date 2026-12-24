@@ -18,8 +18,9 @@ export interface SettingRowSpec {
   readonly description: ClaudeCodeSettingsKey | null
   /** The setting this row hangs under. */
   readonly parent?: string
-  /** Parent values under which this row cannot act, with the note it shows then. */
-  readonly disabledWhen?: { readonly values: readonly string[]; readonly note: ClaudeCodeSettingsKey }
+  /** Parent values under which this row cannot act, with the note it shows then.
+   *  A row directly under the switch that turns it off needs no note. */
+  readonly disabledWhen?: { readonly values: readonly string[]; readonly note?: ClaudeCodeSettingsKey }
   /** Short option labels for a segmented control or a switch, keyed by value. */
   readonly optionLabels?: Readonly<Record<string, ClaudeCodeSettingsKey>>
   /** Switch values: the value written when on and when off. */
@@ -55,6 +56,9 @@ export const SETTING_ROWS: readonly SettingRowSpec[] = [
     switchValues: { on: 'shown', off: 'hidden' } },
   { key: 'awaySummary', control: 'switch', group: 'conversationView', title: 'awaySummarySetting', description: null, beta: true,
     switchValues: { on: 'on', off: 'off' } },
+  { key: 'awaySummaryRoute', control: 'segmented', group: 'conversationView', title: 'awaySummaryRouteSetting', description: null, beta: true,
+    parent: 'awaySummary', disabledWhen: { values: ['off'] },
+    optionLabels: { claude: 'optionRecapClaude', 'opencode-go': 'optionRecapGo' } },
   { key: 'timelineProgress', control: 'segmented', group: 'conversationView', title: 'timelineProgressSetting', description: null, beta: true,
     optionLabels: { status: 'optionProgressStatus', fields: 'optionProgressFields', metadata: 'optionProgressMetadata', tool: 'optionProgressTool' } },
   { key: 'quotaAlert', control: 'segmented', group: 'quotaAlerts', title: 'quotaAlertSetting', description: null,

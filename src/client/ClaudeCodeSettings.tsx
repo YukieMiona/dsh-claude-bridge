@@ -9,7 +9,7 @@ import { setQuotaAlertSettings } from './quota-alert.ts'
 import { setAwayRecapSetting } from './away-recap.ts'
 import type { ClaudeCodeSettingsKey } from './locales.ts'
 import { connectJira, disconnectJira, loadJiraStatus, type JiraStatus } from './jira-api.ts'
-import { pluginRead, pluginWrite } from './plugin-transport.ts'
+import { PluginRequestError, pluginRead, pluginWrite } from './plugin-transport.ts'
 import { EFFECT_COPY, checkText, requestFailure, signInText, type RequestFailure, type SettingEffect } from './settings-status.ts'
 import { SETTING_OPTION_COPY } from './settings-copy.ts'
 import { useStyleOwnsPermissions } from './style-ownership.ts'
@@ -123,6 +123,67 @@ export function proseModeOf(settings: readonly GlobalSettingView[]): ClaudeProse
   return isClaudeProseMode(value) ? value : DEFAULT_CLAUDE_PROSE_MODE
 }
 
+// The settings panel can finish a read or save while the boot GET is pending.
+// Invalidate that GET without aborting a request shared with another reader.
+let cancelBootRead: (() => void) | undefined
+
+export function applyClientSettings(settings: readonly GlobalSettingView[]): void {
+  cancelBootRead?.()
+  applyClaudeMarkdownTheme(proseModeOf(settings))
+  applyLinkedRepositoriesMode(linkedRepositoriesModeOf(settings))
+  applyDisplaySwitches(settings)
+  setQuotaAlertSettings(settings)
+  setAwayRecapSetting(settings)
+}
+
+interface SessionReadiness {
+  getSnapshot(): { readonly phase: string }
+  subscribe(listener: () => void): () => void
+}
+
+/** Retry a timed-out boot GET once, after the initial session traffic settles. */
+export function startClientSettings(list: SessionReadiness | undefined): () => void {
+  cancelBootRead?.()
+  let stopWaiting: (() => void) | undefined
+  function dispose(): void {
+    if (cancelBootRead !== dispose) return
+    cancelBootRead = undefined
+    stopWaiting?.()
+    stopWaiting = undefined
+  }
+  function retry(): void {
+    if (cancelBootRead !== dispose || !stopWaiting) return
+    stopWaiting()
+    stopWaiting = undefined
+    void read(false)
+  }
+  async function read(first: boolean): Promise<void> {
+    let payload: unknown
+    try {
+      payload = await pluginRead(CLAUDE_GLOBAL_SETTINGS_PATH, 'fast')
+    } catch (error) {
+      if (cancelBootRead !== dispose) return
+      if (!first || !(error instanceof PluginRequestError)
+        || !(error.reason === 'timeout' || error.reason === 'starved' || error.status === 504)) return dispose()
+      // A timer can spend the only retry while the Host is still starting.
+      if (list?.getSnapshot().phase === 'pending') {
+        const whenReady = () => { if (list.getSnapshot().phase === 'ready') retry() }
+        stopWaiting = list.subscribe(whenReady)
+        whenReady()
+      } else {
+        const timer = setTimeout(retry, 1_000)
+        stopWaiting = () => clearTimeout(timer)
+      }
+      return
+    }
+    if (cancelBootRead !== dispose) return
+    if (isGlobalSettingsView(payload)) applyClientSettings(payload.settings)
+    else dispose()
+  }
+  cancelBootRead = dispose
+  void read(true)
+  return dispose
+}
 
 export function settingOptionLabel(
   settingKey: string,
@@ -336,14 +397,7 @@ export function ClaudeCodeSettings({ t, pluginConfig }: ClaudeCodeSettingsInject
         : await pluginWrite(CLAUDE_GLOBAL_SETTINGS_PATH, 'fast', undefined, { method: 'PATCH', json: { changes } })
       if (!isGlobalSettingsView(payload)) throw new Error('Invalid global settings response')
       setGlobalSettings(payload)
-      // Presentation-only settings land by rewriting one global sheet. Covers
-      // the initial read as well as the write, so opening the page re-syncs a
-      // stylesheet that boot could not reach.
-      applyClaudeMarkdownTheme(proseModeOf(payload.settings))
-      applyLinkedRepositoriesMode(linkedRepositoriesModeOf(payload.settings))
-      applyDisplaySwitches(payload.settings)
-      setQuotaAlertSettings(payload.settings)
-      setAwayRecapSetting(payload.settings)
+      applyClientSettings(payload.settings)
     } catch (cause) {
       setGlobalSettingsError({ key, failure: requestFailure(cause) })
       // A refused text value goes back to the saved one.
@@ -473,7 +527,7 @@ export function ClaudeCodeSettings({ t, pluginConfig }: ClaudeCodeSettingsInject
         effect={effectNode(setting.effect)}
         modified={modified}
         reset={setting.defaultValue === undefined ? undefined : { label: t('resetDefault'), onReset: () => { changeSetting(spec.key, setting.defaultValue!) } }}
-        note={styleOwned ? t('ownedByStyle') : blocked && spec.disabledWhen !== undefined ? t(spec.disabledWhen.note) : undefined}
+        note={styleOwned ? t('ownedByStyle') : blocked && spec.disabledWhen?.note !== undefined ? t(spec.disabledWhen.note) : undefined}
         sub={spec.parent !== undefined}
         disabled={blocked}
         controlKind={spec.control}

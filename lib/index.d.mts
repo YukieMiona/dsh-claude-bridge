@@ -629,8 +629,12 @@ type ClaudeTurnStreamEvent = {
 {
   type: 'live-reasoning';
   text: string;
-} | {
+} |
+/** `retracted`: a cut dropped this many characters from the end of the
+ *  turn's streamed prose (a retried or refused response). */
+{
   type: 'live-reset';
+  retracted?: number;
 } |
 /** The segment broke (a tool call) but kept its prose: a paragraph break. */
 {
@@ -798,6 +802,8 @@ declare class ClaudeSupervisor {
    *  it (DSH ended it on an error while Claude worked on) stops writing rows
    *  there; Claude itself goes on. */
   dshTurnEnded(sessionId: string, turn: number): void;
+  /** Whether a Claude turn is still running for the session, steerable or not. */
+  hasRunningTurn(sessionId: string): boolean;
   canSteer(sessionId: string): boolean;
   /** Start the schedules an earlier run saved.
    *

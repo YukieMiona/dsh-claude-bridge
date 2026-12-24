@@ -22,7 +22,7 @@ export interface KeeperHello {
 export interface KeeperConnection {
   readonly hello: KeeperHello
   /** Write one line (with its newline) to Claude's stdin. False once closed. */
-  write(line: string): boolean
+  write(line: string, onForwarded?: (elapsedMs: number) => void): boolean
   /** Every stdout line up to `n` is used; the keeper may drop them. */
   ack(n: number): void
   /** End Claude (SIGTERM, then SIGKILL after 5 s). */
@@ -116,6 +116,9 @@ class KeeperBound implements KeeperConnection {
   #err: ((line: string) => void) | undefined
   #exit: ((code: number | null, signal: string | null) => void) | undefined
   #exited = false
+  #probe = 0
+  // At most one pending main prompt per connection. Old keepers ignore the optional field.
+  #pending: { start: number; report: (elapsedMs: number) => void } | undefined
 
   constructor(sock: Socket, hello: KeeperHello) {
     this.#sock = sock
@@ -124,6 +127,15 @@ class KeeperBound implements KeeperConnection {
   }
 
   deliver(message: Record<string, unknown>): void {
+    if (message.t === 'forwarded') {
+      if (this.#pending && message.probe === this.#probe && typeof message.atMs === 'number'
+        && Number.isSafeInteger(message.atMs) && message.atMs >= this.#pending.start) {
+        const { start, report } = this.#pending
+        this.#pending = undefined
+        report(message.atMs - start)
+      }
+      return
+    }
     if (message.t === 'exit') {
       if (this.#exited) return
       if (this.#exit === undefined) {
@@ -148,9 +160,15 @@ class KeeperBound implements KeeperConnection {
     for (const message of waiting) this.deliver(message)
   }
 
-  write(line: string): boolean {
+  write(line: string, onForwarded?: (elapsedMs: number) => void): boolean {
     if (this.#sock.destroyed || this.#exited) return false
-    this.#sock.write(`${JSON.stringify({ t: 'in', line })}\n`)
+    if (onForwarded) {
+      // Both ends use the same machine's monotonic clock, not the time the reply arrives.
+      this.#pending = { start: Number(process.hrtime.bigint() / 1_000_000n), report: onForwarded }
+      this.#probe++
+    }
+    const frame = onForwarded ? { t: 'in', line, probe: this.#probe } : { t: 'in', line }
+    this.#sock.write(`${JSON.stringify(frame)}\n`)
     return true
   }
 

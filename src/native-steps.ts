@@ -144,6 +144,9 @@ export class NativeSteps {
   /** Groups with calls still unanswered; the last one is the current response. */
   readonly #groups: CallGroup[] = []
   readonly #waiters = new Map<string, Waiter>()
+  /** Every call this turn sent through the DSH loop. A committed call leaves
+   *  `#waiters` but is still drawn by the Host. */
+  readonly #drawn = new Set<string>()
   #gate: { promise: Promise<void>; open: () => void } | undefined
   #settled: string | undefined
 
@@ -159,7 +162,7 @@ export class NativeSteps {
 
   /** Whether `toolUseId` is a call the DSH loop draws. */
   owns(toolUseId: string | undefined): boolean {
-    return toolUseId !== undefined && this.#waiters.has(toolUseId)
+    return toolUseId !== undefined && this.#drawn.has(toolUseId)
   }
 
   /** Take one root tool call. Returns whether it is proxied: the caller then
@@ -182,6 +185,7 @@ export class NativeSteps {
     if (!proxied) return false
     group.proxied.push({ id: toolUseId, name: hostToolName(toolName), arguments: callArguments(input) })
     this.#waiters.set(toolUseId, waiter())
+    this.#drawn.add(toolUseId)
     return true
   }
 
@@ -230,6 +234,11 @@ export class NativeSteps {
         resolve(result)
       })
     })
+  }
+
+  /** DSH committed these results. Keep only the calls still awaiting dispatch. */
+  consumed(callIds: readonly string[]): void {
+    for (const id of callIds) this.#waiters.delete(id)
   }
 
   /** What the pump waits on before it handles the next message: the next
@@ -296,7 +305,7 @@ export interface ProxyToolDefinition {
 }
 
 /** Finds the waiting result of one proxied call. */
-export type ProxyResultSource = (sessionId: string, toolUseId: string, signal: AbortSignal) => Promise<ProxyResult>
+export type ProxyResultSource = (agent: Agent, toolUseId: string, signal: AbortSignal) => Promise<ProxyResult>
 
 /** One proxy per Host card name the native steps use. Each only returns
  *  Claude's own result; an error result throws, so the Host marks the call
@@ -315,7 +324,7 @@ export function proxyToolDefinitions(source: ProxyResultSource): ProxyToolDefini
     isConcurrencySafe: () => true,
     async execute(_args, exec) {
       if (exec.agent === undefined) throw new Error('dsh-claude: a proxy call needs its agent')
-      const result = await source(exec.agent.id as string, exec.callId as string, exec.signal)
+      const result = await source(exec.agent, exec.callId, exec.signal)
       if (result.isError) throw new Error(result.text)
       return result.text
     },

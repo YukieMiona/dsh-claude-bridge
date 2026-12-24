@@ -235,6 +235,33 @@ rewind, and side queries read it regardless of who paints the transcript.
 
 ### 3.5 Plugin-owned sidecar
 
+Small sessions keep one version 1 JSON file. For long sessions, version 2 separates stable activity from the mutable head.
+The `.json` head holds recent activity, metadata and a SHA-256 digest. A session-specific `.history` file holds the stable rows.
+
+The writer publishes the history first, then atomically replaces the head. A late edit moves its row back into the head.
+The reader checks the digest, combines both sets of rows and validates the complete projection before returning it.
+A missing or damaged history is an error. The reader never substitutes a partial transcript or a legacy copy.
+
+Back up and restore the entire directory with writers idle. Do not copy only the `.json` files.
+
+Older builds reject version 2. The npm package does not contain the exporter.
+To downgrade, check out the source at the installed version and run `pnpm install`.
+Then run `node --experimental-strip-types scripts/export-sidecars-v1.mts <sessions directory> <new destination>` with a Node release that supports this flag.
+The exporter leaves the source untouched. An interrupted export leaves a `.partial` directory.
+
+Stop every Host. Move `$DSH_HOME/plugins/dsh-claude/sessions` aside, move the export to that path, then start the older build.
+
+Hosts of several DSH profiles can share one sessions directory. A `.lock` file per session serializes their writers.
+A write that finds the head or history changed since this Host last read or wrote it is rejected. The next write reloads the session.
+A change of timestamps without a change of bytes is not a conflict.
+
+A lock is stale when its process no longer exists on the same machine, or when it is older than 10 minutes. The next writer replaces a stale lock.
+A writer deletes a stale lock only while it holds the `.lock.break` file, and it reads the lock again first. So it does not move or delete a fresh lock. One case is left open: a writer that exits while it holds `.lock.break` leaves that file stale. Two later writers that remove it at the same moment can then both delete the lock, and one activity row can be lost.
+A process crash or a failed write can leave an unused history file. The writer alternates between two slots.
+Only the head selects the current slot.
+
+Atomic replacement protects against process interruption. It does not guarantee recovery after power loss.
+
 DSH session logs contain only DSH-supported event types. The plugin must not mutate `KNOWN_SESSION_EVENT_TYPES` or append `claude-code/*` events: Desktop validates persisted vocabulary before plugin activation, so runtime registration cannot make custom events cold-load compatible.
 
 The canonical plugin state is a schema-versioned JSON sidecar keyed by the DSH session id under `$DSH_HOME/plugins/dsh-claude/sessions`. It stores the Claude resume binding, ordered activity records, and latest task snapshot. Writes are serialized per session and published with same-directory atomic rename; the directory is mode `0700` and documents are mode `0600`. Revisions increase monotonically, activities are capped, and every read is strictly validated. Streaming assistant prose is additionally held in an in-memory overlay that notifies live projection subscribers synchronously and coalesces its disk persistence within a short trailing window; segment close and turn settlement force a durable flush, so a hard Host crash can lose at most the trailing sub-second of visible prose and never a Claude outcome.
@@ -242,6 +269,44 @@ The canonical plugin state is a schema-versioned JSON sidecar keyed by the DSH s
 Each ordinary DSH turn maps to one user-initiated Claude turn. The exception is a turn Claude Code's scheduler fires: a plugin-issued follow-up DSH turn attaches to it and sends no prompt (3.8). If the Claude result leaves background tasks running, the DSH turn remains open: its primary text is emitted as one completed text block, all task settlements are coalesced, and one plugin-authored hidden follow-up input asks the same Claude session to report final outcomes as a second text block before the single terminal DSH finish. The plugin never fabricates assistant text. Sidecar activities retain `turn`, `step`, and `ordinal` so the Client can place them immediately before the corresponding standard Claude assistant message in the chat flow. SDK `total_cost_usd` is cumulative across streaming-input turns and is retained as the latest cumulative value rather than summed.
 
 Context usage samples are not collected or persisted; the SDK `getContextUsage()` response is read only for a model's context window (see 5.4). All sidecar payloads are bounded and secret-aware: environment maps, credential-shaped keys, and known token fields are redacted before persistence.
+
+An ordinary turn's final usage activity can include numeric `usage.handoff` durations in milliseconds.
+A missing field means no observation. A measured duration can round to zero.
+The measurements contain no prompt, path, identifier or model output.
+No extra activity, file or model request is created. Cancelled turns without a usage row have no sample.
+
+- `hostLeadMs`: Host `turn/start` to admission queue entry, using the Host wall clock.
+- `admissionMs`: queue entry to the final admission attempt, including previous capacity waits.
+- `prepareMs`: process setup, permission checks and preparation before the final sidecar read.
+- `readMs`, `suggestionMs`, `snapshotMs`, `statusMs`: sidecar read, suggestion clearing, Git snapshot attempt and start activity write.
+- `historyVerifyMs`: time reading and hashing reused history in the suggestion and status writes. It overlaps those stages.
+- `composeMs`: status completion to submission, including task carryover and prompt composition.
+- `submitMs`: total from queue entry to SDK input submission. Do not add stage times to this total.
+- `sdkWriteMs`: submission to the matching SDK write through a keeper. `keeperWriteMs`: socket submission to calling the child's stdin writer.
+- `firstFrameMs`, `firstBlockMs`, `firstTextMs`: offsets from SDK submission to the first main message start, block start and nonblank text.
+
+Use the final admission attempt as the origin for the following offsets. Durations overlap. Do not sum them with the stage totals.
+
+- `initialReadMs` measures the pre-launch sidecar read. `legacyImportMs` includes the snapshot and legacy import.
+- `initialPermissionMs`, `processEnvMs` and `queryCreateMs` measure initial mode selection, environment resolution and the synchronous query factory call.
+- `initWaitMs` sums waits on SDK readiness. `initReadyMs` is the offset at the last wait's end, even for a reused process.
+- A switch can create two entries. Creation durations accumulate. Only the last new entry supplies the keeper offsets.
+- `initSentMs` marks an accepted initialize request at the Host socket. `initRoundTripMs` ends on receipt of the matching control response.
+  Neither measures CLI execution alone. Reused processes and unobserved exchanges have no such pair.
+- `permissionReadMs` and `permissionResolveMs` measure the synchronization read and mode selection. Only a real change records `permissionSwitchMs`.
+- `stateQueueMs` includes waiting for the previous update and callback scheduling. `stateCheckMs` covers directory setup, the wait for the session lock and file version checks.
+- `historyReadMs` includes callback scheduling. `historyHashMs` measures synchronous verification. Their sum matches `historyVerifyMs` before rounding.
+- `historyRotateMs` measures creation of new history. `headPublishMs` includes serialization and atomic head replacement.
+- State timings accumulate across suggestion clearing and the start activity. `suggestionVerifyMs` and `suggestionPublishMs` isolate the first update within those totals.
+- `loopLagMaxMs` is the largest observed delay beyond a 50 ms Host timer interval. `loopLagAtMs` marks the observation offset.
+  Sampling stops at submission and includes the final overdue interval. Short turns can omit both fields.
+  This observation overlaps other stages. It cannot identify the cause of a stall.
+
+The SDK and keeper stages use monotonic clocks. The keeper reports asynchronously on the requesting connection only.
+A pre-upgrade keeper ignores the optional probe. No probe reply enters the SDK or its replay and acknowledgement stream.
+
+The stdin timestamp does not certify CLI receipt. Compare with the CLI's queue events to measure the remaining gap.
+Provider and browser timestamps are separate. First text can follow tool calls or be superseded by a retry.
 
 For migration only, readable historical `claude-code/session-bound`, `claude-code/activity`, and `claude-code/tasks` events are imported (historical `claude-code/context-usage` events are ignored) idempotently into an absent or incomplete sidecar. They are decode-only legacy formats and are never appended by current runtime code.
 

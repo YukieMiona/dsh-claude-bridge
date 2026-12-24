@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, readFile, readdir, stat, writeFile } from 'node:fs/prom
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { ClaudeActivityEvent } from '../src/events.ts'
+import type { ClaudeActivityEvent, HandoffTiming } from '../src/events.ts'
 import { ClaudeSidecarRepository, parseClaudeSidecar, type ClaudeSidecarDelta, trimActivities } from '../src/sidecar.ts'
 
 const roots: string[] = []
@@ -19,6 +19,41 @@ afterEach(async () => {
 })
 
 describe('Claude sidecar repository', () => {
+  it('measures handoff history verification only on the write that reused a split history', async () => {
+    const store = await repository()
+    const timing: HandoffTiming = {}
+    const row = { turn: 1, step: 1, kind: 'text' as const, text: 'x'.repeat(36_000) }
+    for (let ordinal = 0; ordinal < 8; ordinal++) await store.appendActivity('sample', { ...row, ordinal }, timing)
+    expect((await readdir(store.root)).filter(name => name.endsWith('.history'))).toHaveLength(1)
+    expect(timing).toMatchObject({ historyRotateMs: expect.any(Number), stateQueueMs: expect.any(Number), headPublishMs: expect.any(Number) })
+    expect(timing).not.toHaveProperty('historyVerifyMs')
+    const skipped: HandoffTiming = {}
+    await store.writePromptSuggestion('sample', undefined, skipped)
+    expect(skipped).toEqual({ stateQueueMs: expect.any(Number) })
+    await store.writePromptSuggestion('sample', 'hint')
+    const measured: HandoffTiming = {}
+    await store.writePromptSuggestion('sample', undefined, measured)
+    const first = { ...measured }
+    await store.appendActivity('sample', { ...row, ordinal: 8 }, measured)
+    for (const sample of [first, measured]) {
+      expect(sample.historyVerifyMs).toBeCloseTo(sample.historyReadMs! + sample.historyHashMs!, 6)
+      expect(sample.stateCheckMs).toBeGreaterThanOrEqual(0)
+      expect(sample.headPublishMs).toBeGreaterThanOrEqual(0)
+      expect(sample).not.toHaveProperty('historyRotateMs')
+    }
+    expect(measured.historyVerifyMs).toBeGreaterThanOrEqual(first.historyVerifyMs!)
+    expect((await new ClaudeSidecarRepository({ root: store.root }).read('sample')).activities).toHaveLength(9)
+  })
+
+  it('reads a legacy null usage row without inventing handoff samples or losing adjacent rows', () => {
+    const rows = [
+      { turn: 1, step: 1, ordinal: 0, kind: 'usage', usage: null },
+      { turn: 1, step: 1, ordinal: 1, kind: 'text', text: 'retained' },
+    ]
+    const data = parseClaudeSidecar({ schemaVersion: 1, revision: 1, activities: rows })
+    expect(data.activities).toEqual([{ ...rows[0], usage: {} }, rows[1]])
+  })
+
   it('reads back a steered message it wrote', () => {
     const steered = { turn: 6, step: 1, ordinal: 2, kind: 'steering', phase: 'completed', title: 'Steered into the running turn', summary: 'stop the hourly job' }
     const parsed = parseClaudeSidecar({ schemaVersion: 1, revision: 1, activities: [steered] })

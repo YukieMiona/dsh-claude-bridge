@@ -1,6 +1,9 @@
 import type { ReactElement } from 'react'
 import { describe, expect, it, vi } from 'vitest'
 import { apply } from '../src/client/index.tsx'
+import { __resetPluginTransport, __setPluginFetch } from '../src/client/plugin-transport.ts'
+import { awayRecapOn, setAwayRecapSetting } from '../src/client/away-recap.ts'
+import { CLAUDE_GLOBAL_SETTINGS_PATH } from '../src/constants.ts'
 
 
 function conversationCapture() {
@@ -34,6 +37,31 @@ function conversationCapture() {
   }
   return { ctx, definitions, registrations }
 }
+
+describe('client settings at boot', () => {
+  it('recovers settings after the first GET times out without opening the settings panel', async () => {
+    vi.useFakeTimers()
+    let reads = 0
+    __setPluginFetch(async url => {
+      if (url !== CLAUDE_GLOBAL_SETTINGS_PATH) return new Response(null, { status: 404 })
+      reads += 1
+      if (reads === 1) throw new DOMException('Deadline reached', 'TimeoutError')
+      return Response.json({ settings: [
+        { key: 'awaySummary', value: 'off', kind: 'select', options: [], effect: 'immediate' },
+      ] })
+    })
+    try {
+      apply(conversationCapture().ctx as never)
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(reads).toBe(2)
+      expect(awayRecapOn()).toBe(false)
+    } finally {
+      setAwayRecapSetting([])
+      __resetPluginTransport()
+      vi.useRealTimers()
+    }
+  })
+})
 
 describe('Claude client slot registration', () => {
   it('registers the transcript node unconditionally so the renderer choice is read per step', () => {

@@ -174,6 +174,7 @@ describe('native steps: adapter', () => {
         turns.push(turn)
         return queue
       },
+      consumedStep: () => undefined,
       continueTurn: () => {
         continued += 1
         return true
@@ -231,11 +232,11 @@ describe('native steps: adapter', () => {
     const { adapter, queue, turns, continued, steered } = harness(true)
     queue.push({ type: 'tool-calls', calls: [{ id: 't1', name: 'bash', arguments: '{}' }] })
     await collect(adapter.stream(request([user('look')])))
-    expect(adapter.holdsSteps('session-1')).toBe(true)
+    expect(adapter.holdsSteps(agent)).toBe(true)
     queue.push({ type: 'complete', text: 'ok' })
     queue.close()
     await collect(adapter.stream(request([user('look'), assistantCalls('t1'), toolResult('t1'), user('also check X')])))
-    expect(adapter.holdsSteps('session-1')).toBe(false)
+    expect(adapter.holdsSteps(agent)).toBe(false)
     expect(turns).toHaveLength(1)
     expect(continued()).toBe(1)
     expect(steered).toEqual([])
@@ -247,8 +248,8 @@ describe('native steps: adapter', () => {
     const { adapter, queue, turns, continued } = harness(true)
     queue.push({ type: 'tool-calls', calls: [{ id: 't1', name: 'bash', arguments: '{}' }] })
     await collect(adapter.stream(request([user('look')])))
-    adapter.dropSteps('session-1')
-    expect(adapter.holdsSteps('session-1')).toBe(false)
+    adapter.dropSteps(agent)
+    expect(adapter.holdsSteps(agent)).toBe(false)
     queue.push({ type: 'complete', text: 'answer' })
     queue.close()
     await collect(adapter.stream(request([user('look'), assistantCalls('t1'), toolResult('t1'), user('new question')])))

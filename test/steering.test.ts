@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { mountClaudeSteering, mountLateStepInputs } from '../src/steering.ts'
+import type { ClaudeSteeringOutcome } from '../src/supervisor.ts'
 
 type InboxListener = (payload: { agent: Agent; message: UserMessage }) => void
 
@@ -37,7 +38,7 @@ function fakeAgent(pending: UserMessage[]) {
 }
 
 function mount(
-  supervisor: { canSteer: () => boolean; deliverSteering: () => 'delivered' | 'unavailable' },
+  supervisor: { canSteer: () => boolean; deliverSteering: () => 'delivered' | 'unavailable' | 'next-turn' },
   native = false,
 ) {
   let listener: InboxListener | undefined
@@ -69,6 +70,16 @@ function mount(
 const settle = () => new Promise(resolve => { setTimeout(resolve, 0) })
 
 describe('steering bridge', () => {
+  it('keeps the original message for the selected gateway process', async () => {
+    const message = userMessage('report progress')
+    const agent = fakeAgent([message])
+    const { insert } = mount({ canSteer: () => true, deliverSteering: () => 'next-turn' }, true)
+    insert({ agent, message })
+    await settle()
+    expect(agent.inbox.append).toHaveBeenCalledExactlyOnceWith('next-turn', message)
+    expect(agent.session.append).not.toHaveBeenCalled()
+  })
+
   it('takes a steered message out of the inbox and hands it to the running turn', async () => {
     // Nothing else would: one DSH step is one whole Claude turn, so a message
     // left in the inbox waits for the turn it was meant to change.
@@ -267,7 +278,7 @@ describe('input between Claude steps', () => {
     return { agent: agent as unknown as Agent, raw: agent, nextTurn, followups, opened }
   }
 
-  function mountStep(target: { holds?: boolean; canSteer?: boolean; busy?: boolean; delivery?: 'delivered' | 'unavailable'; steered?: readonly string[] } = {}) {
+  function mountStep(target: { holds?: boolean; canSteer?: boolean; busy?: boolean; delivery?: ClaudeSteeringOutcome; steered?: readonly string[] } = {}) {
     const handlers: Record<string, (...args: never[]) => unknown> = {}
     const stops: string[] = []
     const ctx = {
@@ -283,7 +294,7 @@ describe('input between Claude steps', () => {
       readImage: vi.fn(),
       fileHostPath: vi.fn(() => '/var/attachments/file'),
     }
-    const dropSteps = vi.fn((_sessionId: string) => {})
+    const dropSteps = vi.fn((_agent: Agent) => {})
     const dispose = mountLateStepInputs(ctx as never, {
       holdsSteps: () => target.holds ?? true,
       dropSteps,
@@ -324,7 +335,7 @@ describe('input between Claude steps', () => {
       const { preStep, dropSteps } = mountStep(target)
       const prompt = userMessage('new question', 'm-1')
       expect(ids(await preStep(agent, [prompt], 1))).toEqual(['m-1', 'ctx-1'])
-      expect(dropSteps).toHaveBeenCalledWith('dsh-session-1')
+      expect(dropSteps).toHaveBeenCalledWith(agent)
       expect(nextTurn).toEqual([])
     }
   })
@@ -347,7 +358,7 @@ describe('input between Claude steps', () => {
     // bound the Claude turn still runs, the held steps were dropped, and the
     // new Claude turn failed with ClaudeTurnBusyError. The prompt and the
     // held answer were lost.
-    for (const target of [{ canSteer: false, busy: true }, { canSteer: true, busy: true, delivery: 'unavailable' as const }]) {
+    for (const target of [{ canSteer: false, busy: true }, { canSteer: true, busy: true, delivery: 'unavailable' as const }, { canSteer: true, busy: true, delivery: 'next-turn' as const }]) {
       const { agent, nextTurn } = stepAgent()
       const { preStep, dropSteps } = mountStep(target)
       const prompt = userMessage('new question', 'm-1')
@@ -394,7 +405,7 @@ describe('input between Claude steps', () => {
     const third = stepAgent()
     const ended = mountStep({ canSteer: false })
     expect(ids(await ended.preStep(third.agent, [wakeup], 1))).toEqual(['s-1', 'ctx-1'])
-    expect(ended.dropSteps).toHaveBeenCalledWith('dsh-session-1')
+    expect(ended.dropSteps).toHaveBeenCalledWith(third.agent)
     expect(third.nextTurn).toEqual([])
   })
 

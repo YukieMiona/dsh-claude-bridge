@@ -133,9 +133,8 @@ export function isClaudeRenderMode(value: unknown): value is ClaudeRenderMode {
  *  desktop shows an answer. It is opt-in because it deliberately breaks the
  *  parity the rest of `markdown-theme.ts` exists to hold.
  *
- *  Only meaningful under {@link ClaudeRenderMode} 'plugin': the stylesheet is
- *  scoped to markup this package renders, and 'native' turns are drawn by the
- *  Host, where it has no reach. */
+ *  Both renderers use the prose palette. Only the plugin wrapper changes
+ *  the code block surface. */
 export type ClaudeProseMode = 'plain' | 'enhanced'
 export const CLAUDE_PROSE_MODES = ['plain', 'enhanced'] as const
 export const DEFAULT_CLAUDE_PROSE_MODE: ClaudeProseMode = 'plain'
@@ -163,10 +162,17 @@ export function isClaudeLinkedRepositoriesMode(value: unknown): value is ClaudeL
   return typeof value === 'string' && (CLAUDE_LINKED_REPOSITORIES_MODES as readonly string[]).includes(value)
 }
 
+/** The route of the recap turn (away-summary.ts). The Claude subscription is the
+ *  default; `opencode-go` is tried first when it is chosen. */
+export const RECAP_ROUTE_CHOICES = ['claude', 'opencode-go'] as const
+export type RecapRouteChoice = (typeof RECAP_ROUTE_CHOICES)[number]
+
 /** DSH tools a Claude session may call (`mcp__dsh__<name>`) unless the plugin
  *  config names others; the Settings page offers one switch per tool. */
 export const DEFAULT_BRIDGED_DSH_TOOLS: readonly string[] = [
   'sentinel_watch', 'sentinel_list', 'sentinel_cancel', 'timeline_tree', 'timeline_tasks',
+  // Read the plan back: the turn-start runtime context is a snapshot only.
+  'timeline_read', 'timeline_pull',
   // DSH delegation (the preset loads it, cordis.patch.yml): children on DSH
   // models, shown in the agent team panel.
   'subagent', 'wait_agent', 'list_agents', 'list_subagent_models', 'send_message',

@@ -67,6 +67,89 @@ function nextLines(kept: KeeperClaudeProcess, count: number): Promise<string[]> 
 }
 
 describe('Claude through a keeper', () => {
+  it('times only the accepted initialize handoff and its matching control response', async () => {
+    for (const accepted of [false, true]) {
+      let send: (line: string, n: number) => void = () => { throw new Error('not connected') }
+      const writes: string[] = []
+      const connection = {
+        hello: { pid: 1, claudePid: 2, buffered: 0, dropped: 0 },
+        write(line: string) { writes.push(line); return accepted },
+        onOut(callback: typeof send) { send = callback }, onErr() {}, onExit() {}, ack() {}, close() {}, kill() {},
+      }
+      const kept = new KeeperClaudeProcess({ dir: 'fixture', connection: Promise.resolve(connection) })
+      const request = JSON.stringify({ type: 'control_request', request_id: 'one', request: { subtype: 'initialize' } })
+      const response = (id: string) => JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: id } })
+      const lines = [response('other'), response('one'), response('one')]
+      const got = nextLines(kept, lines.length)
+      const before = performance.now()
+      const error = await new Promise<Error | null | undefined>(resolve => { kept.stdin.write(`${request}\n`, resolve) })
+      expect(Boolean(error)).toBe(!accepted)
+      send(lines[0]!, 1)
+      expect(kept.initializeSpan).toBeUndefined()
+      send(lines[1]!, 2)
+      const span = kept.initializeSpan
+      if (accepted) {
+        expect(span?.sent).toBeGreaterThanOrEqual(before)
+        expect(span?.received).toBeGreaterThanOrEqual(span!.sent)
+        expect(Object.keys(span!).sort()).toEqual(['received', 'sent'])
+      } else expect(span).toBeUndefined()
+      send(lines[2]!, 3)
+      expect(kept.initializeSpan).toEqual(span)
+      expect(await got).toEqual(lines)
+      expect(writes).toEqual([`${request}\n`])
+    }
+  })
+
+  it('times the matching handoff through the keeper without adding an SDK line', async () => {
+    const kept = start()
+    const got = nextLines(kept, 3)
+    const timing = {}
+    kept.measurePrompt('sample-id', timing, performance.now())
+    const lines = [
+      JSON.stringify({ type: 'control_request', uuid: 'sample-id' }),
+      JSON.stringify({ type: 'user', uuid: 'other' }),
+      JSON.stringify({ type: 'user', uuid: 'sample-id' }),
+    ]
+    for (const line of lines) kept.stdin.write(`${line}\n`)
+    expect(await got).toEqual(lines.map(line => `echo:${line}`))
+    expect(timing).toEqual({ sdkWriteMs: expect.any(Number), keeperWriteMs: expect.any(Number) })
+    expect(kept.exitCode).toBeNull()
+  })
+
+  it('reports no handoff write for a closed socket and needs no reply from a legacy keeper', async () => {
+    for (const accepted of [false, true]) {
+      const writes: string[] = []
+      const connection = {
+        hello: { pid: 1, claudePid: 2, buffered: 0, dropped: 0 },
+        write(line: string) { writes.push(line); return accepted },
+        onOut() {}, onErr() {}, onExit() {}, ack() {}, close() {}, kill() {},
+      }
+      const kept = new KeeperClaudeProcess({ dir: 'fixture', connection: Promise.resolve(connection) })
+      const timing = {}
+      kept.measurePrompt('sample-id', timing, performance.now())
+      const line = JSON.stringify({ type: 'user', uuid: 'sample-id' }) + '\n'
+      const error = await new Promise<Error | null | undefined>(resolve => { kept.stdin.write(line, resolve) })
+      expect(Boolean(error)).toBe(!accepted)
+      expect(writes).toEqual([line])
+      expect(timing).toEqual(accepted ? { sdkWriteMs: expect.any(Number) } : {})
+    }
+  })
+
+  it('forwards partial handoff frames without guessing the prompt or mixing the next sample', async () => {
+    const kept = start()
+    const got = nextLines(kept, 2)
+    const missed = {}, next = {}
+    kept.measurePrompt('split', missed, performance.now())
+    const line = '{"type":"user","uuid":"split"}'
+    await new Promise<void>(resolve => { kept.stdin.write(line.slice(0, -1), () => resolve()) })
+    kept.stdin.write('}\n')
+    kept.measurePrompt('fresh', next, performance.now())
+    kept.stdin.write('{"type":"user","uuid":"fresh"}\n')
+    expect(await got).toEqual([`echo:${line}`, 'echo:{"type":"user","uuid":"fresh"}'])
+    expect(missed).toEqual({})
+    expect(next).toEqual({ sdkWriteMs: expect.any(Number), keeperWriteMs: expect.any(Number) })
+  })
+
   it('takes stdin written before the keeper answers and reads stdout in order', async () => {
     const kept = start()
     const got = nextLines(kept, 2)
