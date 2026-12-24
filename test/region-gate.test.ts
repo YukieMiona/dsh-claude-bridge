@@ -261,6 +261,21 @@ describe('while a Claude process runs', () => {
     expect(first.targets.length).toBeGreaterThanOrEqual(2)
   })
 
+  it('asks at once through the proxy of a process that started before a restart, while the answer for another one stands', async () => {
+    const trace = await traceServer({ ipv6: false })
+    const before = await proxyServer(trace.port)
+    const now = await proxyServer(trace.port)
+    const gate = new RegionGate({ enabled: () => true, proxy: () => now.address, endpoint: trace.endpoint, recheckMs: 60_000 })
+    await gate.ensure()
+    trace.answer = () => 'CN'
+    const stop = vi.fn()
+    const watch = gate.watch(stop, { proxy: before.address })
+    releases.push(watch.release)
+    expect(watch.rerouted()).toBe(true)
+    await vi.waitFor(() => { expect(stop).toHaveBeenCalledOnce() })
+    expect([before.targets.length, now.targets.length]).toEqual([1, 1])
+  })
+
   it('counts the first new question from the kept answer, not from the start of the process', async () => {
     let now = 1_000
     const { trace, gate } = await setup({ now: () => now, keptMs: 60_000, recheckMs: 60_000 })

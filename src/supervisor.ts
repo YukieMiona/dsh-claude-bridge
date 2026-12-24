@@ -1395,7 +1395,7 @@ export class ClaudeSupervisor {
     }
     keeperTrace(`${sessionId}: adopting ${dir}`)
     await this.#makeRoom()
-    const entry = await this.#createEntry(agent, record.model, record.thinkingMode as ClaudeThinkingMode | undefined, undefined, undefined, dir)
+    const entry = await this.#createEntry(agent, record.model, record.thinkingMode as ClaudeThinkingMode | undefined, undefined, undefined, { dir, record })
     keeperTrace(`${sessionId}: attached; waiting for SDK initialization`)
     for (const uuid of record.promptUuids) entry.sentPrompts.add(uuid)
     this.#restoreKept(entry, record, writtenAt)
@@ -2184,7 +2184,7 @@ export class ClaudeSupervisor {
           kept === undefined ? request.thinkingMode : kept.record.thinkingMode as ClaudeThinkingMode | undefined,
           abortDuringAdmission ? request.signal : undefined,
           cancellationSignal,
-          kept?.dir,
+          kept,
           timing,
         )
         if (kept !== undefined) {
@@ -2927,10 +2927,11 @@ export class ClaudeSupervisor {
     thinkingMode?: ClaudeThinkingMode,
     signal?: AbortSignal,
     cancellationSignal?: AbortSignal,
-    /** The directory of a keeper that already runs this session's Claude. */
-    attachKeeper?: string,
+    /** The keeper that already runs this session's Claude. */
+    kept?: { readonly dir: string; readonly record: Pick<KeeperAdoptRecord, 'proxy'> },
     timing?: HandoffTiming,
   ): Promise<SupervisorEntry> {
+    const attachKeeper = kept?.dir
     const sessionId = agent.id as string
     const locate = attachKeeper === undefined ? this.#config.locateExecutable : this.#config.findExecutable ?? this.#config.locateExecutable
     const executablePath = await locate()
@@ -3090,7 +3091,11 @@ export class ClaudeSupervisor {
     const creating = timing ? performance.now() : 0
     entry.query = this.#queryFactory({ prompt: input, options })
     if (timing) timing.queryCreateMs = (timing.queryCreateMs ?? 0) + (performance.now() - creating)
-    const regionWatch = this.#regionGate?.watch(error => { this.#stopForRegion(entry, error) })
+    const keptProxy = kept?.record.proxy
+    const regionWatch = this.#regionGate?.watch(
+      error => { this.#stopForRegion(entry, error) },
+      keptProxy === undefined ? undefined : { proxy: keptProxy ?? undefined },
+    )
     if (regionWatch !== undefined) entry.regionWatch = regionWatch
     entry.pump = this.#runDetached(() => this.#pump(entry))
     entry.sdkInitialization = withTimeout(
@@ -4976,6 +4981,7 @@ export class ClaudeSupervisor {
           sessionId: entry.sessionId,
           model: entry.model,
           ...(entry.thinkingMode === undefined ? {} : { thinkingMode: entry.thinkingMode }),
+          ...(entry.regionWatch === undefined ? {} : { proxy: entry.regionWatch.proxy ?? null }),
           // A turn runs, one waits to attach, or one runs that no DSH turn
           // drew: the next Host draws it and sends no auto-resume into it.
           // Prompts still listed in sentPrompts are not enough: steered ones

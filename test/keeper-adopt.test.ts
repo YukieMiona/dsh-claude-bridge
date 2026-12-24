@@ -16,7 +16,7 @@ import { readKeeperInfo } from '../src/keeper-client.ts'
 import { ClaudeRegionBlockedError, RegionGate } from '../src/region-gate.ts'
 import { detachedKeepers, KeeperClaudeProcess } from '../src/keeper-spawn.ts'
 import { ClaudeSidecarRepository } from '../src/sidecar.ts'
-import { closeTraceServers, traceServer } from './region-trace.ts'
+import { closeTraceServers, proxyServer, traceServer } from './region-trace.ts'
 import { ClaudeSupervisor, MAX_STEERED_PROMPTS_PER_TURN, type ClaudeQueryFactory, type ClaudeTurnStreamEvent } from '../src/supervisor.ts'
 
 const KEEPER = join(import.meta.dirname, '..', 'src', 'keeper.ts')
@@ -284,6 +284,40 @@ describe('Claude across a Host restart', { timeout: 20_000 }, () => {
     expect((await events).at(-1)).toMatchObject({ type: 'complete', text: 'done after the restart' })
     // A new prompt is a new request, and that one is refused.
     await expect(second.supervisor.runTurn({ agent: second.agent, prompt: 'and now this', model: 'default' })).rejects.toThrow('region')
+  })
+
+  it('keeps the proxy a kept Claude started with: checks it after the restart, and takes the next turn on a new process', async () => {
+    const trace = await traceServer({ ipv6: false })
+    const proxies = [await proxyServer(trace.port), await proxyServer(trace.port)]
+    const gate = (proxy: string) => new RegionGate({ enabled: () => true, proxy: () => proxy, endpoint: trace.endpoint, retryMs: 5, recheckMs: 60_000 })
+    const root = fixtureRoot()
+    try {
+      const first = harness(root, false, { regionGate: gate(proxies[0]!.address) })
+      const read = drain(await first.supervisor.runTurn({ agent: first.agent, prompt: 'work on it', model: 'default' }))
+      await until(() => first.queries[0]!.sent.length === 1)
+      first.queries[0]!.push(init)
+      first.queries[0]!.push(result('done', first.queries[0]!.sent[0]!.uuid!))
+      await read
+      const { process: kept } = first.queries[0]!
+      await until(() => readKeeperInfo(kept.dir) !== undefined)
+      await first.supervisor.dispose()
+      const asked = proxies[0]!.targets.length
+
+      const second = harness(root, false, { regionGate: gate(proxies[1]!.address) })
+      await second.supervisor.adoptKeepers(async () => second.agent, join(root, 'keepers'))
+      expect(second.queries[0]!.process.dir).toBe(kept.dir)
+      await until(() => proxies[0]!.targets.length === asked + 1)
+
+      const next = drain(await second.supervisor.runTurn({ agent: second.agent, prompt: 'and now this', model: 'default' }))
+      await until(() => second.queries[1]?.sent.length === 1)
+      expect(second.queries[0]!.sent).toEqual([])
+      expect(second.queries[1]!.process.dir).not.toBe(kept.dir)
+      second.queries[1]!.push(init)
+      second.queries[1]!.push(result('done too', second.queries[1]!.sent[0]!.uuid!))
+      await next
+    } finally {
+      await closeTraceServers()
+    }
   })
 
   it('ends Claude with no time for a last report when the region is not supported', async () => {
