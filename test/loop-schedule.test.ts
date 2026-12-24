@@ -866,6 +866,38 @@ describe('Claude Code /loop under the supervisor', () => {
     await h.supervisor.dispose()
   })
 
+  it.each(['before', 'after'])('leaves the session to a Stop when the gateway answers %s the next turn starts', async when => {
+    let answer = (_resetAt: number | undefined): void => {}
+    const limitResetAt = vi.fn(() => new Promise<number | undefined>(resolve => { answer = resolve }))
+    const h = harness(60_000, [], limitResetAt)
+    const stop = new AbortController()
+    const stream = await h.supervisor.runTurn({ agent: h.agent, prompt: '/loop check CI', model: 'default', signal: stop.signal })
+    const ended = drain(stream).catch(() => undefined)
+    const query = h.queries[0]!
+    query.push(init())
+    await vi.waitFor(() => { expect(query.sent).toHaveLength(1) })
+    // Background work: a Stop then keeps the process.
+    query.push({ type: 'system', subtype: 'task_started', task_id: 'bg-1', description: 'sleep 600', task_type: 'local_bash', is_backgrounded: true, session_id: 'claude-1' } as unknown as SDKMessage)
+    query.push(result('HTTP 429 rate limit exceeded', { subtype: 'error_during_execution', is_error: true, user_message_uuid: query.sent[0]?.uuid }))
+    await vi.waitFor(() => { expect(limitResetAt).toHaveBeenCalled() })
+    stop.abort()
+    if (when === 'before') answer(Date.now() + 3_600_000)
+    await ended
+    h.events.push({ type: 'turn/start', data: { turn: 2 }, seq: h.events.length, time: Date.now() }, { type: 'step/start', data: { turn: 2, step: 1 }, seq: h.events.length + 1, time: Date.now() })
+    const next = await h.supervisor.runTurn({ agent: h.agent, prompt: 'next message', model: 'default' })
+    if (when === 'after') answer(Date.now() + 3_600_000)
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(h.supervisor.isBusy('loop-session')).toBe(true)
+    // The same process goes on, with its background work.
+    expect(h.queries).toHaveLength(1)
+    query.push(result('Answered.', { user_message_uuid: query.sent[1]?.uuid }))
+    expect((await drain(next)).at(-1)).toMatchObject({ type: 'complete', text: 'Answered.' })
+    // The stopped loop does not come back at the reset time.
+    await vi.advanceTimersByTimeAsync(2 * 3_600_000)
+    expect(h.followups).toHaveLength(0)
+    await h.supervisor.dispose()
+  })
+
   it('does not treat assistant prose about rate limits as a usage limit', async () => {
     const h = harness()
     const stream = await h.supervisor.runTurn({ agent: h.agent, prompt: '/loop check CI', model: 'default' })

@@ -4204,6 +4204,9 @@ export class ClaudeSupervisor {
       active.output.push({ type: 'complete', text: active.text })
       active.output.close()
     }
+    // A Stop can take the turn while this waited, and the next one can run by
+    // now. The Stop does its own clean-up; the rest is for the current turn.
+    if (active.aborted || entry.active !== active) return
     this.#afterLoopTurn(entry, active, result)
     if (active.signal !== undefined && active.abortListener !== undefined) {
       active.signal.removeEventListener('abort', active.abortListener)
