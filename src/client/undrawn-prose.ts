@@ -37,7 +37,7 @@ function proseRows(activities: readonly ClaudeActivityEvent[], turn: number): Pr
  *  of a block counts once. In doubt a row counts as not drawn. */
 export function undrawnProse(rows: readonly ProseRow[], drawn: readonly string[]): readonly ProseRow[] {
   const free = drawn.map(withoutSpace)
-  const whole = rowsBefore(free.join(''), rows)
+  const whole = rowsBefore(free, rows)
   if (whole !== undefined) return rows.slice(whole)
   let shown = 0
   for (const [index, row] of rows.entries()) {
@@ -47,10 +47,12 @@ export function undrawnProse(rows: readonly ProseRow[], drawn: readonly string[]
 }
 
 /** How many rows DSH drew in full, when what it drew is just the first rows and
- *  perhaps the start of the next one. The characters are only counted, so equal
- *  rows, the split into blocks and the order of the log do not matter.
- *  Undefined when a row is masked or cut, or is missing from the log. */
-function rowsBefore(drawn: string, rows: readonly ProseRow[]): number | undefined {
+ *  perhaps the start of the next one: the same characters, and each block in
+ *  one piece. So equal rows, the split into blocks and the order of the log do
+ *  not matter. Undefined when that does not fit, because a row is masked, cut
+ *  or missing from the log. */
+function rowsBefore(blocks: readonly string[], rows: readonly ProseRow[]): number | undefined {
+  const drawn = blocks.join('')
   let expected = ''
   let count = 0
   for (const row of rows) {
@@ -62,7 +64,7 @@ function rowsBefore(drawn: string, rows: readonly ProseRow[]): number | undefine
     expected = next
     count += 1
   }
-  return sameCharacters(expected, drawn) ? count : undefined
+  return sameCharacters(expected, drawn) && blocks.every(block => expected.includes(block)) ? count : undefined
 }
 
 function sameCharacters(left: string, right: string): boolean {

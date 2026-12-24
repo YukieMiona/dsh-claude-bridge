@@ -157,6 +157,10 @@ describe('Claude prose DSH had drawn', () => {
     ])).toEqual(['Final answer.'])
   })
 
+  it('is not shown again when the next row ends with the words of a row that the log lacks', async () => {
+    expect(await prose(turnLog(1, [drew('Yes.'), drew('Now Done.')], INTERRUPTED), [row(1, 'Yes.'), row(2, 'Done.'), row(3, 'Now Done.')])).toEqual([])
+  })
+
   it('is not shown again when a step was logged in another order', async () => {
     expect(await prose(turnLog(1, [drew('Done.'), drew('Done. Now the docs.')], INTERRUPTED), [
       row(1, 'Done. Now the docs.'), row(2, 'Done.'), answer,
