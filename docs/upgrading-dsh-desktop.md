@@ -24,8 +24,8 @@ selector cannot show, with the row the next request will record instead.
 
 ## Primary target: the official DeepSeek Harness app (0.1.7-rc.2)
 
-The plugin targets the official `@deepseek-ai/dsh-desktop` app (installed at
-`E:\DeepSeek Harness Desktop`). DSH Desktop (`dsh-plugin-desktop`, a
+The plugin targets the official `@deepseek-ai/dsh-desktop` app (on Windows, in
+its own install folder). DSH Desktop (`dsh-plugin-desktop`, a
 third-party shell) is secondary. Both boot the same `~/.dsh/profiles/desktop`
 profile, so never run them at the same time: two Hosts then drive the same
 sessions and plugin state.
@@ -52,7 +52,7 @@ What differs in the official app, as audited 2026-09-26:
 
 Static + live audit of the linked plugin against the official
 `@deepseek-ai/dsh-desktop` 0.2.0-rc.1 installation
-(`E:\DeepSeek Harness Desktop\resources\app.asar\dsh\`, Host packages
+(`<install folder>\resources\app.asar\dsh\`, Host packages
 0.2.0-rc.1, cordis 4.0.4, Node 24.18.1, hostProtocolVersion 4). The plugin
 baseline remains 0.1.7-rc.2; this section records compatibility evidence, not
 an adopted upgrade.
@@ -101,15 +101,14 @@ What was verified against the installed 0.2.0-rc.1 Host:
 Not verified (needs a Claude session driven in the 0.2.0 GUI, and the
 renderer has no readable log there): the client bundle's boot checks and
 `slot-entry-crashed` reporting, streaming, approval, questions, plan
-review, rewind, sidebar tabs, and the queue strip. Run the INSTALL.md smoke
-list in the official app before adopting 0.2.0-rc.1 as the baseline.
+review, rewind, sidebar tabs, and the queue strip. Run the
+[smoke list](#smoke-list) in the official app before adopting 0.2.0-rc.1 as the baseline.
 
 
 ## Current baseline: Desktop 2.0.15 / Host 0.1.7-rc.2
 
 The Host packages are unpacked at
-`E:\DSH Desktop\resources\app\node_modules\@deepseek-ai\` on the audited
-Windows installation. The development graph, overrides, and every `dsh-*`
+`<install folder>\resources\app\node_modules\@deepseek-ai\` on Windows. The development graph, overrides, and every `dsh-*`
 peer are `0.1.7-rc.2`; that is also the runtime floor, because this release
 changed contracts older Hosts cannot satisfy (see the 2.0.15 appendix). A
 0.1.5 Host stays on plugin 0.1.57. `cordis` is `4.0.4` in both.
@@ -130,7 +129,7 @@ the host `.mjs` value imports against the installed Host's export lists.
 ## Previous baseline: Desktop 2.0.10 / Host 0.1.5-rc.2
 
 On the audited Windows installation, the Host packages are unpacked at
-`E:\DSH Desktop\resources\app\node_modules\@deepseek-ai\`.
+`<install folder>\resources\app\node_modules\@deepseek-ai\`.
 Check `resources/app/` first, then `resources/app.asar.unpacked/`; extract
 `resources/app.asar` only when neither contains the Host packages. The paths
 in the historical sections below describe those releases, not a fixed layout.
@@ -169,8 +168,6 @@ Locate the running Desktop executable and its `resources` directory. Check
 package manifests inside the installation rather than inferring the core
 version from the Desktop version. Confirm the active profile and whether the
 plugin is registry-installed or linked before changing dependencies or builds.
-The local audited profile is `desktop`, linked to `K:/PersonalWorkspace/dsh-claude`.
-These are observations, not paths to assume on another machine.
 
 Look for Host packages in this order:
 
@@ -265,8 +262,8 @@ that a new dependency broke the plugin, but the full check is still not green.
 
 Do not rebuild a checkout linked to Desktop while a turn is active. Once turns
 finish, build deliberately and fully quit/reopen Desktop. Hot reload alone is
-not sufficient validation. Then exercise the smoke list in
-[INSTALL.md](../INSTALL.md), including native coexistence, streaming, approval,
+not sufficient validation. Then do the
+[smoke list](#smoke-list), including native coexistence, streaming, approval,
 questions, plan review, Stop/next turn, resume, sidebar tabs, queue, commands,
 worktree preparation, and naming. Record which checks were actually performed.
 
@@ -281,6 +278,22 @@ Record exact Desktop/core/SDK versions, installed package path, changed
 contracts, automated results, and live checks not performed. Add new service or
 CSS assumptions to the existing boot checks when they can be checked reliably.
 Keep current guidance at the top and past incidents under dated appendices.
+
+## Smoke list
+
+Do these checks after a change to the plugin or an upgrade of DSH:
+
+1. Confirm that **Claude** is in the mode menu of a new session, and that a native mode still works.
+2. Send a read-only prompt. Confirm the streaming, the final answer, and the title.
+3. In a mode that asks for approval, deny one harmless edit and allow another one once.
+4. Answer a question from Claude and review a plan.
+5. Stop a running turn, then send another prompt.
+6. Restart DSH and continue the same session.
+7. Open the diff, plan, and tasks tabs in the right sidebar. Use the fullscreen and close buttons.
+8. In a repository that you can delete, create a worktree. Keep the changes you need before you delete its workspace, because the cleanup can remove files with changes.
+9. Read the DSH log for `dsh-claude client [boot-check]` and `[slot-entry-crashed]`. On Windows, the log of DSH Desktop is in `%APPDATA%/DSH Desktop/logs/host/`.
+
+Write down which checks you did. Passing unit tests do not prove the sign-in, the approvals, the streaming, or the resume.
 
 ## Appendix: the Desktop 2.0.15 breakages (Host 0.1.7-rc.2)
 

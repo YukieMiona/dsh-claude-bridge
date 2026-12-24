@@ -101,6 +101,8 @@ When Claude answers, you are done.
 | "The plugin could not be installed" | If you start DSH with a command: run `npm install -g pnpm` in a terminal, then do step 2 again. |
 | A message about `DEEPSEEK_API_KEY` | This session uses DeepSeek. Do step 3 with a new session and select **Claude**. |
 
+If your problem is not in the table, [tell us](https://github.com/YukieMiona/dsh-claude-link/issues/new/choose). You need a GitHub account.
+
 ## More
 
 - [All features](docs/features.md)

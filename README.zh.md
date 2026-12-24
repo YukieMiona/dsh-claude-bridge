@@ -101,6 +101,8 @@ Claude 回答你，就全部完成了。
 | 「插件安装失败」 | 如果你用命令启动 DSH：在终端运行 `npm install -g pnpm`，再做第 2 步。 |
 | 要填 `DEEPSEEK_API_KEY` | 这个会话用的是 DeepSeek。做第 3 步：新建会话，选择「Claude」。 |
 
+如果表里没有你的问题，[告诉我们](https://github.com/YukieMiona/dsh-claude-link/issues/new/choose)。你需要一个 GitHub 账号。
+
 ## 更多
 
 - [全部功能](docs/features.md)（英文）
