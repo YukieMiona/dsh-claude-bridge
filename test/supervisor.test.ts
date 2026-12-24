@@ -5232,7 +5232,8 @@ describe('Claude native steps: Host log', () => {
     const owner = fakeAgent()
     const runtime = supervisor(transport.create, 4, 60_000, undefined, 'native')
     Object.assign(configs.get(runtime)!, { nativeToolRows: () => ({ ok: true, reason: '' }) })
-    const output = await runtime.runTurn({ agent: owner.agent, prompt: 'look around', proxiedTools: new Set(['Bash']) })
+    const stop = new AbortController()
+    const output = await runtime.runTurn({ agent: owner.agent, prompt: 'look around', proxiedTools: new Set(['Bash']), signal: stop.signal })
     const query = transport.queries[0]!
     const iterator = output[Symbol.asyncIterator]()
     const tail = (type: string, data: unknown, extra: object = {}) => {
@@ -5245,10 +5246,11 @@ describe('Claude native steps: Host log', () => {
       owner,
       runtime,
       query,
+      stop: () => { stop.abort() },
       rows: (): Row[] => JSON.parse(JSON.stringify(owner.events.filter(event => !event.type.startsWith('plugin:')))),
       /** Read Claude's events up to the calls of one step, and write the rows
        *  of the loop for it: its message, the calls, the results, its end. */
-      runStep: async (step: number) => {
+      runStep: async (step: number, beforeEnd: () => void = () => undefined) => {
         for (;;) {
           const next = await iterator.next()
           if (next.done === true) throw new Error('the turn ended before the step')
@@ -5272,6 +5274,7 @@ describe('Claude native steps: Host log', () => {
               message: JSON.parse(JSON.stringify(createToolResultMessage({ callId: ToolCallId(id), content: [{ type: 'text', text }], isError }))),
             }, { surfaceOp: 'append', sourceEventSeqs: [seqs[at]!] })
           }
+          beforeEnd()
           tail('step/end', { turn: 1, step })
           return
         }
@@ -5292,6 +5295,11 @@ describe('Claude native steps: Host log', () => {
         }, { surfaceOp: 'append' })
         tail('step/end', { turn: 1, step })
         tail('turn/end', { turn: 1, reason: { kind: 'completed' } })
+        await runtime.dispose()
+      },
+      /** The loop ends the turn after a Stop. */
+      finishStopped: async () => {
+        tail('turn/end', { turn: 1, reason: { kind: 'interrupted' } })
         await runtime.dispose()
       },
     }
@@ -5370,6 +5378,28 @@ describe('Claude native steps: Host log', () => {
     turn.startStep(2)
     await turn.finish(2)
     await expect(load(turn.rows())).resolves.toBeUndefined()
+  })
+
+  // Claude wrote prose after the step's calls went out. A Stop writes it as a
+  // row, as long as the log still has the step open.
+  it.runIf(existsSync(HOST_ENTRY)).each([
+    ['before', [[1, 'Half of the answer.']]],
+    ['after', []],
+  ] as const)('keeps a log that the installed Host loads when a Stop comes just %s the end of the step', async (moment, prose) => {
+    const turn = await start()
+    turn.query.push(call('msg-1', 'tool-1', 'Bash'))
+    turn.query.push(call('msg-1', 'tool-2', 'Bash'))
+    turn.query.push(answer('tool-1', 'one'))
+    turn.query.push({ type: 'assistant', message: { id: 'msg-1', role: 'assistant', content: [{ type: 'text', text: 'Half of the answer.' }] } } as SDKMessage)
+    turn.query.push(answer('tool-2', 'two'))
+    await turn.runStep(1, moment === 'before' ? turn.stop : undefined)
+    if (moment === 'after') turn.stop()
+    await turn.finishStopped()
+    const rows = turn.rows()
+    await expect(load(rows)).resolves.toBeUndefined()
+    const written = rows.filter(row => row.type === 'assistant/message').flatMap(row => (row.data.message as Message).content
+      .flatMap(block => block.type === 'text' ? [[row.data.step, block.text]] : []))
+    expect(written).toEqual(prose)
   })
 })
 

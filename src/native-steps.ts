@@ -206,9 +206,9 @@ export class NativeSteps {
     if (own.all.size === 0) this.#groups.pop()
   }
 
-  /** Whether the open DSH step has all its results: it ends, and no row may
-   *  be written until the next step starts. This outlasts the gate, which
-   *  opens after STEP_GATE_TIMEOUT_MS. */
+  /** Whether the open DSH step has all its results. It ends then, and takes no
+   *  new call until the next step starts. This outlasts the gate, which opens
+   *  after STEP_GATE_TIMEOUT_MS. */
   get between(): boolean {
     return this.#steps[0] !== undefined && this.#complete(this.#steps[0])
   }

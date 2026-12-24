@@ -29,6 +29,7 @@ import {
   latestTurnStarted,
   turnStartTime,
   redactText,
+  stepIsOpen,
   type ClaudeActivityCursor,
   type ClaudeActivityInput,
   type ClaudeTaskInfo,
@@ -2389,7 +2390,10 @@ export class ClaudeSupervisor {
         () => active.cursor,
         { provider: CLAUDE_CODE_PROVIDER, model },
         pluginRecordWriter(request.agent.session),
-        () => active.steps?.between === true,
+        {
+          waits: () => active.steps?.between !== true,
+          open: () => active.steps?.between !== true || stepIsOpen(request.agent.session.snapshotEvents(), active.cursor),
+        },
       )
     }
     if (active.native && request.proxiedTools !== undefined && request.proxiedTools.size > 0) {

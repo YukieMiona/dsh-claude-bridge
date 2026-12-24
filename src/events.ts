@@ -583,6 +583,19 @@ export function currentClaudeActivityCursor(events: readonly SessionEvent[]): Cl
   return { turn, step, nextOrdinal: 0 }
 }
 
+/** Whether the log can take a row for this step: it is the newest step that
+ *  started, and it has not ended. */
+export function stepIsOpen(events: readonly SessionEvent[], cursor: { readonly turn: number; readonly step: number }): boolean {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]
+    if (event?.type === 'step/end') return false
+    if (event?.type !== 'step/start') continue
+    const data = event.data as { turn: number; step: number }
+    return data.turn === cursor.turn && data.step === cursor.step
+  }
+  return false
+}
+
 /** The newest turn the Host started (its `turn/start` event), or undefined.
  *  It leads the turn's first `step/start` by the time the step takes to begin. */
 export function latestTurnStarted(events: readonly SessionEvent[]): number | undefined {
