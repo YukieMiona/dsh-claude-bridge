@@ -348,6 +348,7 @@ interface RegionGateOptions {
   readonly now?: () => number;
   readonly keptMs?: number;
   readonly recheckMs?: number;
+  readonly unknownRecheckMs?: number;
   readonly timeoutMs?: number;
   readonly retryMs?: number;
 }
