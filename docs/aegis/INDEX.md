@@ -4,7 +4,9 @@ This index tracks files created under this project's `docs/aegis/` workspace.
 
 ## Current guidance (reviewed 2026-09-14)
 
-- [README](../../README.md): requirements, installation overview, and features.
+- [README](../../README.md): the three steps of a first install, and what to do when one fails.
+- [Features](../features.md): what the plugin does.
+- [Contributing](../../CONTRIBUTING.md): the rules for a contribution.
 - [INSTALL](../../INSTALL.md): active-profile installation, Doctor, smoke checks, and removal.
 - [Desktop upgrade procedure](../upgrading-dsh-desktop.md): installed-Host comparison and validation.
 - [Architecture reference](spec/2026-08-15-dsh-claude-spec.md): current implementation and ownership; filename retained for stable links.

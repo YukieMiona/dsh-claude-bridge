@@ -1,0 +1,108 @@
+# 在 DSH 里用 Claude
+
+[English](README.md) | 中文
+
+这个插件让你在 DeepSeek Harness（DSH）里和 Claude Code 对话。
+
+开始之前，你需要两样东西：
+
+- **DSH**：从 [DSH 官网](https://www.deepseek.com/harness/)下载并安装。
+- **付费的 Claude 账号**：在 [claude.ai](https://claude.ai) 注册并订阅。免费账号不能用 Claude Code。
+
+## 第 1 步：安装 Claude Code 并登录
+
+1. 打开终端。
+   - Windows：按 `Win + X`，选择「Windows PowerShell」或「终端」。
+   - macOS：按 `Cmd + 空格`，输入 `Terminal`，按回车。
+   - Linux：按 `Ctrl + Alt + T`。
+2. 复制下面的一行，粘贴到终端，按回车。
+
+   Windows：
+
+   ```powershell
+   irm https://claude.ai/install.ps1 | iex
+   ```
+
+   macOS 或 Linux：
+
+   ```bash
+   curl -fsSL https://claude.ai/install.sh | bash
+   ```
+
+3. 等待。安装时屏幕没有变化。看到 `Claude Code successfully installed!` 就是装好了。如果看到错误，打开[安装问题排查](https://code.claude.com/docs/zh-CN/troubleshoot-install)。
+4. 复制下面的一行，粘贴到同一个终端，按回车。
+
+   Windows：
+
+   ```powershell
+   & "$HOME\.local\bin\claude.exe" auth login
+   ```
+
+   macOS 或 Linux：
+
+   ```bash
+   ~/.local/bin/claude auth login
+   ```
+
+5. 浏览器会打开。在浏览器里登录你的 Claude 账号。
+   - 如果浏览器没有打开，把终端里显示的网址复制到浏览器。
+   - 如果网页给你一个代码，把它粘贴到终端，按回车。
+6. 回到终端。看到 `Login successful` 就是登录好了。关闭终端。
+
+第一次用终端？看 [Claude Code 新用户终端指南](https://code.claude.com/docs/zh-CN/terminal-guide)。
+
+## 第 2 步：把插件加到 DSH
+
+1. 打开 DSH。第一次打开时有两个窗口：
+   - 「预览版说明」：点击「继续」。
+   - 「开始使用」要你登录 DeepSeek：如果你只用 Claude，点击右上角的「×」。
+2. 点击左边的「插件」。
+3. 点击右上角的「添加插件」。
+
+   ![点击「插件」，再点击「添加插件」](docs/images/add-plugin.zh.png)
+
+4. 复制这个地址，粘贴到输入框：
+
+   ```text
+   https://github.com/YukieMiona/dsh-claude-bridge/archive/HEAD.tar.gz
+   ```
+
+5. 点击「安装」。
+
+   ![粘贴地址，点击「安装」](docs/images/paste-address.zh.png)
+
+6. 看到「已安装」后，点击「立即启用」。
+
+   ![点击「立即启用」](docs/images/enable.zh.png)
+
+## 第 3 步：和 Claude 说话
+
+1. 点击「新会话」。
+2. 点击「选择工作区」，选一个文件夹，再点击「打开」。
+3. 点击输入框上方的「标准模式」，选择「Claude」。
+
+   ![在菜单里选择「Claude」](docs/images/choose-claude.zh.png)
+
+4. 输入「你好」，按回车。
+
+   ![输入「你好」](docs/images/say-hello.zh.png)
+
+Claude 回答你，就全部完成了。
+
+## 如果没有成功
+
+| 你看到什么 | 怎么做 |
+| --- | --- |
+| 「没有找到 Claude Code」 | 做第 1 步。然后回到 DSH 再发一次消息。不用重启 DSH。 |
+| 「还没有登录 Claude，或者登录已过期」 | 打开终端，再做一次第 1 步的第 4 条到第 6 条。然后回到 DSH 再发一次消息。 |
+| 菜单里没有「Claude」 | 打开「插件」，确认「Claude Bridge」的开关已打开。然后关闭 DSH，再打开。 |
+| 终端说找不到 `claude` | 复制第 1 步第 4 条的那一行。 |
+| 要填 `DEEPSEEK_API_KEY` | 这个会话用的是 DeepSeek。做第 3 步：新建会话，选择「Claude」。 |
+
+## 更多
+
+- [全部功能](docs/features.md)（英文）
+- [升级、卸载、用命令行或源码安装](INSTALL.md)（英文）
+- [参与开发](CONTRIBUTING.md)（英文）
+
+本项目基于 [Norman-else/dsh-claude](https://github.com/Norman-else/dsh-claude)，使用 [MIT 许可证](LICENSE)。插件不会向你要 Claude 的密码或密钥，也不保存它们。登录由 Claude Code 完成。
