@@ -3274,36 +3274,39 @@ export class ClaudeSupervisor {
     }
 
     const active = entry.active
-    if (active === undefined) {
-      if (message.kind === 'result') {
-        // Read before the deletes below: this result answers a prompt sent
-        // into this process (with no DSH turn open, one the kept turn owns).
-        const answeredSent = (message.userMessageUuid !== undefined && entry.sentPrompts.has(message.userMessageUuid))
-          || (message.answeredPromptUuids ?? []).some(uuid => entry.sentPrompts.has(uuid))
+    if (message.kind === 'result') {
+      // Read before the deletes below: this result answers a prompt sent
+      // into this process (with no DSH turn open, one the kept turn owns).
+      const answeredSent = (message.userMessageUuid !== undefined && entry.sentPrompts.has(message.userMessageUuid))
+        || (message.answeredPromptUuids ?? []).some(uuid => entry.sentPrompts.has(uuid))
+      // Another prompt still runs after this result. The CLI's count misses
+      // one that is still in its submit hooks; pendingIds has it.
+      const promptsLeft = (message.queuedTurnCount ?? 0) > 0 || entry.pendingIds.size > 0
+      if (active === undefined && entry.orphanScheduledTurn === true && !(answeredSent && promptsLeft)) {
+        entry.orphanScheduledTurn = false
+        if (active === undefined && entry.state === 'idle') this.#armIdleTimer(entry)
+      }
+      if (active === undefined) {
         for (const uuid of message.answeredPromptUuids ?? []) entry.sentPrompts.delete(uuid)
         if (message.userMessageUuid !== undefined) entry.sentPrompts.delete(message.userMessageUuid)
         else if (entry.scheduledTurnsOpen > 0) entry.scheduledTurnsOpen -= 1
-        if (entry.orphanScheduledTurn === true) {
-          entry.orphanScheduledTurn = false
-          if (entry.state === 'idle') this.#armIdleTimer(entry)
-        }
         // The turn a restart cut short ended unshown: the kept Claude no
         // longer goes on with it, so its auto-resume is sent, and a later
         // death of this process does not decide that (F5). It ended only on
         // a result of the kept Claude session that names a prompt sent into
-        // it, with no send queued behind (a steered part still to come, as
-        // for an open turn below). A result naming no prompt (a scheduled
-        // turn or a task reaction the kept prompt queued behind) or of
-        // another Claude session does not end it.
+        // it, with no prompt left behind it (a steered part still to come).
+        // A result naming no prompt (a scheduled turn or a task reaction the
+        // kept prompt queued behind) or of another Claude session does not
+        // end it.
         const keptMark = this.#keptMidTurn.get(entry.sessionId)
         const conversation = this.#conversationOf(entry)
-        if (answeredSent && (message.queuedTurnCount ?? 0) === 0 && message.sessionId === conversation
+        if (answeredSent && !promptsLeft && message.sessionId === conversation
           && this.#keptMidTurn.has(entry.sessionId) && (keptMark === undefined || keptMark === conversation)) {
           this.#keptMidTurn.delete(entry.sessionId)
         }
       }
-      return
     }
+    if (active === undefined) return
     if (message.kind === 'result') {
       if (entry.claudeSessionId === undefined) {
         throw new ClaudeProtocolError('Claude Code sent a result before initialization')
@@ -4927,12 +4930,13 @@ export class ClaudeSupervisor {
           sessionId: entry.sessionId,
           model: entry.model,
           ...(entry.thinkingMode === undefined ? {} : { thinkingMode: entry.thinkingMode }),
-          // A turn runs, or one waits to attach. Prompts still listed in
-          // sentPrompts are not enough: steered ones whose answer folded
-          // into their turn stay there, and an idle Claude then came back
-          // as "DSH restarted while Claude Code was working", with a turn
-          // that waited for an answer that never came (2026-12-10). They
-          // still go in the record, to recognise a late answer.
+          // A turn runs, or one waits to attach.
+          // Prompts still listed in sentPrompts are not enough: steered ones
+          // whose answer folded into their turn stay there, and an idle
+          // Claude then came back as "DSH restarted while Claude Code was
+          // working", with a turn that waited for an answer that never came
+          // (2026-12-10). They still go in the record, to recognise a late
+          // answer.
           midTurn: entry.active !== undefined || entry.adoption !== undefined,
           promptUuids,
           // What this Claude holds, bound to its Claude session, so the next

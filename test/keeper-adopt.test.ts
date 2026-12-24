@@ -621,8 +621,10 @@ describe('inputs Claude receives through the adapter after a restart', { timeout
   /** The first Host sends 'deploy X' through the adapter; the CLI starts its
    *  turn (system/init after the prompt) and the Host leaves it running in a
    *  keeper. `legacy` rewrites the record as the installed plugin writes it:
-   *  no ids. Returns the prompt's CLI uuid and the shared log. */
-  async function keptDeployX(root: string, legacy: boolean) {
+   *  no ids. `steer`: the person also steers 'and also Z' into the turn, which
+   *  the CLI has not started at the unload. Returns the prompts' CLI uuids and
+   *  the shared log. */
+  async function keptDeployX(root: string, legacy: boolean, steer = false) {
     const log = sessionLog()
     const Q = log.say('q-1', 'q')
     const A = reply('a-1', 'a')
@@ -642,6 +644,12 @@ describe('inputs Claude receives through the adapter after a restart', { timeout
     first.queries[0]!.push({ type: 'prompt_suggestion', suggestion: 'marker' } as unknown as SDKMessage)
     await until(() => !first.queries[0]!.queued(() => true))
     await sleep(100)
+    if (steer) {
+      expect(first.supervisor.deliverSteering('kept-session', 'and also Z', ['steer-z'])).toBe('delivered')
+      await until(() => first.queries[0]!.sent.length === 2)
+    }
+    const steeredUuid = first.queries[0]!.sent[1]?.uuid
+    const STEER = steer ? [log.say('steer-z', 'and also Z')] : []
     await first.supervisor.dispose()
     await turn.catch(() => undefined)
     const [kept] = detachedKeepers(join(root, 'keepers'))
@@ -654,7 +662,7 @@ describe('inputs Claude receives through the adapter after a restart', { timeout
     }
     // The restart takes a moment: messages typed after it are newer than the record.
     await sleep(30)
-    return { promptUuid, log, Q, A, DEPLOY }
+    return { promptUuid, steeredUuid, log, Q, A, DEPLOY, STEER }
   }
 
   const ORDERS = [
@@ -1069,6 +1077,80 @@ describe('inputs Claude receives through the adapter after a restart', { timeout
     const { sent, output } = await unshownFrameThenAutoResume(frame)
     expect(output).toContain(ALREADY_SENT_TO_CLAUDE)
     expect(sent).toEqual([])
+  })
+
+  // A person steered a second prompt into the turn before the restart, and the
+  // CLI answers the two apart. The queue count of the first result misses a
+  // prompt that is still in its submit hooks.
+  const started = (uuid: string) => ({ type: 'command_lifecycle', command_uuid: uuid, state: 'started', session_id: 'claude-1' }) as unknown as SDKMessage
+  const noneQueued = (text: string, uuid: string) => ({ ...(result(text, uuid) as object), queued_turn_count: 0 }) as unknown as SDKMessage
+
+  /** No DSH turn opens for the reattached turn of two kept prompts; the kept
+   *  Claude then sends `frames` unshown. */
+  async function unshownSteeredFrames(frames: (promptUuid: string, steeredUuid: string) => readonly SDKMessage[]) {
+    const root = fixtureRoot()
+    const { promptUuid, steeredUuid, log, Q, A, DEPLOY, STEER } = await keptDeployX(root, false, true)
+    const claudePid = readKeeperInfo(detachedKeepers(join(root, 'keepers'))[0]!.dir)!.claudePid!
+    const second = harness(root, false, { events: log.events, scheduledTurnAdoptionTimeoutMs: 500 })
+    await second.supervisor.adoptKeepers(async () => second.agent, join(root, 'keepers'))
+    await until(() => second.warnings.some(warning => warning.includes('no DSH turn opened')), 5_000)
+    for (const frame of [init, ...frames(promptUuid, steeredUuid!)]) second.queries[0]!.push(frame)
+    second.queries[0]!.push({ type: 'prompt_suggestion', suggestion: 'marker' } as unknown as SDKMessage)
+    await until(() => !second.queries[0]!.queued(() => true))
+    await sleep(100)
+    const autoResume = () => {
+      const AUTO = log.say('resume-1', AUTO_TEXT, 'session-auto-resume')
+      return collect(adapterFor(second).stream(request([Q, A, DEPLOY, ...STEER, AUTO])))
+    }
+    return { second, claudePid, autoResume }
+  }
+
+  it.each([
+    ['has not started', (first: string, _steered: string) => [noneQueued('X done', first)]],
+    ['runs', (first: string, steered: string) => [noneQueued('X done', first), started(steered)]],
+  ] as const)('the kept Claude ends its first prompt unshown while the steered one %s; the auto-resume is not sent into it', async (_state, frames) => {
+    const { second, autoResume } = await unshownSteeredFrames(frames)
+    const turn = autoResume()
+    await Promise.race([until(() => second.queries[0]!.sent.length === 1, 3_000).catch(() => undefined), turn])
+    await sleep(150)
+    const sent = everythingSent(second)
+    if (second.queries[0]!.sent[0] !== undefined) second.queries[0].push(result('nothing left to do', second.queries[0]!.sent[0].uuid!))
+    const output = JSON.stringify(await turn.catch(() => []))
+    expect(sent).toEqual([])
+    expect(output).toContain(ALREADY_SENT_TO_CLAUDE)
+  })
+
+  it.each([
+    ['one after the other', (first: string, steered: string) => [noneQueued('X done', first), started(steered), noneQueued('Z done', steered)]],
+    ['in one result', (first: string, steered: string) => [{ ...(noneQueued('X and Z done', first) as object), user_message_uuids: [first, steered] } as unknown as SDKMessage]],
+  ] as const)('the kept Claude ends both prompts unshown, %s; the auto-resume goes to it alone', async (_order, frames) => {
+    const { second, autoResume } = await unshownSteeredFrames(frames)
+    const turn = autoResume()
+    await Promise.race([until(() => second.queries[0]!.sent.length === 1, 3_000).catch(() => undefined), turn])
+    await sleep(150)
+    const sent = everythingSent(second)
+    if (second.queries[0]!.sent[0] !== undefined) second.queries[0].push(result('nothing left to do', second.queries[0]!.sent[0].uuid!))
+    await turn.catch(() => [])
+    expect(sent).toHaveLength(1)
+    expect(sent[0]).toContain(AUTO_TEXT)
+    expect(sent[0]).not.toMatch(/deploy X|and also Z/)
+  })
+
+  it('the kept Claude dies in the steered prompt after it ended the first one unshown; the auto-resume asks the resumed Claude to go on', async () => {
+    const { second, claudePid, autoResume } = await unshownSteeredFrames((first, steered) => [noneQueued('X done', first), started(steered)])
+    process.kill(claudePid, 'SIGKILL')
+    second.queries[0]!.fail(new Error('Claude Code exited'))
+    await until(() => second.supervisor.snapshots().length === 0)
+    const turn = autoResume()
+    await Promise.race([until(() => second.queries.length === 2 && second.queries[1]!.sent.length === 1, 3_000).catch(() => undefined), turn])
+    if (second.queries.length === 2) second.queries[1]!.push(init)
+    await sleep(150)
+    const sent = second.queries.slice(1).flatMap(query => query.sent.map(textOf))
+    if (second.queries[1]?.sent[0] !== undefined) second.queries[1].push(result('ok', second.queries[1].sent[0].uuid!))
+    await turn.catch(() => [])
+    expect(sent).toHaveLength(1)
+    expect(sent[0]).toContain(AUTO_TEXT)
+    expect(sent[0]).not.toMatch(/deploy X|and also Z/)
   })
 
   it('L6: the Host starts its auto-resume turn before the adoption pass; no follow-up is queued, no turn closes empty, and the label never reaches Claude', async () => {
