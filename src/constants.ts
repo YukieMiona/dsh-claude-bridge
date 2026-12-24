@@ -77,6 +77,8 @@ export const CLAUDE_SCHEDULED_SEND_PATH = '/plugins/dsh-claude/scheduled-send'
 export const CLAUDE_HISTORY_PATH = '/plugins/dsh-claude/history'
 /** Ask for a recap of a session the owner comes back to (away-summary-routes.ts). */
 export const CLAUDE_RECAP_PATH = '/plugins/dsh-claude/recap'
+/** The person began to write in a session: start its Claude (warm-start-routes.ts). */
+export const CLAUDE_WARM_PATH = '/plugins/dsh-claude/warm'
 /** How long a session must go unattended before a return earns a recap: the
  *  Claude Code CLI's own 5 minutes. Shared by the page and the route. */
 export const AWAY_RECAP_MIN_MS = 300_000

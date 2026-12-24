@@ -2769,6 +2769,83 @@ describe('Claude supervisor', () => {
     await runtime.dispose()
   })
 
+  describe('warm: Claude starts while the message is being written', () => {
+    /** Every process of `transport` stays in its start until `ready()`. */
+    function slowStart() {
+      const transport = factory()
+      let ready: () => void = () => undefined
+      const gate = new Promise<void>(resolve => { ready = resolve })
+      const create: ClaudeQueryFactory = args => {
+        const query = transport.create(args)
+        const fake = transport.queries.at(-1)!
+        const initialization = fake.initializationResult.getMockImplementation()!
+        fake.initializationResult.mockImplementation(async () => { await gate; return initialization() })
+        return query
+      }
+      return { create, queries: transport.queries, ready: () => { ready() } }
+    }
+    const finish = async (query: FakeQuery, output: AsyncIterable<ClaudeTurnStreamEvent>, id: string) => {
+      query.push(init(`${id}-claude-session`))
+      query.push(result(id, `${id}-claude-session`))
+      await collect(output)
+    }
+
+    it('gives its process to the turn', async () => {
+      const { create, queries, ready } = slowStart()
+      const runtime = supervisor(create)
+      const { agent } = fakeAgent('one')
+      expect(await runtime.warm(agent, 'opus', 'high')).toBe(true)
+      expect(await runtime.warm(agent, 'opus', 'high')).toBe(false)
+      const turn = runtime.runTurn({ agent, prompt: 'hello', model: 'opus', thinkingMode: 'high' })
+      ready()
+      await finish(queries[0]!, await turn, 'one')
+      expect(queries).toHaveLength(1)
+      expect(queries[0]!.options).toMatchObject({ model: 'opus', effort: 'high' })
+      await runtime.dispose()
+    })
+
+    it('does not hold up another session', async () => {
+      const { create, queries } = slowStart()
+      const runtime = supervisor(create)
+      await runtime.warm(fakeAgent('one').agent, 'opus')
+      const catalog = runtime.warm(fakeAgent('two').agent, 'opus')
+      expect(await catalog).toBe(true)
+      expect(queries).toHaveLength(2)
+      await runtime.dispose()
+    })
+
+    it('ends no other process to get a slot', async () => {
+      const transport = factory()
+      const runtime = supervisor(transport.create, 1)
+      const output = await runtime.runTurn({ agent: fakeAgent('one').agent, prompt: 'one' })
+      await finish(transport.queries[0]!, output, 'one')
+      expect(await runtime.warm(fakeAgent('two').agent, 'opus')).toBe(false)
+      expect(runtime.snapshots()).toEqual([expect.objectContaining({ sessionId: 'one', state: 'idle' })])
+      await runtime.dispose()
+    })
+
+    it('gives its slot to the turn of another session once it is ready', async () => {
+      const { create, queries, ready } = slowStart()
+      const runtime = supervisor(create, 1)
+      await runtime.warm(fakeAgent('one').agent, 'opus')
+      const turn = runtime.runTurn({ agent: fakeAgent('two').agent, prompt: 'two' })
+      await new Promise(resolve => { setTimeout(resolve, 20) })
+      expect(queries).toHaveLength(1)
+      ready()
+      await finish(queries[1] ?? await vi.waitFor(() => { expect(queries).toHaveLength(2); return queries[1]! }), await turn, 'two')
+      expect(runtime.snapshots().map(entry => entry.sessionId)).toEqual(['two'])
+      await runtime.dispose()
+    })
+
+    it('ends a process whose message never came', async () => {
+      const transport = factory()
+      const runtime = supervisor(transport.create, 4, 20)
+      await runtime.warm(fakeAgent('one').agent, 'opus')
+      await vi.waitFor(() => { expect(runtime.snapshots()).toEqual([]) })
+      await runtime.dispose()
+    })
+  })
+
   it('reclaims excess idle entries when the configured process cap changes', async () => {
     const transport = factory()
     const runtime = supervisor(transport.create, 3)
