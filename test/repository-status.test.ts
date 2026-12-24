@@ -430,8 +430,13 @@ describe('in-progress operations', () => {
       { stdout: '/repo\n/repo/.git\n/repo/.git\n' },
       { stdout: '# branch.head main\nu UU N... 100644 100644 100644 100644 1 2 3 z.txt\n' },
       { stdout: '1 .M N... 100644 100644 100644 1 2 ../a.txt\n', lossy: true },
+      // Answers for the rest of an inspection: without them, one that goes on fails too.
+      { stdout: '', exitCode: 1 },
+      { stdout: '', exitCode: 1 },
+      { stdout: '', exitCode: 1 },
     ])
     expect(await new RepositoryStatusService(fake, 60_000).inspect('/repo/folder')).toEqual({ status: 'unavailable', cwd: '/repo/folder' })
+    expect(fake.spawn).toHaveBeenCalledTimes(3)
   })
 })
 
