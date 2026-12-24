@@ -33,7 +33,7 @@ export function ClaudeActivityTail(props: ClaudeActivityTailProps) {
   )
 }
 
-function UndrawnProse({ turn, drawn, useClaudeProjection, t }: Pick<ClaudeActivityTailProps, 'useClaudeProjection' | 't'> & { turn: number; drawn: string }) {
+function UndrawnProse({ turn, drawn, useClaudeProjection, t }: Pick<ClaudeActivityTailProps, 'useClaudeProjection' | 't'> & { turn: number; drawn: readonly string[] }) {
   // The rows keep their identity while other turns stream, so the match runs
   // only when this turn's prose changes.
   const rows = useClaudeProjection(

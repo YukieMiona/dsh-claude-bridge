@@ -1,9 +1,7 @@
-import type { ConversationMatch } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type { TurnEndReason } from '@deepseek-ai/dsh-session/types'
 import { REDACTED, TRUNCATED, type ClaudeActivityEvent } from '../events.ts'
 
-/** A stored prose row that DSH draws from its own log (native renderer). */
-export type NativeProseRow = ClaudeActivityEvent & { readonly text: string }
+export type ProseRow = ClaudeActivityEvent & { readonly text: string }
 
 /** Whether DSH closed a turn before it had drawn all of it: a restart found
  *  the turn open in the log, or its agent was disposed. Before any other end
@@ -13,80 +11,79 @@ export function turnCutShort(reason: TurnEndReason | undefined): boolean {
   return reason?.kind === 'interrupted' || (reason?.kind === 'aborted' && reason.reason?.kind === 'disposed')
 }
 
-/** The Claude prose DSH drew in a turn, without white space, from the turn's
- *  Claude messages. */
-export function drawnProse(matches: readonly Pick<ConversationMatch, 'event'>[]): string {
-  return withoutSpace(matches
-    .flatMap(({ event }) => event.type === 'assistant/message' ? event.data.message.content : [])
-    .map(block => block.type === 'text' ? block.text : '')
-    .join(''))
-}
-
 /** The prose rows of a cut turn, in Claude's order. A Claude that outlived the
  *  restart goes on in the next turn. When only the end of its last message was
  *  still to come, that turn gets the whole message again and shows it, so the
  *  row is left out here. */
-export function cutTurnProse(activities: readonly ClaudeActivityEvent[], turn: number): readonly NativeProseRow[] {
-  const rows = nativeProse(activities, turn)
-  const next = nativeProse(activities, turn + 1)[0]
+export function cutTurnProse(activities: readonly ClaudeActivityEvent[], turn: number): readonly ProseRow[] {
+  const rows = proseRows(activities, turn).filter(row => row.renderer === 'native')
+  const next = proseRows(activities, turn + 1)[0]
   return next !== undefined && next.text === rows.at(-1)?.text ? rows.slice(0, -1) : rows
 }
 
-function nativeProse(activities: readonly ClaudeActivityEvent[], turn: number): NativeProseRow[] {
+function proseRows(activities: readonly ClaudeActivityEvent[], turn: number): ProseRow[] {
   return activities
-    .filter((activity): activity is NativeProseRow => activity.turn === turn
+    .filter((activity): activity is ProseRow => activity.turn === turn
       && activity.kind === 'text'
-      && activity.renderer === 'native'
       && activity.parentToolUseId === undefined
       && activity.text !== undefined
       && activity.text.trim() !== '')
     .sort((left, right) => left.step - right.step || left.ordinal - right.ordinal)
 }
 
-/** The rows of a cut turn that DSH did not draw. DSH draws in order, so they
- *  are the ones after the last row found in `drawn`. Each search starts where
- *  the row before it ended. */
-export function undrawnProse(rows: readonly NativeProseRow[], drawn: string): readonly NativeProseRow[] {
-  let from = 0
+/** The rows of a cut turn that DSH did not draw: the ones after the last row it
+ *  drew in full. The log can hold the prose of one step in another order than
+ *  Claude wrote it, so a row takes its text from any drawn block, and each part
+ *  of a block counts once. In doubt a row counts as not drawn. */
+export function undrawnProse(rows: readonly ProseRow[], drawn: readonly string[]): readonly ProseRow[] {
+  const free = drawn.map(withoutSpace)
   let shown = 0
   for (const [index, row] of rows.entries()) {
-    const pieces = rawPieces(row.text)
-    if (endsInside(pieces[0]!, drawn, from)) break
-    const end = endOf(pieces, drawn, from)
-    if (end === undefined) continue
-    from = end
-    shown = index + 1
+    if (takeRow(row.text, free)) shown = index + 1
   }
   return rows.slice(shown)
 }
 
-/** What a stored row keeps of Claude's own text: the parts around its masked
- *  values, up to where the row was cut. DSH logs the text as Claude wrote it. */
-function rawPieces(stored: string): readonly string[] {
-  const kept = stored.endsWith(TRUNCATED) ? stored.slice(0, -TRUNCATED.length) : stored
-  return kept.split(REDACTED).map(withoutSpace)
-}
-
-/** Whether the drawn text stops at `from` or within the row that starts there:
- *  then DSH drew no later row. */
-function endsInside(start: string, drawn: string, from: number): boolean {
-  const left = drawn.length - from
-  return left === 0 || (left < start.length && start.startsWith(drawn.slice(from)))
-}
-
-/** The end of `pieces` in `drawn`, each after the one before it. */
-function endOf(pieces: readonly string[], drawn: string, from: number): number | undefined {
-  let end = from
-  for (const piece of pieces) {
-    const at = drawn.indexOf(piece, end)
-    if (at === -1) return undefined
-    end = at + piece.length
+/** Take a stored row from the free text of the blocks. Returns whether all of
+ *  it was there. A row that is there in part is the one DSH stopped in: what it
+ *  took stays taken, so no later row is found in it. */
+function takeRow(stored: string, free: string[]): boolean {
+  const cut = stored.endsWith(TRUNCATED)
+  const pieces = (cut ? stored.slice(0, -TRUNCATED.length) : stored).split(REDACTED).map(withoutSpace)
+  // Nothing tells which block starts with a value that is masked.
+  if (pieces[0] === '') return false
+  let at = -1
+  for (const [index, piece] of pieces.entries()) {
+    // The log has the value that is masked here: the row goes on behind it.
+    if (index > 0) free[at] = behindValue(free[at]!, piece)
+    let rest = piece
+    while (rest !== '') {
+      if (at === -1 || free[at] === '') at = blockFor(rest, free)
+      if (at === -1) return false
+      const block = free[at]!
+      free[at] = block.slice(rest.length)
+      rest = rest.slice(block.length)
+    }
   }
-  return end
+  // The stored row ends early, so what is left of the block is still its text.
+  if (cut || pieces.at(-1) === '') free[at] = ''
+  return true
 }
 
-/** Thinking splits one stored row into two drawn blocks, and one block can hold
- *  two rows, so the white space between them tells nothing. */
+/** The block a row goes on in. One block can hold two rows, and thinking splits
+ *  one row into two blocks. */
+function blockFor(rest: string, free: readonly string[]): number {
+  const whole = free.findIndex(block => block.startsWith(rest))
+  return whole !== -1 ? whole : free.findIndex(block => block !== '' && rest.startsWith(block))
+}
+
+/** A block from `piece` on, or from where the block ends inside `piece`. */
+function behindValue(block: string, piece: string): string {
+  let from = block.indexOf(piece)
+  if (from === -1) for (from = 0; !piece.startsWith(block.slice(from));) from += 1
+  return block.slice(from)
+}
+
 function withoutSpace(text: string): string {
   return text.replace(/\s+/gu, '')
 }

@@ -1,10 +1,10 @@
 import type { ChatConversationViewNode } from '@deepseek-ai/dsh-client-ui-chat/client'
-import type { ConversationNodeDefinition } from '@deepseek-ai/dsh-client-ui-conversation/client'
+import type { ConversationMatch, ConversationNodeDefinition } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type { TurnTailOwnerProps } from '@deepseek-ai/dsh-client-ui-chat/client'
 import { isWorkflowAgentParent, type ClaudeActivityEvent, type ClaudeActivityPhase, type ClaudeTaskInfo, type ClaudeTaskStatus, type ClaudeUsage, type ClaudeWorkflowProgress } from '../events.ts'
 import { API_RETRY_TITLE, CALL_RECORD_TYPE, PROSE_MARK, PROSE_RECORD_TYPE, RECAP_RECORD_TYPE, TASK_TOOL_NAMES, isClaudeProvider } from '../constants.ts'
 import { isProjectedTaskActivity } from './task-projection.ts'
-import { drawnProse, turnCutShort } from './undrawn-prose.ts'
+import { turnCutShort } from './undrawn-prose.ts'
 
 export interface ClaudeSubcall {
   toolUseId: string
@@ -78,10 +78,11 @@ export type ClaudeTranscriptItem =
 
 export interface ClaudeTurnMarker {
   readonly turn: number
-  /** Only on a turn DSH cut short: the Claude prose it drew (undrawn-prose.ts). */
-  readonly drawn?: string
-  /** The log holds no Claude message for this cut turn. Prose the sidecar has
-   *  for it still shows; nothing else marks the turn as Claude's. */
+  /** Only on a turn DSH cut short: the blocks of Claude prose the page draws
+   *  for it (undrawn-prose.ts). */
+  readonly drawn?: readonly string[]
+  /** The page has no Claude message, or not the start, of this cut turn. Prose
+   *  the sidecar has for it still shows; the rest of the turn's foot does not. */
   readonly proseOnly?: true
 }
 
@@ -1153,6 +1154,17 @@ export const claudeRecapDefinition: ConversationNodeDefinition<ClaudeRecapData &
   },
 }
 
+/** The blocks of Claude prose the page draws for a turn. A marked row whose
+ *  record draws it is no second one, and a live page does not have it yet. */
+export function drawnBlocks(matches: readonly Pick<ConversationMatch, 'event'>[]): string[] {
+  return matches.flatMap(({ event }) => {
+    const prose = proseOf(event)
+    if (prose !== undefined) return prose.hidden || prose.block.kind !== 'text' ? [] : [prose.block.text]
+    if (event.type !== 'assistant/message') return []
+    return event.data.message.content.flatMap(block => block.type === 'text' ? [block.text] : [])
+  })
+}
+
 /** Publish a marker for turns containing standard assistant output from the
  *  Claude adapter, and for every turn DSH cut short. */
 export const claudeTurnDefinition: ConversationNodeDefinition<ClaudeTurnProjectionState> = {
@@ -1160,6 +1172,7 @@ export const claudeTurnDefinition: ConversationNodeDefinition<ClaudeTurnProjecti
   match(event) {
     if (event.type === 'turn/start') return { id: String(event.data.turn), role: 'start' }
     if (event.type === 'turn/end') return { id: String(event.data.turn), role: 'update' }
+    if ((event.type as string) === PROSE_RECORD_TYPE) return { id: String((event.data as unknown as { turn: number }).turn), role: 'update' }
     if (event.type !== 'assistant/message' || !isClaudeProvider(event.data.message.source.provider)) return null
     return { id: String(event.data.turn), role: 'update' }
   },
@@ -1170,18 +1183,26 @@ export const claudeTurnDefinition: ConversationNodeDefinition<ClaudeTurnProjecti
   update(context, match) {
     const { state } = context
     if (match.event.type === 'turn/end') return turnCutShort(match.event.data.reason) ? { ...state, cutShort: true } : state
-    if (match.event.type !== 'assistant/message') throw new Error('Claude turn marker update requires assistant/message or turn/end')
-    return state.claude ? state : { ...state, claude: true }
+    return state.claude || match.event.type !== 'assistant/message' ? state : { ...state, claude: true }
   },
   buildLocationData(context, scope) {
     const { state } = context
-    if (scope !== 'turn' || state === undefined || (!state.claude && !state.cutShort)) return null
-    const value: ClaudeTurnMarker = {
-      turn: state.turn,
-      ...(state.cutShort ? { drawn: drawnProse(context.matches) } : {}),
-      ...(state.claude ? {} : { proseOnly: true }),
+    if (scope !== 'turn') return null
+    const publish = (value: ClaudeTurnMarker) => ({ kind: 'turn' as const, turn: value.turn, key: 'claudeCode' as const, value })
+    if (state === undefined) {
+      // The loaded page starts inside the turn. With no drawn prose on it,
+      // nothing tells which rows the older page draws.
+      const end = context.matches.at(-1)?.event
+      if (end?.type !== 'turn/end' || !turnCutShort(end.data.reason)) return null
+      const drawn = drawnBlocks(context.matches)
+      return drawn.length === 0 ? null : publish({ turn: end.data.turn, drawn, proseOnly: true })
     }
-    return { kind: 'turn', turn: state.turn, key: 'claudeCode', value }
+    if (!state.claude && !state.cutShort) return null
+    return publish({
+      turn: state.turn,
+      ...(state.cutShort ? { drawn: drawnBlocks(context.matches) } : {}),
+      ...(state.claude ? {} : { proseOnly: true }),
+    })
   },
 }
 
