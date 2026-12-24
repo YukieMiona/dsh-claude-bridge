@@ -880,6 +880,8 @@ describe('Claude supervisor', () => {
       query.push(result('two'))
       await collect(second)
       await nextMillisecond()
+      // One question at a time: one for the new model waits for this answer.
+      expect(query.getContextUsage).toHaveBeenCalledTimes(1)
       fail(new Error('no answer'))
       await vi.waitFor(async () => expect(await published(runtime)).toBe(tokens))
       expect(query.getContextUsage).toHaveBeenCalledTimes(2)
