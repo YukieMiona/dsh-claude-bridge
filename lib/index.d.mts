@@ -137,7 +137,11 @@ type ClaudeActivityKind = 'text' |
 /** Context compaction boundary; the transcript draws it as a divider. */
 'compaction' | 'thinking' | 'tool-call' | 'tool-result' | 'permission' | 'question' | 'subagent' | 'usage' | 'warning' | 'error';
 type ClaudeActivityPhase = 'started' | 'updated' | 'completed' | 'denied' | 'failed';
+declare const HANDOFF_FIELDS: readonly ["hostLeadMs", "admissionMs", "prepareMs", "readMs", "suggestionMs", "snapshotMs", "statusMs", "composeMs", "submitMs", "historyVerifyMs", "sdkWriteMs", "keeperWriteMs", "firstFrameMs", "firstBlockMs", "firstTextMs", "initialReadMs", "legacyImportMs", "initialPermissionMs", "processEnvMs", "queryCreateMs", "initSentMs", "initRoundTripMs", "initWaitMs", "initReadyMs", "permissionReadMs", "permissionResolveMs", "permissionSwitchMs", "stateQueueMs", "stateCheckMs", "historyReadMs", "historyHashMs", "historyRotateMs", "headPublishMs", "suggestionVerifyMs", "suggestionPublishMs", "loopLagMaxMs", "loopLagAtMs"];
+type HandoffTiming = Partial<Record<typeof HANDOFF_FIELDS[number], number>>;
 interface ClaudeUsage {
+  /** One sample on the existing final usage activity of an ordinary turn. */
+  handoff?: HandoffTiming;
   inputTokens?: number;
   outputTokens?: number;
   cacheReadTokens?: number;
@@ -411,6 +415,8 @@ type ClaudeSidecarNotification = ClaudeSidecarDelta & {
 interface ClaudeSidecarRepositoryOptions {
   readonly root?: string;
   readonly legacyRoot?: string;
+  /** How long a write waits while another Host holds the session lock. */
+  readonly lockTimeoutMs?: number;
 }
 declare class ClaudeSidecarRepository {
   #private;
@@ -433,6 +439,12 @@ declare class ClaudeSidecarRepository {
   }): void;
   /** Persist any pending streaming transcript now (segment close, turn end). */
   flushTranscriptText(sessionId: string): Promise<void>;
+  /** Settles when every row handed over so far is on disk or was refused. */
+  drain(): Promise<void>;
+  /** Write no more. A write that waits for its turn or for another Host's
+   *  lock is refused, like every later one, and the one on its way to disk
+   *  ends first. Whoever writes these files next then meets none of them. */
+  close(): Promise<void>;
   /** How many notifications this session has published. */
   sequence(sessionId: string): number;
   /** Restate where the stream stands without changing anything.
@@ -449,13 +461,13 @@ declare class ClaudeSidecarRepository {
     turn: number;
     step: number;
     ordinal: number;
-  }): Promise<ClaudeSidecarProjection>;
+  }, timing?: HandoffTiming): Promise<ClaudeSidecarProjection>;
   /** Record the mode the selector picked. No delta: the projection carries
    *  it as metadata, which the carrier refreshes on its own cadence. */
   writePermissionMode(sessionId: string, mode: ClaudePermissionMode): Promise<ClaudeSidecarProjection>;
   /** Offer (or, with undefined, withdraw) the next-prompt suggestion. A write
    *  that changes nothing is skipped, so clearing at every turn start is free. */
-  writePromptSuggestion(sessionId: string, value: string | undefined): Promise<ClaudeSidecarProjection>;
+  writePromptSuggestion(sessionId: string, value: string | undefined, timing?: HandoffTiming): Promise<ClaudeSidecarProjection>;
   writeTasks(sessionId: string, value: readonly ClaudeTaskInfo[]): Promise<ClaudeSidecarProjection>;
   /** Land one planned rewind: hidden ranges, surviving anchors, and the fork
    *  target the next Claude spawn consumes.
@@ -564,7 +576,7 @@ declare class ClaudeHostJobs {
 //#endregion
 //#region src/supervisor.d.ts
 /** What {@link ClaudeSupervisor.deliverSteering} did with one steered message. */
-type ClaudeSteeringOutcome = 'delivered' | 'unavailable';
+type ClaudeSteeringOutcome = 'delivered' | 'unavailable' | 'next-turn';
 /** The steering entry point this package publishes on the Cordis service named
  *  by `CLAUDE_STEERING_SERVICE`. */
 interface ClaudeSteeringService {
@@ -802,8 +814,10 @@ declare class ClaudeSupervisor {
    *  it (DSH ended it on an error while Claude worked on) stops writing rows
    *  there; Claude itself goes on. */
   dshTurnEnded(sessionId: string, turn: number): void;
-  /** Whether a Claude turn is still running for the session, steerable or not. */
-  hasRunningTurn(sessionId: string): boolean;
+  /** Whether `runTurn` would refuse a new turn now: a Claude turn runs,
+   *  steerable or not. A stop on its way is no such case, because `runTurn`
+   *  waits for it. */
+  isBusy(sessionId: string): boolean;
   canSteer(sessionId: string): boolean;
   /** Start the schedules an earlier run saved.
    *
@@ -834,7 +848,9 @@ declare class ClaudeSupervisor {
    *  keep its message for a later turn rather than drop it. */
   deliverSteering(sessionId: string, prompt: SDKUserMessage['message']['content'],
   /** The DSH messages this prompt carries, so a later step does not send them again. */
-  messageIds?: readonly string[]): ClaudeSteeringOutcome;
+  messageIds?: readonly string[],
+  /** Whether the prompt holds only DSH notices (a subagent finished). */
+  notice?: boolean): ClaudeSteeringOutcome;
   /** Whether the Claude this session runs now has the DSH message
    *  `messageId` (steered into a turn, or sent as a turn's prompt), or must
    *  never get it (the label of a scheduled follow-up whose turn ran). */
@@ -842,9 +858,10 @@ declare class ClaudeSupervisor {
   /** Native steps: the Host started the next step of `agent`'s running
    *  turn. Moves the turn's cursor to that step and lets the pump go on.
    *  Returns false when no native-step turn is running for the agent. */
-  continueTurn(agent: Agent): boolean;
-  /** Native steps: Claude's result for one proxied call of `sessionId`. */
-  proxyResult(sessionId: string, toolUseId: string, signal: AbortSignal): Promise<ProxyResult>;
+  continueTurn(agent: Agent, signal?: AbortSignal): boolean;
+  /** Only the adapter stream that received the calls can claim their answers. */
+  proxyResult(agent: Agent, events: AsyncIterable<ClaudeTurnStreamEvent>, toolUseId: string, signal: AbortSignal): Promise<ProxyResult>;
+  consumedStep(agent: Agent, events: AsyncIterable<ClaudeTurnStreamEvent>, callIds: readonly string[]): void;
   runTurn(request: ClaudeTurnRequest): Promise<AsyncIterable<ClaudeTurnStreamEvent>>;
   limitsChanged(): void;
   disposeSession(sessionId: string, reason?: string): Promise<void>;
