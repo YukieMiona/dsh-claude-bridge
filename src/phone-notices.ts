@@ -1,8 +1,9 @@
 /**
  * Phone notices: when a Claude turn ends, or a session asks for a permission
  * or an answer, one JSON notice goes to the person's webhook (ntfy, Home
- * Assistant) after a wait, so it arrives with no DSH page open. A new message
- * or an answer inside the wait drops it. Off until an address is saved.
+ * Assistant) after a wait, so it arrives with no DSH page open. An answer
+ * inside the wait drops the notice of an ask, and a new message drops the
+ * notice of a turn. Off until an address is saved.
  *
  * The webhook half of dsh-oh-my-claude `src/adapter/notify.ts` and
  * `src/notify-store.ts` (MIT, lcestou), without Web Push.
@@ -112,6 +113,7 @@ function parseConfig(text: string): PhoneNoticeConfig | undefined {
  *  a deleted address is off at once. */
 export class PhoneNoticeStore {
   readonly #file: string
+  #changes: Promise<unknown> = Promise.resolve()
 
   constructor(file: string) {
     this.#file = file
@@ -125,6 +127,26 @@ export class PhoneNoticeStore {
     }
   }
 
+  /** @param edit - the new state for the saved one; undefined leaves the file alone. */
+  change(edit: (saved: PhoneNoticeConfig | undefined) => PhoneNoticeConfig | undefined): Promise<PhoneNoticeConfig | undefined> {
+    return this.#inTurn(async () => {
+      const next = edit(await this.read())
+      if (next !== undefined) await this.write(next)
+      return next
+    })
+  }
+
+  clear(): Promise<void> {
+    return this.#inTurn(() => rm(this.#file, { force: true }))
+  }
+
+  /** Changes run one after another: each starts from what the one before left. */
+  #inTurn<T>(work: () => Promise<T>): Promise<T> {
+    const done = this.#changes.then(work)
+    this.#changes = done.catch(() => undefined)
+    return done
+  }
+
   async write(config: PhoneNoticeConfig): Promise<void> {
     await mkdir(dirname(this.#file), { recursive: true })
     const temporary = `${this.#file}.${randomUUID()}.tmp`
@@ -134,10 +156,6 @@ export class PhoneNoticeStore {
     } finally {
       await rm(temporary, { force: true })
     }
-  }
-
-  async remove(): Promise<void> {
-    await rm(this.#file, { force: true })
   }
 }
 
@@ -192,54 +210,93 @@ export async function sendPhoneNotice(
 }
 
 interface Waiting {
+  readonly notice: PhoneNotice
+  readonly at: number
+}
+
+/** The notices of one session that nobody saw yet, oldest first. Only the
+ *  newest has a timer; when it is dropped, the one before it is next. */
+interface SessionNotices {
+  readonly waiting: Waiting[]
   timer?: ReturnType<typeof setTimeout>
 }
 
-/** Holds at most one waiting notice for each session. Waiting notices live in
- *  memory only, so a Host restart drops them. */
+/** Sends at most one notice for each session at a time. Waiting notices live
+ *  in memory only, so a Host restart drops them. */
 export class PhoneNotifier {
   readonly #store: Pick<PhoneNoticeStore, 'read'>
   readonly #warn: (message: string) => void
-  readonly #waiting = new Map<string, Waiting>()
+  readonly #sessions = new Map<string, SessionNotices>()
 
   constructor(options: { store: Pick<PhoneNoticeStore, 'read'>; warn: (message: string) => void }) {
     this.#store = options.store
     this.#warn = options.warn
   }
 
-  /** Replace the session's waiting notice. The result drops this one only, so
-   *  a late answer to an earlier ask leaves a newer notice alone. */
+  /** The result drops this notice and leaves the others of the session. */
   schedule(notice: PhoneNotice): () => void {
     const { sessionId } = notice
-    this.cancel(sessionId)
-    const mine: Waiting = {}
-    this.#waiting.set(sessionId, mine)
-    const at = Date.now()
-    void this.#store.read().then(config => {
-      if (config === undefined || this.#waiting.get(sessionId) !== mine) return
-      mine.timer = setTimeout(() => { void this.#send(notice, mine, at) }, config.delayMs)
-      mine.timer.unref?.()
-    })
-    return () => {
-      if (this.#waiting.get(sessionId) === mine) this.cancel(sessionId)
-    }
+    const mine: Waiting = { notice, at: Date.now() }
+    const session = this.#sessions.get(sessionId) ?? { waiting: [] }
+    this.#sessions.set(sessionId, session)
+    session.waiting.push(mine)
+    this.#arm(sessionId, session)
+    return () => { this.#drop(sessionId, waiting => waiting === mine) }
+  }
+
+  /** The person wrote in the session: they know that its turn ended. A
+   *  permission or a question stays open until it is answered. */
+  dropEnded(sessionId: string): void {
+    this.#drop(sessionId, ({ notice }) => notice.event === 'finished' || notice.event === 'failed')
   }
 
   cancel(sessionId: string): void {
-    clearTimeout(this.#waiting.get(sessionId)?.timer)
-    this.#waiting.delete(sessionId)
+    clearTimeout(this.#sessions.get(sessionId)?.timer)
+    this.#sessions.delete(sessionId)
   }
 
   dispose(): void {
-    for (const sessionId of [...this.#waiting.keys()]) this.cancel(sessionId)
+    for (const sessionId of [...this.#sessions.keys()]) this.cancel(sessionId)
   }
 
-  async #send(notice: PhoneNotice, mine: Waiting, at: number): Promise<void> {
+  #drop(sessionId: string, which: (waiting: Waiting) => boolean): void {
+    const session = this.#sessions.get(sessionId)
+    if (session === undefined) return
+    const newest = session.waiting.at(-1)
+    session.waiting.splice(0, session.waiting.length, ...session.waiting.filter(waiting => !which(waiting)))
+    if (session.waiting.length === 0) this.cancel(sessionId)
+    else if (session.waiting.at(-1) !== newest) this.#arm(sessionId, session)
+  }
+
+  #isNext(sessionId: string, waiting: Waiting): boolean {
+    return this.#sessions.get(sessionId)?.waiting.at(-1) === waiting
+  }
+
+  #arm(sessionId: string, session: SessionNotices): void {
+    clearTimeout(session.timer)
+    const next = session.waiting.at(-1)
+    if (next === undefined) return
+    void this.#store.read().then(config => {
+      if (!this.#isNext(sessionId, next)) return
+      if (config === undefined) {
+        this.cancel(sessionId)
+        return
+      }
+      clearTimeout(session.timer)
+      session.timer = setTimeout(() => { void this.#send(next) }, Math.max(0, next.at + config.delayMs - Date.now()))
+      session.timer.unref?.()
+    })
+  }
+
+  async #send(next: Waiting): Promise<void> {
+    const { sessionId } = next.notice
     // Read again: the address can be deleted or changed during the wait.
     const config = await this.#store.read()
-    if (config === undefined || this.#waiting.get(notice.sessionId) !== mine) return
-    this.#waiting.delete(notice.sessionId)
-    const result = await sendPhoneNotice(config, notice, at)
+    if (!this.#isNext(sessionId, next)) return
+    // One notice brings the person back: the older ones of the session go with it.
+    this.cancel(sessionId)
+    if (config === undefined) return
+    const result = await sendPhoneNotice(config, next.notice, next.at)
     if (!result.ok) this.#warn(`dsh-claude: phone notice not sent: ${result.detail}`)
   }
 }
@@ -299,7 +356,7 @@ export function mountPhoneNotices(
   // Every message of the person passes the inbox, a steered one too; the
   // latter leaves no `user/message` event under the plugin renderer.
   const stopMessages = ctx.on('agent/inbox/inserted', ({ agent, message }) => {
-    if (message.source?.kind === 'user') notifier.cancel(agent.id as string)
+    if (message.source?.kind === 'user') notifier.dropEnded(agent.id as string)
   })
 
   // Questions leave no session event, so watch the request on its way to the

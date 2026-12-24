@@ -47,8 +47,8 @@ function guarded(handler: (io: PluginRouteIo) => Promise<Reply>): (io: PluginRou
 
 /** `GET` reads the state, `POST {url, origin, language}` saves the webhook,
  *  `PATCH {delayMs}` or `PATCH {withTitle}` changes one choice, `DELETE`
- *  turns notices off. `POST
- *  <path>/test` sends one notice at once and answers what the receiver said. */
+ *  turns notices off. `POST <path>/test` sends one notice at once and answers
+ *  what the receiver said. */
 export function registerClaudePhoneNoticeRoutes(ctx: Context, store: PhoneNoticeStore): void {
   registerPluginRoute(ctx, {
     mode: 'unary',
@@ -57,36 +57,35 @@ export function registerClaudePhoneNoticeRoutes(ctx: Context, store: PhoneNotice
     methods: ['GET', 'POST', 'PATCH', 'DELETE'],
     budget: 'fast',
     handler: guarded(async io => {
+      if (io.method === 'GET') return { status: 200, value: statusOf(await store.read()) }
       if (io.method === 'DELETE') {
-        await store.remove()
+        await store.clear()
         return { status: 200, value: statusOf(undefined) }
       }
-      const saved = await store.read()
-      if (io.method === 'GET') return { status: 200, value: statusOf(saved) }
       const input = await readInput(io)
       if (input === undefined) return refused('invalid-request')
-      let next: PhoneNoticeConfig
+      let edit: (saved: PhoneNoticeConfig | undefined) => PhoneNoticeConfig | undefined
       if (io.method === 'PATCH') {
         const delayMs = phoneNoticeDelay(input.delayMs)
         const { withTitle } = input
-        if (saved === undefined) return refused('invalid-request')
-        if (typeof withTitle === 'boolean') next = { ...saved, withTitle }
-        else if (delayMs !== undefined) next = { ...saved, delayMs }
-        else return refused('invalid-request')
+        const choice = typeof withTitle === 'boolean' ? { withTitle } : delayMs !== undefined ? { delayMs } : undefined
+        if (choice === undefined) return refused('invalid-request')
+        edit = saved => saved && { ...saved, ...choice }
       } else {
         const address = webhookUrl(input.url)
         if ('error' in address) return refused(address.error)
         const origin = browserOrigin(input.origin)
         if (origin === undefined) return refused('invalid-request')
-        next = {
+        edit = saved => ({
           url: address.url,
           origin,
           language: input.language === 'zh' ? 'zh' : 'en',
           delayMs: saved?.delayMs ?? PHONE_NOTICE_DEFAULT_DELAY,
           withTitle: saved?.withTitle ?? false,
-        }
+        })
       }
-      await store.write(next)
+      const next = await store.change(edit)
+      if (next === undefined) return refused('invalid-request')
       return { status: 200, value: statusOf(next) }
     }),
   })

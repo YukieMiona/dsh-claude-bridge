@@ -67,8 +67,9 @@ function session(id: string, origin?: string) {
 }
 
 /** The plugin's listeners on a real cordis context, as the Host calls them. */
-function host(store: Pick<PhoneNoticeStore, 'read'>) {
+function host(store: Pick<PhoneNoticeStore, 'read'>, before: (ctx: Context) => void = () => {}) {
   const ctx = new Context()
+  before(ctx)
   const warnings: string[] = []
   const notifier = new PhoneNotifier({ store, warn: message => { warnings.push(message) } })
   cleanups.push(mountPhoneNotices(ctx, { notifier, ownsSession: id => id.startsWith('claude') }))
@@ -165,7 +166,7 @@ describe('phone notices', () => {
     expect(received[0]!.body).not.toContain(PRIVATE[2])
   })
 
-  it('drops the notice when an answer or a new message comes inside the wait', async () => {
+  it('drops the notice when an answer, or a new message after a turn, comes inside the wait', async () => {
     vi.useFakeTimers()
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null))
     const { ctx, emit, end, ask } = host({ read: async () => config({ delayMs: 60_000 }) })
@@ -197,6 +198,47 @@ describe('phone notices', () => {
     await vi.advanceTimersByTimeAsync(1)
     expect(fetchSpy).toHaveBeenCalledTimes(1)
     expect(String(fetchSpy.mock.calls[0]![1]!.body)).toContain('"tool":"Edit"')
+  })
+
+  it('goes back to the ask before, when the newer one is answered first', async () => {
+    vi.useFakeTimers()
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null))
+    const { ctx, emit } = host({ read: async () => config({ delayMs: 60_000 }) })
+    emit(session('claude-a'), 'approval/asked', { id: '1', toolName: 'Bash' })
+    await vi.advanceTimersByTimeAsync(20_000)
+    emit(session('claude-a'), 'approval/asked', { id: '2', toolName: 'Edit' })
+    await vi.advanceTimersByTimeAsync(20_000)
+    emit(session('claude-a'), 'approval/decided', { id: '2' })
+    // A message, for example one that was scheduled, answers no ask.
+    ;(ctx as unknown as { emit: (name: string, payload: unknown) => void })
+      .emit('agent/inbox/inserted', { agent: { id: 'claude-a' }, message: { source: { kind: 'user' } } })
+    await vi.advanceTimersByTimeAsync(19_999)
+    expect(fetchSpy).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(600_000)
+    expect(fetchSpy).toHaveBeenCalledTimes(1)
+    expect(String(fetchSpy.mock.calls[0]![1]!.body)).toContain('"tool":"Bash"')
+  })
+
+  it('sends nothing when the address is deleted during the wait', async () => {
+    vi.useFakeTimers()
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null))
+    let saved: PhoneNoticeConfig | undefined = config({ delayMs: 60_000 })
+    const { end } = host({ read: async () => saved })
+    end(session('claude-a'), 'completed')
+    await vi.advanceTimersByTimeAsync(30_000)
+    saved = undefined
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(fetchSpy).not.toHaveBeenCalled()
+  })
+
+  it('sees a question that a listener from before the plugin answers', async () => {
+    const store = new PhoneNoticeStore(join(dir, 'n.json'))
+    await store.write(config())
+    const { ask } = host(store, ctx => {
+      (ctx as unknown as { on: (name: string, listener: () => Promise<never>) => void }).on('user-questions/request', pending)
+    })
+    void ask(session('claude-a'), {}, pending)
+    await arrived(1)
   })
 
   it('sends nothing for a turn the person stopped', async () => {
@@ -309,6 +351,18 @@ describe('phone notice routes', () => {
     expect((await call('DELETE')).value).toEqual({ configured: false, delayMs: 60_000, withTitle: false })
     await expect(store.read()).resolves.toBeUndefined()
     expect(logged.join()).not.toContain(SECRET)
+  })
+
+  it('leaves a deleted address deleted when another choice changes at the same time', async () => {
+    const store = new PhoneNoticeStore(join(dir, 'n.json'))
+    const { call } = routes(store)
+    await store.write(config())
+    await Promise.all([call('PATCH', { delayMs: 0 }), call('DELETE')])
+    await expect(store.read()).resolves.toBeUndefined()
+    await store.write(config())
+    const [, late] = await Promise.all([call('DELETE'), call('PATCH', { delayMs: 0 })])
+    expect(late.status).toBe(400)
+    await expect(store.read()).resolves.toBeUndefined()
   })
 
   it('refuses another scheme, a long address and a password, without repeating them', async () => {
