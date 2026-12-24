@@ -11,6 +11,8 @@ export type NormalizedSdkMessage =
     /** Whether this CLI reports each prompt's lifecycle, and so names the
      *  prompt a result answers (`msg_lifecycle_v1`). */
     namesPrompts: boolean
+    /** The concrete model this turn runs on, when the CLI names it. */
+    model?: string
   }
   | {
     /** A prompt the CLI was given has finished, whatever its outcome. */
@@ -301,8 +303,16 @@ function normalizeSystem(message: Record<string, unknown>): NormalizedSdkMessage
     const sessionId = string(message.session_id)
     const cliVersion = string(message.claude_code_version)
     const cwd = string(message.cwd)
+    const model = string(message.model)
     return sessionId !== undefined && cliVersion !== undefined && cwd !== undefined
-      ? [{ kind: 'init', sessionId, cliVersion, cwd, namesPrompts: Array.isArray(message.capabilities) && message.capabilities.includes('msg_lifecycle_v1') }]
+      ? [{
+        kind: 'init',
+        sessionId,
+        cliVersion,
+        cwd,
+        namesPrompts: Array.isArray(message.capabilities) && message.capabilities.includes('msg_lifecycle_v1'),
+        ...(model === undefined ? {} : { model }),
+      }]
       : [{ kind: 'protocol-error', title: 'Malformed Claude initialization message', detail: message }]
   }
   if (subtype === 'status') {

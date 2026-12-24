@@ -78,6 +78,7 @@ import {
 // (before 0.2.1) must still load the plugin; its rows then draw themselves.
 import * as dshSession from '@deepseek-ai/dsh-session'
 import { createManagedClaudeSpawner, type ClaudeProcess } from './spawn.ts'
+import { readKeeperInfo } from './keeper-client.ts'
 import { detachedKeepers, endedKeeperRecords, hasAdoptRecord, keeperTrace, KeeperClaudeProcess, removeAdoptRecord, writeAdoptRecord, type KeeperAdoptRecord, type KeeperLaunch } from './keeper-spawn.ts'
 import { captureWorktreeTree } from './worktree-snapshot.ts'
 import { hostJobKind, hostJobProgress, type ClaudeHostJobs } from './host-jobs.ts'
@@ -492,6 +493,16 @@ interface SupervisorEntry {
   disposeReason?: string
   cwd: string
   model: string
+  /** Higher for a process that started later (#processRank). */
+  processRank: number
+  /** The concrete model the newest system/init named. */
+  reportedModel: string | undefined
+  /** The model whose context window this process has reported. */
+  windowLearnedFor: string | undefined
+  /** The window is asked for now. */
+  windowAsked: boolean
+  /** Another turn ended meanwhile. */
+  windowWantedAgain: boolean
   thinkingMode: ClaudeThinkingMode | undefined
   permissionMode: PermissionMode
   state: ClaudeSupervisorState
@@ -978,7 +989,8 @@ export class ClaudeSupervisor {
   readonly #processEnv: (model: string) => Promise<Record<string, string> | undefined>
   readonly #dshTools: (sessionId: string) => McpSdkServerConfigWithInstance | undefined
   readonly #dshToolCall: (sessionId: string) => DshToolCall | undefined
-  readonly #contextWindows = new Map<string, number>()
+  readonly #contextWindows = new Map<string, { readonly tokens: number; readonly processRank: number }>()
+  #startedProcesses = 0
   /** The last slash-command catalog read in each working folder, and the
    *  request in flight for a folder with no catalog yet. */
   readonly #commandCatalogs = new Map<string, readonly SlashCommand[]>()
@@ -1101,15 +1113,36 @@ export class ClaudeSupervisor {
   }
 
   /** Cache a window under both the selector id the caller asked for and the
-   *  concrete model the CLI reports, so either name resolves it later. */
-  #recordContextWindow(model: string, usage: SDKControlGetContextUsageResponse): void {
-    const contextWindow = usage.rawMaxTokens > 0 ? usage.rawMaxTokens : usage.maxTokens
-    if (contextWindow <= 0) return
-    this.#contextWindows.set(model, contextWindow)
-    this.#contextWindows.set(usage.model, contextWindow)
+   *  concrete model the CLI reports, so either name resolves it later.
+   *
+   *  A selector is an alias: a CLI update moves it to another model, and a
+   *  settings change gives the same model another window. A process reads both
+   *  once, when it starts, so the newest process holds the current answer and
+   *  an older one that is still running must not put its own back.
+   *
+   *  Returns false when the answer holds no window. */
+  #recordContextWindow(entry: SupervisorEntry, usage: SDKControlGetContextUsageResponse): boolean {
+    const tokens = usage.rawMaxTokens > 0 ? usage.rawMaxTokens : usage.maxTokens
+    if (!(tokens > 0)) return false
+    const { processRank } = entry
+    for (const name of [entry.model, usage.model]) {
+      const known = this.#contextWindows.get(name)
+      if (known === undefined || known.processRank <= processRank) this.#contextWindows.set(name, { tokens, processRank })
+    }
+    return true
   }
 
-  /** Learn a model's context window the first time a turn finishes on it.
+  /** Tells which of two processes started later. One that this Host starts
+   *  counts up. A kept one is from an earlier Host, so it ranks below all of
+   *  those whatever its clock said; two kept ones compare by their keeper's
+   *  start, and one without a readable start is the oldest. */
+  #processRank(attachKeeper: string | undefined): number {
+    if (attachKeeper === undefined) return ++this.#startedProcesses
+    return (readKeeperInfo(attachKeeper)?.startedAt ?? 0) - Number.MAX_SAFE_INTEGER
+  }
+
+  /** Learn the context window once for each Claude process and each model that
+   *  the process reports, when a turn finishes on it.
    *
    *  DSH hides its context meter entirely unless the route publishes a
    *  capacity, and these numbers move with Claude releases — so none are
@@ -1122,24 +1155,35 @@ export class ClaudeSupervisor {
    *  session once per entry. And nothing is lost by waiting: the meter needs a
    *  usage sample too, and no turn has reported one before the first turn ends.
    *
-   *  Best-effort — a failure leaves the window unknown (the meter stays hidden,
-   *  exactly as before) and the next completed turn tries again. */
+   *  Best-effort — a failure keeps what is known (with nothing known, the meter
+   *  stays hidden) and the next completed turn tries again. Not awaited by the
+   *  pump: the next turn's messages must not wait for the answer. A turn that
+   *  ends during a question has its own after the answer, if it still needs one. */
   async #learnContextWindow(entry: SupervisorEntry): Promise<void> {
-    if (this.#contextWindows.has(entry.model)) return
+    if (entry.windowAsked) {
+      entry.windowWantedAgain = true
+      return
+    }
+    const model = entry.reportedModel ?? entry.model
+    if (entry.windowLearnedFor === model) return
+    entry.windowAsked = true
+    entry.windowWantedAgain = false
     try {
       const usage = await withTimeout(
         entry.query.getContextUsage(),
         CLAUDE_METADATA_TIMEOUT_MS,
         'Claude context window probe',
       )
-      this.#recordContextWindow(entry.model, usage)
+      if (this.#recordContextWindow(entry, usage)) entry.windowLearnedFor = model
     } catch {
       // Intentionally silent: this is opportunistic chrome, never turn-critical.
     }
+    entry.windowAsked = false
+    if (entry.windowWantedAgain) await this.#learnContextWindow(entry)
   }
 
   contextWindow(model: string): number | undefined {
-    return this.#contextWindows.get(model)
+    return this.#contextWindows.get(model)?.tokens
   }
 
   /** Raw `/usage` payload, read over a session's existing process. Only the
@@ -2736,6 +2780,11 @@ export class ClaudeSupervisor {
       ownerAgent: agent,
       cwd,
       model,
+      processRank: this.#processRank(attachKeeper),
+      reportedModel: undefined,
+      windowLearnedFor: undefined,
+      windowAsked: false,
+      windowWantedAgain: false,
       thinkingMode,
       permissionMode,
       state: 'starting' as ClaudeSupervisorState,
@@ -2944,6 +2993,7 @@ export class ClaudeSupervisor {
       }
       entry.initialized = true
       entry.namesPrompts = message.namesPrompts
+      if (message.model !== undefined) entry.reportedModel = message.model
       entry.claudeSessionId = message.sessionId
       entry.state = entry.active === undefined ? 'idle' : 'running'
       // A CLI without prompt lifecycle frames sends system/init as each turn
@@ -4115,7 +4165,7 @@ export class ClaudeSupervisor {
     this.#armIdleTimer(entry)
     this.#notifyCapacityChange()
     this.#scheduleLimitReconciliation()
-    await this.#learnContextWindow(entry)
+    void this.#learnContextWindow(entry)
   }
 
   /** Tell every reader where this session's delta stream ended.
