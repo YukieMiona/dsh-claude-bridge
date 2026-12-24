@@ -11,12 +11,36 @@ export function turnCutShort(reason: TurnEndReason | undefined): boolean {
   return reason?.kind === 'interrupted' || (reason?.kind === 'aborted' && reason.reason?.kind === 'disposed')
 }
 
-/** The prose rows of a cut turn, in Claude's order. A Claude that outlived the
- *  restart goes on in the next turn. When only the end of its last message was
- *  still to come, that turn gets the whole message again and shows it, so the
- *  row is left out here. */
+/** Whether a turn ended before it was done: the person stopped it, DSH cut it
+ *  short, or it failed. DSH keeps such a turn's process open, but still closes
+ *  the group around each run of steps. */
+export function turnEndedEarly(reason: TurnEndReason | undefined): boolean {
+  return reason?.kind === 'aborted' || reason?.kind === 'interrupted' || reason?.kind === 'error'
+}
+
+export interface ClaudeEarlyEnd {
+  /** The steps DSH got a Claude message for: it draws their answer itself. */
+  readonly answered: readonly number[]
+  /** DSH cut the turn, so the next one can bring its last message again. */
+  readonly cut: boolean
+}
+
+/** The prose the plugin renderer had in the steps of an ended turn that have no
+ *  message, in Claude's order. Those steps would hold it inside a closed group. */
+export function endedTurnProse(activities: readonly ClaudeActivityEvent[], turn: number, end: ClaudeEarlyEnd): readonly ProseRow[] {
+  const rows = proseRows(activities, turn).filter(row => row.renderer !== 'native' && !end.answered.includes(row.step))
+  return end.cut ? withoutRepeated(rows, activities, turn) : rows
+}
+
+/** The prose rows of a cut turn that DSH was to draw, in Claude's order. */
 export function cutTurnProse(activities: readonly ClaudeActivityEvent[], turn: number): readonly ProseRow[] {
-  const rows = proseRows(activities, turn).filter(row => row.renderer === 'native')
+  return withoutRepeated(proseRows(activities, turn).filter(row => row.renderer === 'native'), activities, turn)
+}
+
+/** A Claude that outlived the restart goes on in the next turn. When only the
+ *  end of its last message was still to come, that turn gets the whole message
+ *  again and shows it, so the row is left out of the cut turn. */
+function withoutRepeated(rows: readonly ProseRow[], activities: readonly ClaudeActivityEvent[], turn: number): readonly ProseRow[] {
   const next = proseRows(activities, turn + 1)[0]
   return next !== undefined && next.text === rows.at(-1)?.text ? rows.slice(0, -1) : rows
 }

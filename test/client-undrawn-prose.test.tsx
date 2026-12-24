@@ -79,7 +79,7 @@ describe('Claude prose DSH had not drawn when a restart cut the turn', () => {
     expect(await prose(turnLog(1, [drew('Looking first.')], INTERRUPTED), [
       row(1, 'Looking first.'),
       row(2, 'A subagent wrote this.', { parentToolUseId: 'agent-1' }),
-      row(3, 'The plugin draws this.', { renderer: 'plugin' }),
+      row(1, 'The plugin draws this.', { ordinal: 1, renderer: 'plugin' }),
       row(4, ' \n'),
       row(5, 'Final answer.'),
     ])).toEqual(['Final answer.'])

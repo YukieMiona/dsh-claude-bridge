@@ -4,7 +4,7 @@ import type { TurnTailOwnerProps } from '@deepseek-ai/dsh-client-ui-chat/client'
 import { isWorkflowAgentParent, type ClaudeActivityEvent, type ClaudeActivityPhase, type ClaudeTaskInfo, type ClaudeTaskStatus, type ClaudeUsage, type ClaudeWorkflowProgress } from '../events.ts'
 import { API_RETRY_TITLE, CALL_RECORD_TYPE, PROSE_MARK, PROSE_RECORD_TYPE, RECAP_RECORD_TYPE, TASK_TOOL_NAMES, isClaudeProvider } from '../constants.ts'
 import { isProjectedTaskActivity } from './task-projection.ts'
-import { turnCutShort } from './undrawn-prose.ts'
+import { turnCutShort, turnEndedEarly, type ClaudeEarlyEnd } from './undrawn-prose.ts'
 
 export interface ClaudeSubcall {
   toolUseId: string
@@ -81,8 +81,11 @@ export interface ClaudeTurnMarker {
   /** Only on a turn DSH cut short: the blocks of Claude prose the page draws
    *  for it (undrawn-prose.ts). */
   readonly drawn?: readonly string[]
-  /** The page has no Claude message, or not the start, of this cut turn. Prose
-   *  the sidecar has for it still shows; the rest of the turn's foot does not. */
+  /** Only on a turn that ended early: the plugin renderer's prose that DSH got
+   *  no message for is drawn at its foot, not in the step's group. */
+  readonly early?: ClaudeEarlyEnd
+  /** The page has no Claude message, or not the start, of this turn. Prose the
+   *  sidecar has for it still shows; the rest of the turn's foot does not. */
   readonly proseOnly?: true
 }
 
@@ -101,7 +104,9 @@ export interface ClaudeCallMarker extends ClaudeActivityStepMarker {
 
 interface ClaudeTurnProjectionState {
   readonly turn: number
-  readonly claude: boolean
+  /** The steps with a Claude message. */
+  readonly answered: readonly number[]
+  readonly endedEarly: boolean
   readonly cutShort: boolean
 }
 
@@ -1167,7 +1172,7 @@ export function drawnBlocks(matches: readonly Pick<ConversationMatch, 'event'>[]
 }
 
 /** Publish a marker for turns containing standard assistant output from the
- *  Claude adapter, and for every turn DSH cut short. */
+ *  Claude adapter, and for every turn that ended early. */
 export const claudeTurnDefinition: ConversationNodeDefinition<ClaudeTurnProjectionState> = {
   kind: 'claudeCode',
   match(event) {
@@ -1179,30 +1184,37 @@ export const claudeTurnDefinition: ConversationNodeDefinition<ClaudeTurnProjecti
   },
   start(_context, match) {
     if (match.event.type !== 'turn/start') throw new Error('Claude turn marker requires turn/start')
-    return { turn: match.event.data.turn, claude: false, cutShort: false }
+    return { turn: match.event.data.turn, answered: [], endedEarly: false, cutShort: false }
   },
   update(context, match) {
     const { state } = context
-    if (match.event.type === 'turn/end') return turnCutShort(match.event.data.reason) ? { ...state, cutShort: true } : state
-    return state.claude || match.event.type !== 'assistant/message' ? state : { ...state, claude: true }
+    if (match.event.type === 'turn/end') {
+      const { reason } = match.event.data
+      return turnEndedEarly(reason) ? { ...state, endedEarly: true, cutShort: turnCutShort(reason) } : state
+    }
+    if (match.event.type !== 'assistant/message' || state.answered.includes(match.event.data.step)) return state
+    return { ...state, answered: [...state.answered, match.event.data.step] }
   },
   buildLocationData(context, scope) {
     const { state } = context
     if (scope !== 'turn') return null
     const publish = (value: ClaudeTurnMarker) => ({ kind: 'turn' as const, turn: value.turn, key: 'claudeCode' as const, value })
     if (state === undefined) {
-      // The loaded page starts inside the turn. With no drawn prose on it,
-      // nothing tells which rows the older page draws.
+      // The loaded page starts inside the turn.
       const end = context.matches.at(-1)?.event
-      if (end?.type !== 'turn/end' || !turnCutShort(end.data.reason)) return null
-      const drawn = drawnBlocks(context.matches)
-      return drawn.length === 0 ? null : publish({ turn: end.data.turn, drawn, proseOnly: true })
+      if (end?.type !== 'turn/end' || !turnEndedEarly(end.data.reason)) return null
+      const cut = turnCutShort(end.data.reason)
+      // With no drawn prose on it, nothing tells which rows the older page draws.
+      const drawn = cut ? drawnBlocks(context.matches) : []
+      const answered = context.matches.flatMap(({ event }) => event.type === 'assistant/message' ? [event.data.step] : [])
+      return publish({ turn: end.data.turn, early: { answered, cut }, proseOnly: true, ...(drawn.length === 0 ? {} : { drawn }) })
     }
-    if (!state.claude && !state.cutShort) return null
+    if (state.answered.length === 0 && !state.endedEarly) return null
     return publish({
       turn: state.turn,
       ...(state.cutShort ? { drawn: drawnBlocks(context.matches) } : {}),
-      ...(state.claude ? {} : { proseOnly: true }),
+      ...(state.endedEarly ? { early: { answered: state.answered, cut: state.cutShort } } : {}),
+      ...(state.answered.length > 0 ? {} : { proseOnly: true }),
     })
   },
 }

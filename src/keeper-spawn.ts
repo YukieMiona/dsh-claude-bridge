@@ -6,7 +6,7 @@ import { constants, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough, Writable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
-import { attachKeeper, keeperSocketPath, readKeeperInfo, writeKeeperSpec, type KeeperConnection } from './keeper-client.ts'
+import { attachKeeper, dropKeeperSpec, keeperSocketPath, readKeeperInfo, writeKeeperSpec, type KeeperConnection } from './keeper-client.ts'
 import type { KeeperSpec } from './keeper.ts'
 import type { ClaudeProcess } from './spawn.ts'
 
@@ -92,7 +92,6 @@ export function startKeeper(
   const dir = join(root, id)
   // Not recursive: the random id must be a new directory.
   mkdirSync(dir, { mode: 0o700 })
-  writeKeeperSpec(dir, { ...spec, orphanMs: launch.orphanMs ?? KEEPER_ORPHAN_MS })
   const node = launch.node ?? process.execPath
   const entry = launch.entry ?? defaultKeeperEntry()
   const scope = launch.scope ?? canUseSystemdScope()
@@ -104,6 +103,7 @@ export function startKeeper(
   const launchLog = openSync(join(dir, 'launch.log'), 'a', 0o600)
   let child: ChildProcess | undefined
   try {
+    writeKeeperSpec(dir, { ...spec, orphanMs: launch.orphanMs ?? KEEPER_ORPHAN_MS })
     child = spawnChild(argv[0]!, argv.slice(1), {
       cwd: dir,
       detached: true,
@@ -112,6 +112,9 @@ export function startKeeper(
     })
     child.on('error', error => { launch.log?.(`dsh-claude: keeper ${id} did not start: ${error.message}`) })
     child.unref()
+  } catch (error) {
+    dropKeeperSpec(dir)
+    throw error
   } finally {
     closeSync(launchLog)
   }
@@ -127,6 +130,7 @@ export function startKeeper(
     (error: unknown) => {
       // A keeper that starts late already runs Claude; nothing could reach it.
       stopUnattached(id, scope, child, launch.log)
+      dropKeeperSpec(dir)
       const tail = errorLine(join(dir, 'launch.log'))
       throw new Error(`${error instanceof Error ? error.message : String(error)}${tail === '' ? '' : `; launch: ${tail}`}`)
     },
