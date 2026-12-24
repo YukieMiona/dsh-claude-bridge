@@ -360,8 +360,8 @@ type HelperQuery = (params: {
 type HelperStart = (params: Parameters<HelperQuery>[0], running: (end: () => void) => void) => Query;
 /** One Claude process under the check. */
 interface RegionWatch {
-  /** The proxy the process started with. It can hold a password. */
-  readonly proxy: string | undefined;
+  /** For a process taken back after a restart: the proxy it started with. */
+  startedWith(proxy: string | undefined): void;
   /** Call when the process has ended. */
   release(): void;
   /** Whether the proxy changed since the process started. Claude Code then
@@ -371,6 +371,8 @@ interface RegionWatch {
 declare class RegionGate {
   #private;
   constructor(options: RegionGateOptions);
+  /** The proxy that a Claude started now uses. It can hold a password. */
+  proxy(): string | undefined;
   /** Returns when Claude may start or take a turn.
    *  @throws ClaudeRegionBlockedError when the switch is on and the region is
    *  unsupported, or could not be found out. */
@@ -380,11 +382,8 @@ declare class RegionGate {
   /** A Claude process runs until its watch is released. While one does, the region is asked again and again, and `stop` ends the process on
    *  an unsupported answer. No answer ends nothing: a short fault of the check
    *  must not end a turn. A process that no start asked about (a kept Claude
-   *  taken back after a restart) is asked about at once.
-   *  @param start - for such a process, the proxy it started with. */
-  watch(stop: (error: ClaudeRegionBlockedError) => void, start?: {
-    readonly proxy: string | undefined;
-  }): RegionWatch;
+   *  taken back after a restart) is asked about at once. */
+  watch(stop: (error: ClaudeRegionBlockedError) => void): RegionWatch;
   /** Call when the switch may have changed. Turned on with processes running,
    *  it asks at once. */
   refresh(): void;
@@ -837,7 +836,7 @@ declare class ClaudeSupervisor {
     runtime: Pick<SubprocessRuntime, 'spawn' | 'resolveExecutable'>;
     /** Asked before a turn sends anything; ends the processes on an
      *  unsupported region (region-gate.ts). */
-    regionGate?: Pick<RegionGate, 'ensure' | 'watch'>;
+    regionGate?: Pick<RegionGate, 'ensure' | 'proxy' | 'watch'>;
     approval: Pick<ApprovalService, 'request'>;
     userQuestions: Pick<UserQuestionService, 'ask'>;
     config: ClaudeSupervisorConfig;
