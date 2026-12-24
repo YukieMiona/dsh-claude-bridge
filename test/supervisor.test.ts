@@ -3,7 +3,7 @@ import { timelineProgressMode } from '../src/live-settings.ts'
 import { randomUUID } from 'node:crypto'
 import { PassThrough } from 'node:stream'
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type {
@@ -2360,6 +2360,50 @@ describe('Claude supervisor', () => {
     expect(activities.filter(row => row.kind === 'steering')).toHaveLength(MAX_STEERED_PROMPTS_PER_TURN)
     expect(activities.at(-1)?.title).toBe('first row after the reload')
   })
+
+  it('has the task board on disk when an unload returns, also when its write was put off', async () => {
+    const transport = factory()
+    const owner = fakeAgent()
+    const runtime = supervisor(transport.create)
+    const output = await runtime.runTurn({ agent: owner.agent, prompt: 'two tasks' })
+    transport.queries[0]!.push(init())
+    // The second one starts within a second of the first: its board waits.
+    for (const id of ['task-1', 'task-2']) {
+      transport.queries[0]!.push({
+        type: 'system', subtype: 'task_started', task_id: id, tool_use_id: `tool-${id}`,
+        description: id, task_type: 'local_agent', session_id: 'claude-session-1',
+      } as unknown as SDKMessage)
+    }
+    await vi.waitFor(async () => {
+      expect((await projection(runtime)).activities.some(row => row.taskId === 'task-2')).toBe(true)
+    })
+    await runtime.dispose()
+    await collect(output).catch(() => undefined)
+
+    const { tasks } = await new ClaudeSidecarRepository({ root: sidecarRoots.at(-1)! }).read('dsh-session-1')
+    expect(tasks?.tasks.map(task => task.taskId)).toEqual(['task-1', 'task-2'])
+  })
+
+  it('stops waiting for a write, and says so, before DSH ends the process', async () => {
+    const transport = factory()
+    const owner = fakeAgent()
+    const warnings: string[] = []
+    const runtime = supervisor(transport.create, 4, 60_000, undefined, 'plugin', warnings)
+    const output = await runtime.runTurn({ agent: owner.agent, prompt: 'long task' })
+    // Another live process holds the session file: a write waits 5 s for it.
+    await sidecars.get(runtime)!.drain()
+    const file = join(sidecarRoots.at(-1)!, `${Buffer.from('dsh-session-1').toString('base64url')}.json`)
+    await writeFile(`${file}.lock`, `${hostname()}\n${process.pid}\n${randomUUID()}\n`)
+    transport.queries[0]!.push(init())
+    await new Promise(resolve => setTimeout(resolve, 100))
+
+    const started = performance.now()
+    await runtime.dispose()
+    // DSH gives the whole Host 5 s from the signal.
+    expect(performance.now() - started).toBeLessThan(4_500)
+    expect(warnings).toContainEqual(expect.stringContaining('rows can be missing after this unload'))
+    await collect(output).catch(() => undefined)
+  }, 15_000)
 
   it('awaits and cancels an admission still importing sidecar state during plugin disposal', async () => {
     const transport = factory()
