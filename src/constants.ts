@@ -79,6 +79,30 @@ export const CLAUDE_HISTORY_PATH = '/plugins/dsh-claude/history'
 export const CLAUDE_RECAP_PATH = '/plugins/dsh-claude/recap'
 /** The person began to write in a session: start its Claude (warm-start-routes.ts). */
 export const CLAUDE_WARM_PATH = '/plugins/dsh-claude/warm'
+export const CLAUDE_PHONE_NOTICE_PATH = '/plugins/dsh-claude/phone-notice'
+export const CLAUDE_PHONE_NOTICE_TEST_PATH = '/plugins/dsh-claude/phone-notice/test'
+
+/** What a session waits on: a turn end or an ask. */
+export type SessionNoticeEvent = 'finished' | 'failed' | 'permission' | 'question'
+
+/** How long a phone notice waits before it is sent. */
+export const PHONE_NOTICE_DELAYS = [0, 30_000, 60_000, 300_000] as const
+export type PhoneNoticeDelay = typeof PHONE_NOTICE_DELAYS[number]
+export const PHONE_NOTICE_DEFAULT_DELAY: PhoneNoticeDelay = 60_000
+export const PHONE_NOTICE_URL_MAX = 2_000
+
+/** What the page is told about the saved webhook: never the address itself. */
+export interface PhoneNoticeStatus {
+  readonly configured: boolean
+  readonly host?: string
+  readonly delayMs: PhoneNoticeDelay
+}
+
+/** What the receiver answered to a test notice: `HTTP 404`, `timeout`, an error code. */
+export interface PhoneNoticeResult {
+  readonly ok: boolean
+  readonly detail: string
+}
 /** How long a session must go unattended before a return earns a recap: the
  *  Claude Code CLI's own 5 minutes. Shared by the page and the route. */
 export const AWAY_RECAP_MIN_MS = 300_000

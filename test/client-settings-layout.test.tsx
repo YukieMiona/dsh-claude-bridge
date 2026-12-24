@@ -66,6 +66,14 @@ vi.mock('../src/client/jira-api.ts', () => ({
   disconnectJira: vi.fn(),
 }))
 
+vi.mock('../src/client/phone-notice-api.ts', () => ({
+  loadPhoneNotice: vi.fn(async () => ({ configured: false, delayMs: 60_000 })),
+  savePhoneNotice: vi.fn(async () => ({ configured: true, host: 'ntfy.example', delayMs: 60_000 })),
+  setPhoneNoticeDelay: vi.fn(),
+  deletePhoneNotice: vi.fn(),
+  testPhoneNotice: vi.fn(async () => ({ ok: false, detail: 'HTTP 404' })),
+}))
+
 const { ClaudeCodeSettings, SETTINGS_TABS } = await import('../src/client/ClaudeCodeSettings.tsx')
 const transport = await import('../src/client/plugin-transport.ts')
 
@@ -311,6 +319,24 @@ describe('settings page states', () => {
     await fill(token, 'secret')
     await act(async () => { token.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })) })
     expect(jira.connectJira).toHaveBeenCalledTimes(1)
+  })
+
+  it('saves a phone notice address, then shows its host only and what a test answered', async () => {
+    const phone = await import('../src/client/phone-notice-api.ts')
+    const page = await tabRows(await render(), 'connections')
+    const input = row(page, 'phone:url').querySelector('input') as HTMLInputElement
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'https://ntfy.example/topic')
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await act(async () => { input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })) })
+    expect(phone.savePhoneNotice).toHaveBeenCalledWith('https://ntfy.example/topic', 'en')
+    const group = page.querySelector(`[data-group="${en.phoneNotices}"]`)!
+    expect(group.textContent).toContain('ntfy.example')
+    expect(input.value).toBe('')
+    const test = [...group.querySelectorAll('button')].find(button => button.textContent === en.phoneTest)!
+    await act(async () => { test.click() })
+    expect(group.textContent).toContain('Test failed: HTTP 404')
   })
 
   it('picks the default model from the composer\'s list', async () => {

@@ -1,6 +1,7 @@
 import { Fragment, useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { Button, Checkbox, IconChevronRightOutlineRegular, Input, Modal, RiskConfirmation } from '@deepseek-ai/dsh-client-ui-primitives'
-import { CLAUDE_DOCTOR_PATH, CLAUDE_GLOBAL_SETTINGS_PATH, CLAUDE_UPDATE_CHECK_PATH, CLAUDE_UPDATE_PATH, CLAUDE_USAGE_PATH, DEFAULT_BRIDGED_DSH_TOOLS, DEFAULT_CLAUDE_PROSE_MODE, RESTART_FIELDS, isClaudeProseMode, type ClaudeProseMode } from '../constants.ts'
+import { CLAUDE_DOCTOR_PATH, CLAUDE_GLOBAL_SETTINGS_PATH, CLAUDE_UPDATE_CHECK_PATH, CLAUDE_UPDATE_PATH, CLAUDE_USAGE_PATH, DEFAULT_BRIDGED_DSH_TOOLS, DEFAULT_CLAUDE_PROSE_MODE, PHONE_NOTICE_DEFAULT_DELAY, PHONE_NOTICE_DELAYS, RESTART_FIELDS, isClaudeProseMode, type ClaudeProseMode, type PhoneNoticeDelay, type PhoneNoticeResult, type PhoneNoticeStatus } from '../constants.ts'
+import { deletePhoneNotice, loadPhoneNotice, savePhoneNotice, setPhoneNoticeDelay, testPhoneNotice } from './phone-notice-api.ts'
 import type { PlanUsageReport, PlanUsageWindow } from '../plan-usage.ts'
 import { applyClaudeMarkdownTheme } from './markdown-theme.ts'
 import { applyLinkedRepositoriesMode, linkedRepositoriesModeOf } from './linked-repositories-mode.ts'
@@ -13,7 +14,7 @@ import { PluginRequestError, pluginRead, pluginWrite } from './plugin-transport.
 import { EFFECT_COPY, checkText, requestFailure, signInText, type RequestFailure, type SettingEffect } from './settings-status.ts'
 import { SETTING_OPTION_COPY } from './settings-copy.ts'
 import { useStyleOwnsPermissions } from './style-ownership.ts'
-import { CleanControl, CleanEffect, CleanFailure, CleanMenu, CleanFootnote, CleanGroup, CleanMeter, CleanPage, CleanQuota, CleanRow, CleanSwitch, CleanTabs, CleanTextField, CleanValueRow } from './SettingsClean.tsx'
+import { CleanControl, CleanEffect, CleanFailure, CleanMenu, CleanSegmented, CleanFootnote, CleanGroup, CleanMeter, CleanPage, CleanQuota, CleanRow, CleanSwitch, CleanTabs, CleanTextField, CleanValueRow } from './SettingsClean.tsx'
 import { ROW_GROUP_TITLES, SETTING_ROWS, type RowGroup, type SettingRowSpec } from './settings-manifest.ts'
 
 interface DoctorReport {
@@ -716,6 +717,7 @@ export function ClaudeCodeSettings({ t, pluginConfig }: ClaudeCodeSettingsInject
       </CleanGroup>
       <CleanUsageGroup t={t} usage={usage} part="other" account={undefined} />
       {jiraGroup}
+      <PhoneNoticeGroup t={t} />
     </>
   )
 
@@ -780,6 +782,90 @@ export function ClaudeCodeSettings({ t, pluginConfig }: ClaudeCodeSettingsInject
         }}
       />
     </div>
+  )
+}
+
+const PHONE_DELAY_LABELS: Readonly<Record<PhoneNoticeDelay, ClaudeCodeSettingsKey>> = {
+  0: 'phoneDelayNow',
+  30000: 'phoneDelayHalfMinute',
+  60000: 'phoneDelayMinute',
+  300000: 'phoneDelayFiveMinutes',
+}
+
+/** The webhook for phone notices. The page never gets the saved address back,
+ *  only its host, so the field is empty once it is saved. */
+function PhoneNoticeGroup({ t }: { t: ClaudeCodeSettingsInjected['t'] }) {
+  const [status, setStatus] = useState<PhoneNoticeStatus>()
+  const [url, setUrl] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [failure, setFailure] = useState<string>()
+  const [result, setResult] = useState<PhoneNoticeResult>()
+  const fail = (cause: unknown): void => {
+    const code = cause instanceof PluginRequestError ? cause.code : undefined
+    setFailure(code === 'bad-url' ? t('phoneBadUrl') : code === 'long-url' ? t('phoneLongUrl') : t(requestFailure(cause).reason))
+  }
+  useEffect(() => {
+    const controller = new AbortController()
+    void loadPhoneNotice(controller.signal).then(setStatus, (cause: unknown) => {
+      if (!controller.signal.aborted) fail(cause)
+    })
+    return () => { controller.abort() }
+  }, [])
+  const run = async (action: () => Promise<void>): Promise<void> => {
+    setBusy(true)
+    setFailure(undefined)
+    setResult(undefined)
+    try {
+      await action()
+    } catch (cause) {
+      fail(cause)
+    } finally {
+      setBusy(false)
+    }
+  }
+  const save = (): void => {
+    if (url.trim() === '' || busy) return
+    void run(async () => {
+      setStatus(await savePhoneNotice(url.trim(), t('phoneNoticeLanguage')))
+      setUrl('')
+    })
+  }
+  const configured = status?.configured === true
+  return (
+    <CleanGroup
+      label={t('phoneNotices')}
+      aside={configured ? <>
+        <Button size="sm" variant="outline" disabled={busy} onClick={() => { void run(async () => { setResult(await testPhoneNotice()) }) }}>{t('phoneTest')}</Button>
+        <Button size="sm" variant="outline" disabled={busy} onClick={() => { void run(async () => { setStatus(await deletePhoneNotice()) }) }}>{t('phoneDelete')}</Button>
+      </> : undefined}
+    >
+      {configured ? <CleanValueRow label={t('phoneSendsTo')} value={status.host} /> : null}
+      <CleanRow
+        rowKey="phone:url"
+        title={t('phoneUrl')}
+        control={<>
+          <Input className="dsh-claude-clean-input dsh-claude-clean-input-wide" type="url" autoComplete="off" aria-label={t('phoneUrl')} value={url} placeholder="https://ntfy.sh/…" disabled={busy || status === undefined} onChange={event => { setUrl(event.currentTarget.value) }} onKeyDown={event => { if (event.key === 'Enter') save() }} />
+          <Button size="sm" variant="outline" disabled={busy || url.trim() === ''} onClick={save}>{t('phoneSave')}</Button>
+        </>}
+      />
+      <CleanRow
+        rowKey="phone:delay"
+        controlKind="segmented"
+        title={t('phoneDelay')}
+        disabled={!configured}
+        control={<CleanSegmented
+          value={String(status?.delayMs ?? PHONE_NOTICE_DEFAULT_DELAY)}
+          options={PHONE_NOTICE_DELAYS.map(delay => ({ value: String(delay), label: t(PHONE_DELAY_LABELS[delay]) }))}
+          label={t('phoneDelay')}
+          disabled={busy || !configured}
+          onChange={next => { void run(async () => { setStatus(await setPhoneNoticeDelay(Number(next) as PhoneNoticeDelay)) }) }}
+        />}
+      />
+      {result === undefined ? null : result.ok
+        ? <CleanRow title={t('phoneTestSent', { detail: result.detail })} />
+        : <CleanFailure text={t('phoneTestFailed', { detail: result.detail })} />}
+      {failure === undefined ? null : <CleanFailure text={failure} />}
+    </CleanGroup>
   )
 }
 
