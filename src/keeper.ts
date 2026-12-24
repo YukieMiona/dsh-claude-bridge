@@ -7,7 +7,7 @@
  *
  * Ported from dsh-oh-my-claude 1.7.2 `src/keeper.ts` (MIT, lcestou), with
  * only the acknowledging protocol. One JSON message per line:
- *   client to keeper: { t: 'hello' } | { t: 'in', line, probe? } | { t: 'ack', n } | { t: 'kill' }
+ *   client to keeper: { t: 'hello' } | { t: 'in', line, probe? } | { t: 'ack', n } | { t: 'kill', atOnce? }
  *   optional timing reply: { t: 'forwarded', probe, atMs } on the requesting socket only
  *   keeper to client: { t: 'hello', pid, claudePid, buffered, dropped }
  *                   | { t: 'out', line, n } | { t: 'err', line } | { t: 'exit', code, signal }
@@ -262,7 +262,8 @@ export function runKeeper(dir: string): void {
         log('kill')
         if (exit === undefined) {
           endedBy = 'client'
-          escalate()
+          if (message.atOnce === true) child.kill('SIGKILL')
+          else escalate()
         }
       }
     })

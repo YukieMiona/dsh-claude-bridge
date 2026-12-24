@@ -4926,6 +4926,8 @@ export class ClaudeSupervisor {
     this.#logger?.warn(`dsh-claude: stopping Claude Code for ${entry.sessionId}: ${error.message}`)
     // First, so that the turn fails with this and not as an abort.
     entry.active?.output.fail(error)
+    // A Claude that may close down by itself reports to Anthropic once more.
+    entry.process?.kill('SIGKILL')
     void this.#disposeEntry(entry, 'unsupported region')
   }
 

@@ -13,9 +13,10 @@ import { CLAUDE_CODE_PRESET_ID } from '../src/constants.ts'
 import type { ReviewComment } from '../src/review-comments.ts'
 import { ALREADY_SENT_TO_CLAUDE, REATTACHED_TURN_LABEL } from '../src/turn-labels.ts'
 import { readKeeperInfo } from '../src/keeper-client.ts'
-import { RegionGate } from '../src/region-gate.ts'
+import { ClaudeRegionBlockedError, RegionGate } from '../src/region-gate.ts'
 import { detachedKeepers, KeeperClaudeProcess } from '../src/keeper-spawn.ts'
 import { ClaudeSidecarRepository } from '../src/sidecar.ts'
+import { closeTraceServers, traceServer } from './region-trace.ts'
 import { ClaudeSupervisor, MAX_STEERED_PROMPTS_PER_TURN, type ClaudeQueryFactory, type ClaudeTurnStreamEvent } from '../src/supervisor.ts'
 
 const KEEPER = join(import.meta.dirname, '..', 'src', 'keeper.ts')
@@ -283,6 +284,24 @@ describe('Claude across a Host restart', { timeout: 20_000 }, () => {
     expect((await events).at(-1)).toMatchObject({ type: 'complete', text: 'done after the restart' })
     // A new prompt is a new request, and that one is refused.
     await expect(second.supervisor.runTurn({ agent: second.agent, prompt: 'and now this', model: 'default' })).rejects.toThrow('region')
+  })
+
+  it('ends Claude with no time for a last report when the region is not supported', async () => {
+    const trace = await traceServer({ ipv6: false })
+    const regionGate = new RegionGate({ enabled: () => true, proxy: () => undefined, endpoint: trace.endpoint, recheckMs: 20 })
+    const { supervisor, agent, queries } = harness(fixtureRoot(), false, { regionGate })
+    try {
+      const read = drain(await supervisor.runTurn({ agent, prompt: 'work on it', model: 'default' })).then(() => undefined, (error: unknown) => error)
+      await until(() => queries.length === 1)
+      queries[0]!.push(init)
+      await until(() => readKeeperInfo(queries[0]!.process.dir) !== undefined)
+      trace.answer = () => 'CN'
+      expect(await read).toBeInstanceOf(ClaudeRegionBlockedError)
+      await until(() => queries[0]!.process.signalCode !== null || queries[0]!.process.exitCode !== null)
+      expect(queries[0]!.process.signalCode).toBe('SIGKILL')
+    } finally {
+      await closeTraceServers()
+    }
   })
 
   it('lets the reattached turn take steered messages, whatever the earlier turn owned', async () => {

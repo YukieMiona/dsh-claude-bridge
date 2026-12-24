@@ -120,9 +120,7 @@ function openTunnel(endpoint: TraceEndpoint, proxy: URL, signal: AbortSignal): P
       signal,
     } as const
     // Without a name here, `https` takes the one of the `host` header: the target.
-    const request = secure
-      ? httpsRequest({ ...connect, servername: isIP(host) === 0 ? host : '', ...(endpoint.ca === undefined ? {} : { ca: endpoint.ca }) })
-      : httpRequest(connect)
+    const request = secure ? httpsRequest({ ...connect, servername: isIP(host) === 0 ? host : '' }) : httpRequest(connect)
     request.on('connect', (response, socket) => {
       socket.on('error', () => {})
       if (response.statusCode === 200) {

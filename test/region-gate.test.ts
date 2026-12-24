@@ -1,8 +1,9 @@
+import { getCACertificates, setDefaultCACertificates } from 'node:tls'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Query } from '@anthropic-ai/claude-agent-sdk'
 import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import { ClaudeRegionBlockedError, RegionGate, withRegionWatch, type HelperQuery, type RegionGateOptions } from '../src/region-gate.ts'
-import { closeTraceServers, proxyServer, traceServer } from './region-trace.ts'
+import { CERT, closeTraceServers, proxyServer, traceServer } from './region-trace.ts'
 
 const releases: (() => void)[] = []
 
@@ -148,6 +149,9 @@ describe('through a proxy', () => {
   it('asks through a proxy that itself speaks TLS, under the name of the proxy', async () => {
     const trace = await traceServer({ ipv6: false })
     const proxy = await proxyServer(trace.port, 'someone:right', true)
+    const trusted = getCACertificates()
+    setDefaultCACertificates([...trusted, CERT])
+    releases.push(() => { setDefaultCACertificates(trusted) })
     for (const host of ['localhost', '127.0.0.1']) {
       const gate = new RegionGate({ enabled: () => true, proxy: () => `https://someone:right@${proxy.address.replace('127.0.0.1', host)}`, endpoint: trace.endpoint, retryMs: 5 })
       await gate.ensure()

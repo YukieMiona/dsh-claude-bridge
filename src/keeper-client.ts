@@ -25,8 +25,8 @@ export interface KeeperConnection {
   write(line: string, onForwarded?: (elapsedMs: number) => void): boolean
   /** Every stdout line up to `n` is used; the keeper may drop them. */
   ack(n: number): void
-  /** End Claude (SIGTERM, then SIGKILL after 5 s). */
-  kill(): void
+  /** End Claude (SIGTERM, then SIGKILL after 5 s), or with SIGKILL at once. */
+  kill(atOnce?: boolean): void
   /** Detach; Claude keeps running. */
   close(): void
   onOut(listener: (line: string, n: number) => void): void
@@ -176,8 +176,8 @@ class KeeperBound implements KeeperConnection {
     if (!this.#sock.destroyed) this.#sock.write(`${JSON.stringify({ t: 'ack', n })}\n`)
   }
 
-  kill(): void {
-    if (!this.#sock.destroyed) this.#sock.write(`${JSON.stringify({ t: 'kill' })}\n`)
+  kill(atOnce = false): void {
+    if (!this.#sock.destroyed) this.#sock.write(`${JSON.stringify({ t: 'kill', ...(atOnce ? { atOnce } : {}) })}\n`)
   }
 
   close(): void {

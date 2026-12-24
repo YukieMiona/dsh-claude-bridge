@@ -602,10 +602,10 @@ export class KeeperClaudeProcess extends EventEmitter implements ClaudeProcess {
     return this.#detached
   }
 
-  kill(_signal: NodeJS.Signals): boolean {
+  kill(signal: NodeJS.Signals): boolean {
     if (this.#exited || this.#detached) return false
     this.#killed = true
-    void this.#connection.then(connection => { connection.kill() }, () => {})
+    void this.#connection.then(connection => { connection.kill(signal === 'SIGKILL') }, () => {})
     return true
   }
 

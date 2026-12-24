@@ -149,6 +149,19 @@ describe('keeper', () => {
     expect(readKeeperInfo(dir)?.endedBy).toBe('client')
   })
 
+  it('ends Claude at once when the kill message says so', async () => {
+    const { dir, sock } = startKeeper()
+    const connection = await attach(sock, dir)
+    const ready = lines(connection, 1)
+    connection.write('ready\n')
+    await ready
+    const exited = new Promise<[number | null, string | null]>(resolve => { connection.onExit((code, signal) => { resolve([code, signal]) }) })
+    connection.kill(true)
+    // The stand-in answers SIGTERM with exit code 143.
+    expect(await exited).toEqual([null, 'SIGKILL'])
+    expect(readKeeperInfo(dir)?.endedBy).toBe('client')
+  })
+
   it('ignores SIGTERM to itself, so a service stop does not end Claude', async () => {
     const { dir, sock, keeper } = startKeeper()
     const connection = await attach(sock, dir)
