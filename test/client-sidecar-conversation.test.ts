@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import type { ChatConversationViewNode } from '@deepseek-ai/dsh-client-ui-chat/client'
 import type {
-  ConversationNodeAssembler as ConversationNodeAssemblerType,
+  ConversationNodeAssembler,
   ConversationNodeDefinition,
   ConversationTimelineSnapshot,
   ConversationViewDefinition,
@@ -23,6 +23,7 @@ import {
   ClaudeTranscriptToolGroup,
   ClaudeTranscriptToolItem,
 } from '../src/client/ClaudeActivityNode.tsx'
+import { loadConversationNodeAssembler } from './conversation-assembler.ts'
 
 const taskCall: ClaudeActivityEvent = {
   turn: 2, step: 1, ordinal: 1, kind: 'tool-call', phase: 'started',
@@ -49,42 +50,6 @@ function lifecycleRows(
 ): readonly ClaudeActivityChatData[] {
   return transcriptItemsForStep(activities, turn, step, tasks)
     .flatMap(item => item.kind === 'activity' ? [item.row] : [])
-}
-
-let loadedConversationNodeAssembler: typeof ConversationNodeAssemblerType | undefined
-
-async function loadConversationNodeAssembler(): Promise<typeof ConversationNodeAssemblerType> {
-  if (loadedConversationNodeAssembler !== undefined) return loadedConversationNodeAssembler
-  let clientExports: { ConversationNodeAssembler?: typeof ConversationNodeAssemblerType } | undefined
-  class EmptyService {}
-  class EmptyContext {}
-  class EmptySlotCore {}
-  // The Host ships the assembler inside the conversation client bundle, whose
-  // components touch React and the store while the module loads.
-  const dependencies: Record<string, unknown> = {
-    '@deepseek-ai/cordis': { Service: EmptyService, Context: EmptyContext },
-    '@deepseek-ai/dsh-client-ui-slots': { SlotCore: EmptySlotCore },
-    'react': await import('react'),
-    'react-dom': await import('react-dom'),
-    'react/jsx-runtime': await import('react/jsx-runtime'),
-    '@deepseek-ai/dsh-client-store': await import('@deepseek-ai/dsh-client-store'),
-    '@deepseek-ai/dsh-client-ui-primitives': await import('@deepseek-ai/dsh-client-ui-primitives'),
-    // Host 0.2.3 builds its draft schema with zod while the module loads.
-    'zod': await import('zod'),
-  }
-  Object.assign(globalThis, {
-    window: {
-      __ModuleLoader__: {
-        load(definition: { factory(require: (id: string) => unknown): unknown }) {
-          clientExports = definition.factory(id => dependencies[id]) as typeof clientExports
-        },
-      },
-    },
-  })
-  await import('@deepseek-ai/dsh-client-ui-conversation/client')
-  if (clientExports?.ConversationNodeAssembler === undefined) throw new Error('Conversation client did not export ConversationNodeAssembler')
-  loadedConversationNodeAssembler = clientExports.ConversationNodeAssembler
-  return loadedConversationNodeAssembler
 }
 
 const userTestDefinition: ConversationNodeDefinition<{ readonly seq: number }> = {
@@ -149,8 +114,8 @@ interface TestProjection {
   readonly chat: readonly ChatConversationViewNode[]
 }
 
-async function conversationAssembler(): Promise<InstanceType<typeof ConversationNodeAssemblerType>> {
-  const ConversationNodeAssembler = await loadConversationNodeAssembler()
+async function conversationAssembler(): Promise<InstanceType<typeof ConversationNodeAssembler>> {
+  const Assembler = await loadConversationNodeAssembler()
   const timelineView: ConversationViewDefinition = {
     target: 'test-timeline',
     create() {
@@ -186,7 +151,7 @@ async function conversationAssembler(): Promise<InstanceType<typeof Conversation
       }
     },
   }
-  const assembler = new ConversationNodeAssembler(
+  const assembler = new Assembler(
     {
       entries: () => [claudeTurnDefinition, claudeActivityStepDefinition, claudeProseDefinition, userTestDefinition, assistantTestDefinition],
       fallbackEntry: () => undefined,
