@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
 import type { GenerateOptions, Message, StreamChunk } from '@deepseek-ai/dsh-llm'
@@ -7,6 +7,7 @@ import { ClaudeCodeAdapter } from '../src/adapter.ts'
 import {
   NativeSteps,
   PROXY_TOOL_DESCRIPTION,
+  STEP_GATE_TIMEOUT_MS,
   continuesStep,
   nativeStepsEnabled,
   proxiedClaudeTools,
@@ -91,6 +92,70 @@ describe('native steps: grouping', () => {
     expect(native.gate()).toBeInstanceOf(Promise)
     native.release()
     expect(native.gate()).toBeUndefined()
+  })
+
+  // Claude Code runs a tool while the response still streams, so a result can
+  // come between two calls of one response.
+  it('keeps the open step until a row that a later call wrote into it has its result', async () => {
+    const steps: string[][] = []
+    const native = new NativeSteps(new Set(['Bash']), calls => { steps.push(calls.map(call => call.id)) })
+    native.call('t1', 'Bash', {}, 'msg-1')
+    native.call('t2', 'Bash', {}, 'msg-1')
+    native.result('t1', 'one', false)
+    native.call('t3', 'Bash', {}, 'msg-1')
+    expect(native.call('row', 'mcp__a__read', {}, 'msg-1')).toBe(false)
+    native.rowWritten('row')
+    let answered = false
+    const waiting = native.wait('t2').then(() => { answered = true })
+    native.result('t2', 'two', false)
+    await Promise.resolve()
+    expect(answered).toBe(false)
+    expect(native.between).toBe(false)
+    native.result('row', 'read', false)
+    await waiting
+    expect(native.between).toBe(true)
+    // The next step holds the later proxied call only.
+    native.release()
+    expect(native.between).toBe(false)
+    native.result('t3', 'three', false)
+    await expect(native.wait('t3')).resolves.toEqual({ text: 'three', isError: false })
+    expect(steps).toEqual([['t1', 't2'], ['t3']])
+  })
+
+  it('goes on when a later step has its results before the open one', async () => {
+    const native = new NativeSteps(new Set(['Bash']), () => undefined)
+    native.call('t1', 'Bash', {}, 'msg-1')
+    native.call('t2', 'Bash', {}, 'msg-1')
+    native.result('t1', 'one', false)
+    native.call('t3', 'Bash', {}, 'msg-1')
+    native.result('t3', 'three', false)
+    // Only the pump brings the result that ends the open step.
+    expect(native.gate()).toBeUndefined()
+    native.result('t2', 'two', false)
+    expect(native.gate()).toBeInstanceOf(Promise)
+    // The step of t3 starts with its result there, so it ends as well.
+    native.release()
+    expect(native.gate()).toBeInstanceOf(Promise)
+    expect(native.between).toBe(true)
+    native.release()
+    expect(native.gate()).toBeUndefined()
+    expect(native.between).toBe(false)
+  })
+
+  it('still knows that the step has ended when the wait for the next one times out', () => {
+    vi.useFakeTimers()
+    try {
+      const native = new NativeSteps(new Set(['Bash']), () => undefined)
+      native.call('t1', 'Bash', {}, 'msg-1')
+      native.result('t1', 'one', false)
+      vi.advanceTimersByTime(STEP_GATE_TIMEOUT_MS)
+      expect(native.gate()).toBeUndefined()
+      expect(native.between).toBe(true)
+      native.release()
+      expect(native.between).toBe(false)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('fails the waiting proxies and opens the gate when the turn ends', async () => {

@@ -126,6 +126,14 @@ export interface NativeRowCursor {
   readonly step: number
 }
 
+/** What the rows ask about the DSH step that they go into. */
+export interface NativeRowStep {
+  /** Whether the step waits for the result of a call that is written now. */
+  waits(): boolean
+  /** Whether the step is open in the log. */
+  open(): boolean
+}
+
 /** The rows of one Claude turn. One instance per turn; not reused. */
 export class NativeToolRows {
   readonly #session: NativeRowSession
@@ -143,12 +151,20 @@ export class NativeToolRows {
   #closed = false
   /** Cleared after a record write fails: rows then draw themselves again. */
   #record: ProseRecordWriter | undefined
+  readonly #step: NativeRowStep
 
-  constructor(session: NativeRowSession, cursor: () => NativeRowCursor, source: { provider: string; model: string }, record?: ProseRecordWriter) {
+  constructor(
+    session: NativeRowSession,
+    cursor: () => NativeRowCursor,
+    source: { provider: string; model: string },
+    record?: ProseRecordWriter,
+    step: NativeRowStep = { waits: () => true, open: () => true },
+  ) {
     this.#session = session
     this.#cursor = cursor
     this.#source = source
     this.#record = record
+    this.#step = step
   }
 
   /** Write one record per block of the next batch, just before it. The
@@ -178,11 +194,22 @@ export class NativeToolRows {
     return !this.#broken && !this.#closed
   }
 
+  /** Whether the step can take a row that needs no result (prose, a record). */
+  get #stepOpen(): boolean {
+    return this.writing && this.#step.open()
+  }
+
+  /** Whether the step can take a tool call: a step that has all its results
+   *  ends, and the result of a new call then comes too late. */
+  get #takesCalls(): boolean {
+    return this.writing && this.#step.waits()
+  }
+
   /** Whether the Host will draw a call of `toolName` from these rows. Read
    *  by name, so records written before the call row (a permission prompt
    *  can come first) decide the same way as the ones after it. */
   draws(toolName: string | undefined): boolean {
-    return this.writing && toolName !== undefined && !PLUGIN_DRAWN_TOOLS.has(toolName)
+    return this.#takesCalls && toolName !== undefined && !PLUGIN_DRAWN_TOOLS.has(toolName)
   }
 
   /** Whether `toolUseId` has an open `tool/call` row in this turn. */
@@ -197,7 +224,7 @@ export class NativeToolRows {
 
   /** Announce and write one root tool call. Returns whether it was written. */
   call(toolUseId: string, toolName: string, input: unknown, prose: readonly ProseBlock[] = []): boolean {
-    if (!this.writing || PLUGIN_DRAWN_TOOLS.has(toolName) || this.#open.has(toolUseId)) return false
+    if (!this.#takesCalls || PLUGIN_DRAWN_TOOLS.has(toolName) || this.#open.has(toolUseId)) return false
     const { turn, step } = this.#cursor()
     const callId = ToolCallId(toolUseId)
     const name = hostToolName(toolName)
@@ -244,7 +271,7 @@ export class NativeToolRows {
    *  prose is drawn and must not go out again, but the card stays in the
    *  step's group; 'none' when nothing was written. */
   anchor(toolUseId: string, toolName: string, prose: readonly ProseBlock[] = []): 'anchored' | 'prose' | 'none' {
-    if (!this.writing || !PLUGIN_DRAWN_TOOLS.has(toolName) || this.#record === undefined || this.#anchored.has(toolUseId)) return 'none'
+    if (!this.#stepOpen || !PLUGIN_DRAWN_TOOLS.has(toolName) || this.#record === undefined || this.#anchored.has(toolUseId)) return 'none'
     const { turn, step } = this.#cursor()
     const blocks = prose.filter(block => block.text.trim() !== '')
     const recorded = this.#writeRecords(blocks, turn, step, false)
@@ -279,7 +306,7 @@ export class NativeToolRows {
    *  Returns whether the records were written; when not, nothing is written
    *  and the prose stays with the caller. */
   settleProse(prose: readonly ProseBlock[]): boolean {
-    if (!this.writing || this.#record === undefined) return false
+    if (!this.#stepOpen || this.#record === undefined) return false
     const blocks = prose.filter(block => block.text.trim() !== '')
     if (blocks.length === 0) return true
     const { turn, step } = this.#cursor()
@@ -303,7 +330,7 @@ export class NativeToolRows {
    *  regroups the rows around it at each new call. Returns whether the
    *  record was written; when not, the row stays in the step's group. */
   anchorRow(ordinal: number): boolean {
-    if (!this.writing || this.#record === undefined) return false
+    if (!this.#stepOpen || this.#record === undefined) return false
     const { turn, step } = this.#cursor()
     try {
       this.#record(CALL_RECORD_TYPE, { turn, step, ordinal })
@@ -320,7 +347,7 @@ export class NativeToolRows {
   prose(blocks: readonly ProseBlock[]): boolean {
     const content = blocks.filter(block => block.text.trim() !== '')
     if (content.length === 0) return true
-    if (!this.writing) return false
+    if (!this.#stepOpen) return false
     const { turn, step } = this.#cursor()
     // Unmarked: a turn ending without its answer writes its last prose as
     // one row, the step's last message, which the Host's own node draws.

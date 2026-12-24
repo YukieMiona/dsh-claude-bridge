@@ -116,12 +116,13 @@ function waiter(): Waiter {
   return { promise, resolve }
 }
 
-/** The root calls of one Claude model response. */
+/** The root calls that one DSH step waits for: those of one Claude model
+ *  response, or of a part of it. */
 interface CallGroup {
   readonly messageId: string | undefined
   /** Proxied calls in call order. */
   readonly proxied: StepToolCall[]
-  /** Every root call of the response, proxied or not. */
+  /** Every root call of the group, proxied or not. */
   readonly all: Set<string>
   readonly answered: Map<string, ProxyResult>
   flushed: boolean
@@ -133,16 +134,19 @@ interface CallGroup {
  * `call` takes each root tool call; a proxied one is held until the model
  * response ends (`endMessage`, a result, or a call of the next response),
  * then all proxied calls of the response go out through `emit` as one step.
- * Claude's results are kept per call; when every root call of the response
- * has its answer, the waiting proxies get theirs and the step gate closes
- * until the next step starts (`release`), so nothing is written into a step
- * the Host has already ended.
+ * Claude's results are kept per call; when every root call of the group has
+ * its answer, the waiting proxies get theirs. The open step then ends, so the
+ * step gate closes until the next one starts (`release`), and nothing is
+ * written into a step the Host has already ended.
  */
 export class NativeSteps {
   readonly #proxied: ReadonlySet<string>
   readonly #emit: (calls: readonly StepToolCall[]) => void
   /** Groups with calls still unanswered; the last one is the current response. */
   readonly #groups: CallGroup[] = []
+  /** The flushed groups whose DSH step has not ended. The first is the open
+   *  step; the Host runs the others after it, one by one. */
+  readonly #steps: CallGroup[] = []
   readonly #waiters = new Map<string, Waiter>()
   /** Every call this turn sent through the DSH loop. A committed call leaves
    *  `#waiters` but is still drawn by the Host. */
@@ -189,6 +193,26 @@ export class NativeSteps {
     return true
   }
 
+  /** The Host log has a row for this call, written into the open DSH step.
+   *  That step must not end before the call's result is in the log, or the
+   *  Host cannot load the session again. Claude Code runs tools while a
+   *  response still streams: an early result sends the step out, and the
+   *  calls after it form a new group, which the open step does not wait for. */
+  rowWritten(toolUseId: string): void {
+    const step = this.#steps[0]
+    const own = this.#groups.at(-1)
+    if (step === undefined || own === undefined || own === step || !own.all.delete(toolUseId)) return
+    step.all.add(toolUseId)
+    if (own.all.size === 0) this.#groups.pop()
+  }
+
+  /** Whether the open DSH step has all its results. It ends then, and takes no
+   *  new call until the next step starts. This outlasts the gate, which opens
+   *  after STEP_GATE_TIMEOUT_MS. */
+  get between(): boolean {
+    return this.#steps[0] !== undefined && this.#complete(this.#steps[0])
+  }
+
   /** The model response ended: its calls are all known. */
   endMessage(): void {
     this.#flush()
@@ -199,17 +223,20 @@ export class NativeSteps {
     const at = this.#groups.findIndex(group => group.all.has(toolUseId))
     if (at < 0) return
     const group = this.#groups[at]!
-    // A result means the response is over; its calls go out first.
+    // The Host must see the calls before their results. The response can
+    // still be streaming; its later calls then form a new group.
     this.#flush()
     group.answered.set(toolUseId, { text: proxyResultText(output), isError })
     if (!this.#complete(group)) return
     this.#groups.splice(at, 1)
     if (group.proxied.length === 0) return
-    // Every root call of the response is answered: hand the proxies their
+    // Every root call of the group is answered: hand the proxies their
     // results together, so the Host starts the next step only when no row of
     // this one is still open.
     for (const call of group.proxied) this.#waiters.get(call.id)?.resolve(group.answered.get(call.id)!)
-    this.#close()
+    // A later group can finish first. The open step then still waits for
+    // results, which only a running pump brings.
+    if (this.#steps[0] === group) this.#close()
   }
 
   /** The result of a proxied call, once Claude has it and every root call of
@@ -247,8 +274,15 @@ export class NativeSteps {
     return this.#gate?.promise
   }
 
-  /** The next step started (or the turn ended): open the gate. */
+  /** The next step started: open the gate, unless that step has all its
+   *  results already and ends as well. */
   release(): void {
+    this.#steps.shift()
+    if (this.between) this.#close()
+    else this.#openGate()
+  }
+
+  #openGate(): void {
     const gate = this.#gate
     this.#gate = undefined
     gate?.open()
@@ -261,7 +295,7 @@ export class NativeSteps {
     this.#settled = summary
     for (const entry of this.#waiters.values()) entry.resolve({ text: summary, isError: true })
     this.#groups.length = 0
-    this.release()
+    this.#openGate()
   }
 
   #complete(group: CallGroup): boolean {
@@ -272,6 +306,7 @@ export class NativeSteps {
     const group = this.#groups.at(-1)
     if (group === undefined || group.flushed || group.proxied.length === 0) return
     group.flushed = true
+    this.#steps.push(group)
     this.#emit([...group.proxied])
   }
 
@@ -279,7 +314,7 @@ export class NativeSteps {
     if (this.#gate !== undefined || this.#settled !== undefined) return
     let open: () => void = () => undefined
     const promise = new Promise<void>(resolve => { open = resolve })
-    const timer = setTimeout(() => { this.release() }, STEP_GATE_TIMEOUT_MS)
+    const timer = setTimeout(() => { this.#openGate() }, STEP_GATE_TIMEOUT_MS)
     timer.unref?.()
     this.#gate = {
       promise,
