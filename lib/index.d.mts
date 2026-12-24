@@ -360,6 +360,8 @@ type HelperQuery = (params: {
 type HelperStart = (params: Parameters<HelperQuery>[0], running: (end: () => void) => void) => Query;
 /** One Claude process under the check. */
 interface RegionWatch {
+  /** The proxy of the settings when the watch began. It can hold a password. */
+  readonly proxy: string | undefined;
   /** For a process taken back after a restart: the proxy it started with. */
   startedWith(proxy: string | undefined): void;
   /** Call when the process has ended. */
@@ -371,8 +373,6 @@ interface RegionWatch {
 declare class RegionGate {
   #private;
   constructor(options: RegionGateOptions);
-  /** The proxy that a Claude started now uses. It can hold a password. */
-  proxy(): string | undefined;
   /** Returns when Claude may start or take a turn.
    *  @throws ClaudeRegionBlockedError when the switch is on and the region is
    *  unsupported, or could not be found out. */
@@ -836,7 +836,7 @@ declare class ClaudeSupervisor {
     runtime: Pick<SubprocessRuntime, 'spawn' | 'resolveExecutable'>;
     /** Asked before a turn sends anything; ends the processes on an
      *  unsupported region (region-gate.ts). */
-    regionGate?: Pick<RegionGate, 'ensure' | 'proxy' | 'watch'>;
+    regionGate?: Pick<RegionGate, 'ensure' | 'watch'>;
     approval: Pick<ApprovalService, 'request'>;
     userQuestions: Pick<UserQuestionService, 'ask'>;
     config: ClaudeSupervisorConfig;

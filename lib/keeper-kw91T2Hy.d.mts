@@ -9,10 +9,6 @@ interface KeeperSpec {
   readonly cwd: string;
   readonly env: Readonly<Record<string, string>>;
   readonly sessionId: string;
-  /** The proxy Claude starts with, null for none, for the region check of a
-   *  later Host (region-gate.ts). It can hold a password: like `env` it is on
-   *  the disk only until the keeper starts, and then goes out in the hello. */
-  readonly proxy?: string | null;
   /** End Claude after this long with nobody attached and no output. Absent: never. */
   readonly orphanMs?: number;
   /** Socket path; absent means `<dir>/keeper.sock`. */
@@ -36,4 +32,4 @@ interface KeeperInfo {
 declare function runKeeper(dir: string): void;
 //#endregion
 export { runKeeper as a, KeeperSpec as i, KEEPER_SOCKET_PATH_MAX as n, KeeperInfo as r, KEEPER_BUFFER_LINES as t };
-//# sourceMappingURL=keeper-BA7XN9ry.d.mts.map
+//# sourceMappingURL=keeper-kw91T2Hy.d.mts.map
