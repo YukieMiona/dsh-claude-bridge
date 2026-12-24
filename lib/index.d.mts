@@ -356,6 +356,8 @@ type HelperQuery = (params: {
   prompt: string | AsyncIterable<SDKUserMessage>;
   options: Options;
 }) => Query;
+/** Starts a helper's query. `running` takes what ends its process at once. */
+type HelperStart = (params: Parameters<HelperQuery>[0], running: (end: () => void) => void) => Query;
 declare class RegionGate {
   #private;
   constructor(options: RegionGateOptions);
@@ -376,7 +378,7 @@ declare class RegionGate {
   refresh(): void;
   /** Run a helper that starts Claude through the SDK, outside the subprocess
    *  runtime, so that its process ends with the others. */
-  helper<T>(run: (query: HelperQuery) => Promise<T>, start: HelperQuery): Promise<T>;
+  helper<T>(run: (query: HelperQuery) => Promise<T>, start: HelperStart): Promise<T>;
 }
 //#endregion
 //#region src/permission-mode.d.ts
