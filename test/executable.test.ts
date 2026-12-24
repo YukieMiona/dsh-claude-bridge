@@ -65,7 +65,7 @@ describe('Claude executable resolution', () => {
     expect(calls[0]).toBe('claude')
   })
 
-  it('looks past a Windows npm shim that Node cannot start', async () => {
+  it('prefers a native install to a Windows npm shim, and keeps the shim as the last choice', async () => {
     const platform = Object.getOwnPropertyDescriptor(process, 'platform')!
     Object.defineProperty(process, 'platform', { ...platform, value: 'win32' })
     try {

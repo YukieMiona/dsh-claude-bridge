@@ -4,7 +4,7 @@ import { access } from 'node:fs/promises'
 import { constants } from 'node:fs'
 import { delimiter, isAbsolute, join } from 'node:path'
 import { spawnSync } from 'node:child_process'
-import { installedClaudePaths, isWindowsShim, parseClaudeVersion, preferNativeWindowsBinary, terminalCommand } from './claude-setup.ts'
+import { installedClaudePaths, isWindowsShim, parseClaudeVersion, preferNativeWindowsBinary, terminalCommand, withoutSecrets } from './claude-setup.ts'
 import { CLAUDE_INSTALL_STEPS, CLAUDE_MISSING_HELP, claudeSignInHelp, type HelpText } from './setup-help.ts'
 
 // A person runs this command in a terminal, outside the Host. No
@@ -39,11 +39,12 @@ async function findClaude(configured?: string): Promise<string | undefined> {
   return shim
 }
 
-/** Claude Code as the Host starts it: without credential-shaped variables, so
- *  a key that only this terminal has does not count as a sign-in. */
-function run(executablePath: string, args: string[]) {
-  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/KEY|PASSWORD|SECRET|TOKEN|^DSH_/iu.test(name)))
-  return spawnSync(executablePath, args, { encoding: 'utf8', env, timeout: 15_000, windowsHide: true })
+/** @param args - fixed words only: a Windows shim gets them through a shell. */
+function run(executablePath: string, args: readonly string[]) {
+  const options = { encoding: 'utf8', env: withoutSecrets(process.env), timeout: 15_000, windowsHide: true } as const
+  return isWindowsShim(executablePath)
+    ? spawnSync(`"${executablePath}" ${args.join(' ')}`, { ...options, shell: true })
+    : spawnSync(executablePath, args, options)
 }
 
 function signedIn(executablePath: string): boolean | undefined {

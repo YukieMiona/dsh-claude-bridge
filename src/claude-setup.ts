@@ -29,8 +29,9 @@ export function terminalCommand(path: string, platform: NodeJS.Platform = proces
   return /^[\w@%+=:,./-]+$/u.test(path) ? path : `'${path.replaceAll("'", `'\\''`)}'`
 }
 
-/** A `.cmd` or `.bat` file, which Node does not start without a shell. DSH uses
- *  no shell, so a search goes on past it: a native install can come later. */
+/** A `.cmd` or `.bat` file. Windows runs it through `cmd.exe`, which can change
+ *  the arguments, and Node refuses it without a shell. So a search goes on past
+ *  it, and takes it only when there is no native program. */
 export function isWindowsShim(path: string): boolean {
   return process.platform === 'win32' && /\.(?:cmd|bat)$/iu.test(path)
 }
@@ -71,6 +72,16 @@ export async function preferNativeWindowsBinary(path: string): Promise<string> {
   } catch {
     return path
   }
+}
+
+/** Names that can hold a secret, besides those that the Host filters itself. */
+export const MORE_SECRET_NAMES = /(?:authorization|cookie|credential|database[_-]?url|private[_-]?key|netrc)/iu
+
+/** The environment of Claude Code in a terminal, filtered as the Host filters
+ *  it: a key that only the terminal has must not look like a sign-in. The names
+ *  of the Host stand here again, because this file cannot import them. */
+export function withoutSecrets(env: Readonly<Record<string, string | undefined>>): NodeJS.ProcessEnv {
+  return Object.fromEntries(Object.entries(env).filter(([name]) => !/KEY|PASSWORD|SECRET|TOKEN|^DSH_/iu.test(name) && !MORE_SECRET_NAMES.test(name)))
 }
 
 const VERSION_PATTERN = /(?:Claude Code\s+)?v?(\d+\.\d+\.\d+(?:[-+][\w.-]+)?)/i
