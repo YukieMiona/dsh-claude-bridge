@@ -99,13 +99,6 @@ function commandDiagnostics(ctx: Context): unknown {
   }
 }
 
-/** The boot step that threw, if any. `executable` means resolution failed;
- *  `initialization` means the executable was found and a later step failed. */
-export interface ClaudeBootFailure {
-  step: 'executable' | 'initialization'
-  error: unknown
-}
-
 let cachedDoctorReport: any = null
 let cachedDoctorAt = 0
 let doctorInflight: Promise<any> | null = null
@@ -116,7 +109,10 @@ export function registerClaudeDoctorRoutes(
   runtime: ExecutableRuntime,
   supervisor: ClaudeSupervisor,
   config: ClaudeSupervisorConfig,
-  bootFailure?: ClaudeBootFailure,
+  /** The path in the plugin's settings, if one is set. */
+  configuredPath: () => string | undefined,
+  /** What stopped the plugin's start, if anything did. */
+  bootFailure?: { readonly error: unknown },
 ): void {
   registerPluginRoute(ctx, {
     mode: 'unary',
@@ -126,23 +122,6 @@ export function registerClaudeDoctorRoutes(
     budget: 'git',
     handler: async io => {
       try {
-        if (bootFailure?.step === 'executable') {
-          return { status: 200, value: {
-            executable: {
-              status: 'missing',
-              searched: config.executablePath.length > 0 ? [config.executablePath] : ['claude', '~/.local/bin/claude', '/opt/homebrew/bin/claude', '/usr/local/bin/claude'],
-            },
-            version: { status: 'not-run' },
-            authentication: { status: 'not-run' },
-            handshake: 'not-run',
-            message: safeMessage(bootFailure.error),
-            limits: {
-              idleTimeoutMs: config.idleTimeoutMs,
-              maxProcesses: config.maxProcesses,
-            },
-            processes: { count: 0, active: 0 },
-          } }
-        }
         const now = Date.now()
         let report: any
         if (cachedDoctorReport !== null && now - cachedDoctorAt < DOCTOR_CACHE_TTL_MS) {
@@ -150,12 +129,16 @@ export function registerClaudeDoctorRoutes(
         } else {
           if (!doctorInflight) {
             doctorInflight = runClaudeDoctor(runtime, {
-              configuredPath: config.executablePath,
+              configuredPath: configuredPath(),
               cwd: process.cwd(),
               signal: AbortSignal.any([io.signal, AbortSignal.timeout(CLAUDE_DOCTOR_PROBE_TIMEOUT_MS)]),
             }).then(res => {
-              cachedDoctorReport = res
-              cachedDoctorAt = Date.now()
+              // A missing program is looked up again at the next refresh:
+              // the person may be installing it.
+              if (res.executable.status === 'found') {
+                cachedDoctorReport = res
+                cachedDoctorAt = Date.now()
+              }
               return res
             }).finally(() => {
               doctorInflight = null

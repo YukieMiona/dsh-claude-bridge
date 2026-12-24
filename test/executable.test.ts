@@ -3,10 +3,11 @@ import { describe, expect, it } from 'vitest'
 import type { SubprocessHandle, SubprocessOutcome } from '@deepseek-ai/dsh-subprocess'
 import {
   ClaudeExecutableNotFoundError,
-  parseClaudeVersion,
   probeClaudeAuthentication,
   resolveClaudeExecutable,
+  runClaudeDoctor,
 } from '../src/executable.ts'
+import { parseClaudeVersion } from '../src/claude-setup.ts'
 
 function handle(stdout: string, stderr = '', outcome: SubprocessOutcome = { exitCode: 0, signal: null }): SubprocessHandle {
   const makeReader = (text: string) => ({ readFrom: () => ({ text, nextOffset: text.length, lossy: false }) })
@@ -49,7 +50,7 @@ describe('Claude executable resolution', () => {
     })
   })
 
-  it.runIf(process.platform === 'darwin')('falls back after PATH resolution fails', async () => {
+  it('finds a fresh install that the PATH of the running Host does not have yet', async () => {
     const calls: string[] = []
     const runtime = {
       resolveExecutable: async (candidate: string) => {
@@ -60,7 +61,7 @@ describe('Claude executable resolution', () => {
       spawn: () => handle(''),
     }
     const resolved = await resolveClaudeExecutable(runtime)
-    expect(resolved.path).toMatch(/\.local\/bin\/claude$/)
+    expect(resolved.path).toMatch(/\.local[\\/]bin[\\/]claude(\.exe)?$/)
     expect(calls[0]).toBe('claude')
   })
 
@@ -69,7 +70,26 @@ describe('Claude executable resolution', () => {
       resolveExecutable: async () => { throw new Error('missing') },
       spawn: () => handle(''),
     }
-    await expect(resolveClaudeExecutable(runtime)).rejects.toBeInstanceOf(ClaudeExecutableNotFoundError)
+    const missing = await resolveClaudeExecutable(runtime).catch((error: unknown) => error)
+    expect(missing).toBeInstanceOf(ClaudeExecutableNotFoundError)
+    expect((missing as ClaudeExecutableNotFoundError).searched[0]).toBe('claude')
+    expect((missing as Error).message).toContain('https://code.claude.com/docs/en/terminal-guide')
+  })
+})
+
+describe('A path from Settings that does not work', () => {
+  const runtime = {
+    resolveExecutable: async () => { throw new Error('missing') },
+    spawn: () => handle(''),
+  }
+  it.each(['/no/such/claude', 'claude'])('names the path and where to correct it: %s', async path => {
+    const error = await resolveClaudeExecutable(runtime, path).catch((caught: unknown) => caught)
+    expect(error).toBeInstanceOf(ClaudeExecutableNotFoundError)
+    expect((error as Error).message).toContain(path)
+    expect((error as Error).message).toContain('Settings')
+    await expect(runClaudeDoctor(runtime, { configuredPath: path, cwd: '/workspace' })).resolves.toMatchObject({
+      executable: { status: 'missing', searched: [path] },
+    })
   })
 })
 
@@ -100,6 +120,17 @@ describe('Doctor probes', () => {
     })
     expect(JSON.stringify(report)).not.toContain('private@example.com')
     expect(JSON.stringify(report)).not.toContain('secret')
+  })
+
+  it.each([
+    ['{"loggedIn":false,"authMethod":"none"}', 'signed-out'],
+    ['', 'unknown'],
+  ])('reads the answer of a status command that exits with 1: %s', async (stdout, status) => {
+    const runtime = {
+      resolveExecutable: async () => '/claude',
+      spawn: () => handle(stdout, '', { exitCode: 1, signal: null }),
+    }
+    await expect(probeClaudeAuthentication(runtime, '/claude', '/workspace')).resolves.toMatchObject({ status })
   })
 
   it('bounds hostile authentication fields without leaking credentials', async () => {

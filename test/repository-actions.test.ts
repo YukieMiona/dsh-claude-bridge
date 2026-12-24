@@ -85,7 +85,7 @@ describe('repository action service', () => {
       { stdout: 'Resolve auth settings for generated titles\nDrop the fold control\n' },
       { stdout: 'Update repository actions\n' },
     ])
-    const service = new RepositoryActionService(fake, 'C:/bin/claude.exe')
+    const service = new RepositoryActionService(fake, () => 'C:/bin/claude.exe')
     const preview = await service.preview('C:/repo/session')
     await expect(service.generateMessage('C:/repo/session', preview.fingerprint)).resolves.toBe('Update repository actions')
     const command = fake.spawn.mock.calls.at(-1)?.[0]
@@ -117,7 +117,7 @@ describe('repository action service', () => {
     const subject = 'Generate multi-change commit messages and describe pull requests from the branch'
     const fake = runtime([...previewResults(), ...previewResults(), { stdout: '' }, { stdout: `${subject}
 ` }])
-    const service = new RepositoryActionService(fake, 'C:/bin/claude.exe')
+    const service = new RepositoryActionService(fake, () => 'C:/bin/claude.exe')
     const preview = await service.preview('C:/repo/session')
     await expect(service.generateMessage('C:/repo/session', preview.fingerprint)).resolves.toBe(subject)
   })
@@ -128,7 +128,7 @@ describe('repository action service', () => {
       { stdout: '' },
       { stdout: '```\n"Rename the queue dock and fix the token meter"\n\n- Rename ClaudeQueueDock props to match the Host slot.\n- Count cache reads once in the token meter.\n```\n' },
     ])
-    const service = new RepositoryActionService(fake, 'C:/bin/claude.exe')
+    const service = new RepositoryActionService(fake, () => 'C:/bin/claude.exe')
     const preview = await service.preview('C:/repo/session')
     await expect(service.generateMessage('C:/repo/session', preview.fingerprint)).resolves.toBe(
       'Rename the queue dock and fix the token meter\n\n- Rename ClaudeQueueDock props to match the Host slot.\n- Count cache reads once in the token meter.',
@@ -141,7 +141,7 @@ describe('repository action service', () => {
       { stdout: '' },
       { stdout: `Rework the access control\n\n${['- One.', '- Two.', '- Three.', '- Four.', '- Five.', '- Six.'].join('\n')}\n` },
     ])
-    const service = new RepositoryActionService(fake, 'C:/bin/claude.exe')
+    const service = new RepositoryActionService(fake, () => 'C:/bin/claude.exe')
     const preview = await service.preview('C:/repo/session')
     await expect(service.generateMessage('C:/repo/session', preview.fingerprint)).resolves.toBe(
       'Rework the access control\n\n- One.\n- Two.\n- Three.\n- Four.',
@@ -158,7 +158,7 @@ describe('repository action service', () => {
       { stdout: '' },
       { stdout: `${'x'.repeat(130)}\n\n- body\n` },
     ])
-    const service = new RepositoryActionService(fake, 'C:/bin/claude.exe')
+    const service = new RepositoryActionService(fake, () => 'C:/bin/claude.exe')
     const preview = await service.preview('C:/repo/session')
     await expect(service.generateMessage('C:/repo/session', preview.fingerprint)).resolves.toBe('Update 2 repository files')
   })
@@ -171,7 +171,7 @@ describe('repository action service', () => {
       { stdout: 'diff --git a/src/pr.ts b/src/pr.ts\n@@ -0,0 +1 @@\n+export const pr = 1\n' },
       { stdout: 'Title: Generate pull request text from the branch diff\nSummary: Pull request titles and descriptions now come from the branch itself.\n\nChanges:\n- Add a generator that reads base..HEAD.\n- Fix the fingerprint check.\n' },
     ])
-    const service = new RepositoryActionService(fake, 'C:/bin/claude.exe')
+    const service = new RepositoryActionService(fake, () => 'C:/bin/claude.exe')
     const preview = await service.preview('C:/repo/session')
     await expect(service.generatePullRequest('C:/repo/session', preview.fingerprint)).resolves.toEqual({
       title: 'Generate pull request text from the branch diff',
@@ -196,7 +196,7 @@ describe('repository action service', () => {
       { stdout: '' },
       { stdout: 'Here is a title.\n' },
     ])
-    const service = new RepositoryActionService(fake, 'C:/bin/claude.exe')
+    const service = new RepositoryActionService(fake, () => 'C:/bin/claude.exe')
     const preview = await service.preview('C:/repo/session')
     await expect(service.generatePullRequest('C:/repo/session', preview.fingerprint, 'release')).resolves.toEqual({
       title: 'Add the pull request generator',
@@ -213,7 +213,7 @@ describe('repository action service', () => {
       { stdout: '', exitCode: 1 },
       { stdout: 'Title: Update src/a.ts\nSummary: One line.\n\nChanges:\n- Replace old with new.\n' },
     ])
-    const service = new RepositoryActionService(fake, 'C:/bin/claude.exe')
+    const service = new RepositoryActionService(fake, () => 'C:/bin/claude.exe')
     const preview = await service.preview('C:/repo/session')
     await expect(service.generatePullRequest('C:/repo/session', preview.fingerprint)).resolves.toEqual({
       title: 'Update src/a.ts',
@@ -225,7 +225,7 @@ describe('repository action service', () => {
 
   it('rejects a stale fingerprint before staging anything', async () => {
     const fake = runtime(previewResults())
-    const service = new RepositoryActionService(fake, 'claude')
+    const service = new RepositoryActionService(fake, () => 'claude')
     await expect(service.execute('C:/repo', {
       action: 'commit', fingerprint: 'stale', message: 'Update files', includeUnstaged: true,
     })).rejects.toMatchObject({ code: 'repository-changed' })
@@ -244,7 +244,7 @@ describe('repository action service', () => {
       { stdout: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n' },
     ])
     const invalidated = vi.fn()
-    const service = new RepositoryActionService(fake, 'claude', invalidated)
+    const service = new RepositoryActionService(fake, () => 'claude', invalidated)
     const initial = await service.preview('C:/repo')
     await expect(service.execute('C:/repo', {
       action: 'commit', fingerprint: initial.fingerprint, message: 'Update files', includeUnstaged: true,
@@ -260,7 +260,7 @@ describe('repository action service', () => {
     const status = ' M src/a.ts\n?? src/new.ts\nR  src/moved.ts -> src/[x].ts\n M src/keep.ts\n'
     const fake = runtime([...previewResults(status), ...previewResults(status), { stdout: '' }, { stdout: '' }])
     const invalidated = vi.fn()
-    const service = new RepositoryActionService(fake, 'claude', invalidated)
+    const service = new RepositoryActionService(fake, () => 'claude', invalidated)
     const initial = await service.preview('C:/repo')
     await expect(service.execute('C:/repo', {
       action: 'revert', fingerprint: initial.fingerprint, message: '', includeUnstaged: true,
@@ -277,7 +277,7 @@ describe('repository action service', () => {
 
   it('refuses to revert when none of the named files has uncommitted changes', async () => {
     const fake = runtime([...previewResults(), ...previewResults()])
-    const service = new RepositoryActionService(fake, 'claude')
+    const service = new RepositoryActionService(fake, () => 'claude')
     const initial = await service.preview('C:/repo')
     await expect(service.execute('C:/repo', {
       action: 'revert', fingerprint: initial.fingerprint, message: '', includeUnstaged: true, paths: ['committed-only.ts'],
@@ -290,7 +290,7 @@ describe('repository action service', () => {
       ...previewResults('M  src/a.ts\nM  WARP.md\n'),
       { stdout: 'WARP.md\n' },
     ])
-    const service = new RepositoryActionService(fake, 'claude')
+    const service = new RepositoryActionService(fake, () => 'claude')
     const initial = await service.preview('C:/repo')
     await expect(service.execute('C:/repo', {
       action: 'commit', fingerprint: initial.fingerprint, message: 'Update files', includeUnstaged: false,
@@ -299,7 +299,7 @@ describe('repository action service', () => {
 
   it('exposes the upstream and unpushed commits in the preview', async () => {
     const fake = runtime(previewResults())
-    const service = new RepositoryActionService(fake, 'claude')
+    const service = new RepositoryActionService(fake, () => 'claude')
     const preview = await service.preview('C:/repo')
     expect(preview.upstream).toBe('origin/feature/actions')
     expect(preview.unpushedCommits).toEqual([
@@ -319,7 +319,7 @@ describe('repository action service', () => {
       { stdout: '' },
     ])
     const invalidated = vi.fn()
-    const service = new RepositoryActionService(fake, 'claude', invalidated)
+    const service = new RepositoryActionService(fake, () => 'claude', invalidated)
     const initial = await service.preview('C:/repo')
     await expect(service.execute('C:/repo', {
       action: 'push', fingerprint: initial.fingerprint, message: '', includeUnstaged: false,
@@ -337,7 +337,7 @@ describe('repository action service', () => {
       { stdout: '' },
       { stdout: 'https://github.com/owner/repo/pull/7\n' },
     ])
-    const service = new RepositoryActionService(fake, 'claude')
+    const service = new RepositoryActionService(fake, () => 'claude')
     const initial = await service.preview('C:/repo')
     await expect(service.execute('C:/repo', {
       action: 'create-pr', fingerprint: initial.fingerprint, message: 'Update files', includeUnstaged: false,
@@ -362,7 +362,7 @@ describe('repository action service', () => {
       { stdout: '', exitCode: 1 },
       { stdout: '', stderr: 'private remote details', exitCode: 1 },
     ])
-    const service = new RepositoryActionService(fake, 'claude')
+    const service = new RepositoryActionService(fake, () => 'claude')
     const initial = await service.preview('C:/repo')
     await expect(service.execute('C:/repo', {
       action: 'commit-push', fingerprint: initial.fingerprint, message: 'Update files', includeUnstaged: false,
@@ -379,7 +379,7 @@ describe('repository action service', () => {
       { stdout: 'dddddddddddddddddddddddddddddddddddddddd\n' },
       { stdout: 'origin/feature/actions\n' }, { stdout: '' },
     ])
-    const service = new RepositoryActionService(fake, 'claude')
+    const service = new RepositoryActionService(fake, () => 'claude')
     const initial = await service.preview('C:/repo')
     const error = await service.execute('C:/repo', {
       action: 'create-pr', fingerprint: initial.fingerprint, message: 'Update files', includeUnstaged: false,
@@ -397,7 +397,7 @@ describe('repository pull request merge', () => {
   it('merges the branch PR through gh with the selected method', async () => {
     const fake = runtime([...previewResults(), ...previewResults(), { stdout: '' }])
     const invalidated = vi.fn()
-    const service = new RepositoryActionService(fake, 'claude', invalidated)
+    const service = new RepositoryActionService(fake, () => 'claude', invalidated)
     const preview = await service.preview('C:/repo')
     await expect(service.execute('C:/repo', {
       action: 'merge-pr', fingerprint: preview.fingerprint, message: '', includeUnstaged: false, mergeMethod: 'squash',
@@ -409,7 +409,7 @@ describe('repository pull request merge', () => {
 
   it('merges as an administrator when asked, bypassing branch protection', async () => {
     const fake = runtime([...previewResults(), ...previewResults(), { stdout: '' }])
-    const service = new RepositoryActionService(fake, 'claude', vi.fn())
+    const service = new RepositoryActionService(fake, () => 'claude', vi.fn())
     const preview = await service.preview('C:/repo')
     await service.execute('C:/repo', {
       action: 'merge-pr', fingerprint: preview.fingerprint, message: '', includeUnstaged: false, mergeMethod: 'merge', admin: true,
@@ -419,7 +419,7 @@ describe('repository pull request merge', () => {
 
   it('merges a named pull request rather than the current branch when a number is given', async () => {
     const fake = runtime([...previewResults(), ...previewResults(), { stdout: '' }])
-    const service = new RepositoryActionService(fake, 'claude', vi.fn())
+    const service = new RepositoryActionService(fake, () => 'claude', vi.fn())
     const preview = await service.preview('C:/repo')
     await service.execute('C:/repo', {
       action: 'merge-pr', fingerprint: preview.fingerprint, message: '', includeUnstaged: false, mergeMethod: 'squash', pullNumber: 2086,
@@ -429,7 +429,7 @@ describe('repository pull request merge', () => {
 
   it('rejects unknown merge methods before touching gh', async () => {
     const fake = runtime([...previewResults(), ...previewResults()])
-    const service = new RepositoryActionService(fake, 'claude')
+    const service = new RepositoryActionService(fake, () => 'claude')
     const preview = await service.preview('C:/repo')
     await expect(service.execute('C:/repo', {
       action: 'merge-pr', fingerprint: preview.fingerprint, message: '', includeUnstaged: false,
@@ -442,7 +442,7 @@ describe('repository pull request merge', () => {
       stderr: 'X Pull request #12 is not mergeable: the base branch policy prohibits the merge.\n',
       exitCode: 1,
     }])
-    const service = new RepositoryActionService(fake, 'claude')
+    const service = new RepositoryActionService(fake, () => 'claude')
     const preview = await service.preview('C:/repo')
     await expect(service.execute('C:/repo', {
       action: 'merge-pr', fingerprint: preview.fingerprint, message: '', includeUnstaged: false, mergeMethod: 'merge',
@@ -469,7 +469,7 @@ describe('repository branch update', () => {
 
   it('rebases onto the base branch by default and pushes with --force-with-lease', async () => {
     const fake = runtime(updateResults())
-    const service = new RepositoryActionService(fake, 'claude')
+    const service = new RepositoryActionService(fake, () => 'claude')
     const preview = await service.preview('C:/repo')
     await expect(service.execute('C:/repo', {
       action: 'update-branch', fingerprint: preview.fingerprint, message: '', includeUnstaged: false, baseBranch: 'master',
@@ -482,7 +482,7 @@ describe('repository branch update', () => {
 
   it('merges the base branch and pushes the merge commit when asked to merge', async () => {
     const fake = runtime(updateResults())
-    const service = new RepositoryActionService(fake, 'claude')
+    const service = new RepositoryActionService(fake, () => 'claude')
     const preview = await service.preview('C:/repo')
     await expect(service.execute('C:/repo', {
       action: 'update-branch', fingerprint: preview.fingerprint, message: '', includeUnstaged: false, baseBranch: 'master', mergeMethod: 'merge',
@@ -503,7 +503,7 @@ describe('repository branch update', () => {
       { stdout: '', exitCode: 1 },
       { stdout: 'src/a.ts\0src/b.ts\0' },
     ])
-    const service = new RepositoryActionService(fake, 'claude')
+    const service = new RepositoryActionService(fake, () => 'claude')
     const preview = await service.preview(cwd)
     await expect(service.execute(cwd, {
       action: 'update-branch', fingerprint: preview.fingerprint, message: '', includeUnstaged: false, baseBranch: 'master',
@@ -513,7 +513,7 @@ describe('repository branch update', () => {
 
   it('rejects dirty trees and missing base branches before merging', async () => {
     const dirty = runtime([...previewResults(), ...previewResults()])
-    const dirtyService = new RepositoryActionService(dirty, 'claude')
+    const dirtyService = new RepositoryActionService(dirty, () => 'claude')
     const dirtyPreview = await dirtyService.preview('C:/repo')
     await expect(dirtyService.execute('C:/repo', {
       action: 'update-branch', fingerprint: dirtyPreview.fingerprint, message: '', includeUnstaged: false, baseBranch: 'master',
@@ -521,7 +521,7 @@ describe('repository branch update', () => {
     expect(dirty.spawn.mock.calls.every(call => !call[0].argv.includes('fetch'))).toBe(true)
 
     const missing = runtime([...previewResults(''), ...previewResults('')])
-    const missingService = new RepositoryActionService(missing, 'claude')
+    const missingService = new RepositoryActionService(missing, () => 'claude')
     const missingPreview = await missingService.preview('C:/repo')
     await expect(missingService.execute('C:/repo', {
       action: 'update-branch', fingerprint: missingPreview.fingerprint, message: '', includeUnstaged: false,
@@ -550,7 +550,7 @@ describe('stopped operation resolution', () => {
       { stdout: 'origin/feature/actions\n' },
       { stdout: '' },
     ])
-    const service = new RepositoryActionService(fake, 'claude')
+    const service = new RepositoryActionService(fake, () => 'claude')
     // No preview: a stopped rebase detaches HEAD, which the preview refuses.
     await expect(service.execute('C:/repo', {
       action: 'resolve-continue', fingerprint: '', message: '', includeUnstaged: false, push: true,
@@ -565,7 +565,7 @@ describe('stopped operation resolution', () => {
       { stdout: `C:/repo\n${gitDir}\n` },
       { stdout: 'src/a.ts\0' },
     ])
-    await expect(new RepositoryActionService(fake, 'claude').execute('C:/repo', {
+    await expect(new RepositoryActionService(fake, () => 'claude').execute('C:/repo', {
       action: 'resolve-continue', fingerprint: '', message: '', includeUnstaged: false,
     })).rejects.toMatchObject({ code: 'unresolved-conflicts' })
   })
@@ -582,7 +582,7 @@ describe('stopped operation resolution', () => {
       { stdout: 'src/b.ts\0' },
       { stdout: `${head}\n` },
     ])
-    await expect(new RepositoryActionService(fake, 'claude').execute(cwd, {
+    await expect(new RepositoryActionService(fake, () => 'claude').execute(cwd, {
       action: 'resolve-continue', fingerprint: '', message: '', includeUnstaged: false, push: true,
     })).resolves.toEqual({ commit: head, pushed: false, conflicts: [conflict] })
   })
@@ -595,7 +595,7 @@ describe('stopped operation resolution', () => {
       { stdout: '' },
       { stdout: `${head}\n` },
     ])
-    await expect(new RepositoryActionService(fake, 'claude').execute('C:/repo', {
+    await expect(new RepositoryActionService(fake, () => 'claude').execute('C:/repo', {
       action: 'resolve-abort', fingerprint: '', message: '', includeUnstaged: false, push: true,
     })).resolves.toEqual({ commit: head, pushed: false })
     expect(fake.spawn.mock.calls[1]?.[0].argv).toEqual(['C:/bin/git.exe', 'merge', '--abort'])
@@ -605,7 +605,7 @@ describe('stopped operation resolution', () => {
   it('refuses when git is holding no operation at all', async () => {
     const gitDir = await mkdtemp(join(tmpdir(), 'dsh-claude-gitdir-'))
     const fake = runtime([{ stdout: `C:/repo\n${gitDir}\n` }])
-    await expect(new RepositoryActionService(fake, 'claude').execute('C:/repo', {
+    await expect(new RepositoryActionService(fake, () => 'claude').execute('C:/repo', {
       action: 'resolve-abort', fingerprint: '', message: '', includeUnstaged: false,
     })).rejects.toMatchObject({ code: 'no-operation' })
   })

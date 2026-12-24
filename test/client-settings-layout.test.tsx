@@ -127,7 +127,7 @@ describe('settings page layouts', () => {
     const reloading = [...page.querySelectorAll('[data-setting]')]
       .filter(node => node.querySelector('[data-effect]')?.getAttribute('aria-label') === en.effectReload)
       .map(node => node.getAttribute('data-setting'))
-    expect(reloading).toEqual(['config:keeper', 'config:executablePath'])
+    expect(reloading).toEqual(['config:keeper'])
     expect(page.querySelectorAll('.dsh-claude-clean-desc')).toHaveLength(0)
   })
 

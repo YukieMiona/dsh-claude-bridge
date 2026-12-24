@@ -22,6 +22,7 @@ import type { ApprovalService } from '@deepseek-ai/dsh-user-approval'
 import type { UserQuestionService } from '@deepseek-ai/dsh-user-questions'
 import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import { AsyncQueue } from './async-queue.ts'
+import { signInHelp } from './claude-setup.ts'
 import { isGatewayModel } from './magpie.ts'
 import { isClaudeProvider, API_RETRY_TITLE, CLAUDE_CODE_PROVIDER, DEFAULT_CLAUDE_RENDER_MODE, TASK_TOOL_NAMES, type ClaudeRenderMode } from './constants.ts'
 import {
@@ -146,7 +147,12 @@ export type ClaudeSupervisorState =
   | 'disposed'
 
 export interface ClaudeSupervisorConfig {
+  /** Where Claude Code was at the last lookup; empty when it was not found. */
   executablePath: string
+  /** Looks Claude Code up again before each process start, so a new install or
+   *  a changed path needs no Host restart. Rejects with the text that tells the
+   *  user what to do. Undefined: `executablePath` is used as it is. */
+  locateExecutable?: () => Promise<string>
   idleTimeoutMs: number
   maxProcesses: number
   defaultModel: string
@@ -2880,6 +2886,7 @@ export class ClaudeSupervisor {
     timing?: HandoffTiming,
   ): Promise<SupervisorEntry> {
     const sessionId = agent.id as string
+    const executablePath = await this.#config.locateExecutable?.() ?? this.#config.executablePath
     const cwd = agentCwd(agent)
     const input = new AsyncQueue<SDKUserMessage>()
     const lifetime = new AbortController()
@@ -2972,7 +2979,7 @@ export class ClaudeSupervisor {
     const keeperLaunch = attachKeeper === undefined ? configuredKeeper : { ...configuredKeeper, attach: attachKeeper }
     if (signalAborted(signal) || signalAborted(cancellationSignal)) throw abortFailure()
     const options: ClaudeOptions = {
-      pathToClaudeCodeExecutable: this.#config.executablePath,
+      pathToClaudeCodeExecutable: executablePath,
       cwd,
       settingSources: ['user', 'project', 'local'],
       systemPrompt: { type: 'preset', preset: 'claude_code', append: systemPromptAppend(timelineProgressMode()) },
@@ -3009,7 +3016,7 @@ export class ClaudeSupervisor {
         }],
       },
       abortController: lifetime,
-      spawnClaudeCodeProcess: createManagedClaudeSpawner(this.#runtime, this.#config.executablePath, process => {
+      spawnClaudeCodeProcess: createManagedClaudeSpawner(this.#runtime, executablePath, process => {
         entry.process = process
       }, undefined, extraEnv, keeperLaunch === undefined ? undefined : { ...keeperLaunch, sessionId: entry.sessionId }),
       ...(binding === undefined || startFresh ? {} : {
@@ -4214,9 +4221,10 @@ export class ClaudeSupervisor {
       await this.#upsertTranscriptText(active)
       await this.#flushTranscript(active)
       const collected = result.errors?.filter(entry => entry.trim().length > 0).join('\n')
-      const message = (collected !== undefined && collected.length > 0 ? collected : undefined)
+      const reported = (collected !== undefined && collected.length > 0 ? collected : undefined)
         ?? result.failureDetail
         ?? (result.terminalReason !== undefined ? `Claude Code failed the turn (${result.terminalReason})` : 'Claude Code failed the turn')
+      const message = signInHelp(reported) ?? reported
       await this.#appendSafely(active, {
         kind: 'error',
         phase: 'failed',

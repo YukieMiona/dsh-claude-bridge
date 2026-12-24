@@ -17,6 +17,8 @@ function context(): Context & { captured: Captured } {
   const captured: Captured = { handler: async () => {} }
   return {
     captured,
+    agents: { list: () => [] },
+    get: () => undefined,
     effect: (register: () => unknown) => {
       const dispose = register() as Captured
       captured.handler = dispose.handler
@@ -54,7 +56,7 @@ function request(headers: Record<string, string>): IncomingMessage {
 }
 
 const runtime = {
-  resolveExecutable: vi.fn(async () => { throw new Error('must not probe again') }),
+  resolveExecutable: vi.fn(async () => { throw new Error('missing') }),
   spawn: vi.fn(),
 } as unknown as ExecutableRuntime
 
@@ -68,7 +70,7 @@ describe('Claude Doctor Web route', () => {
       defaultModel: 'default',
       idleTimeoutMs: 1_000,
       maxProcesses: 4,
-    }, { step: 'executable', error: new Error('Claude Code executable not found') })
+    }, () => undefined)
     const res = response()
     await ctx.captured.handler(request({ host: 'localhost:56454' }), res)
     expect(res.statusCode).toBe(200)
@@ -94,7 +96,7 @@ describe('Claude Doctor Web route', () => {
       defaultModel: 'default',
       idleTimeoutMs: 1_000,
       maxProcesses: 4,
-    }, { step: 'initialization', error: new Error('an adapter for provider "claude" is already registered') })
+    }, () => undefined, { error: new Error('an adapter for provider "claude" is already registered') })
     const res = response()
     await ctx.captured.handler(request({ host: 'localhost:56454' }), res)
     expect(res.statusCode).toBe(200)
@@ -111,7 +113,7 @@ describe('Claude Doctor Web route', () => {
       defaultModel: 'default',
       idleTimeoutMs: 1_000,
       maxProcesses: 4,
-    }, { step: 'executable', error: new Error('Claude Code executable not found') })
+    }, () => undefined)
     for (const headers of [
       { host: 'rebinding.example:56454', origin: 'http://rebinding.example:56454' },
       { host: 'localhost:56454', origin: 'http://rebinding.example:56454' },

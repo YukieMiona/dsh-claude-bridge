@@ -1641,6 +1641,42 @@ describe('Claude supervisor', () => {
     await runtime.dispose()
   })
 
+  it('says where to sign in when Claude Code asks for its own /login command', async () => {
+    const transport = factory()
+    const owner = fakeAgent()
+    const runtime = supervisor(transport.create)
+    const output = await runtime.runTurn({ agent: owner.agent, prompt: 'hello' })
+    transport.queries[0]!.push(init())
+    transport.queries[0]!.push({ ...result('Not logged in · Please run /login'), is_error: true, terminal_reason: 'api_error' } as SDKMessage)
+    const error = await collect(output).catch((caught: unknown) => caught) as Error
+    expect(error.message).toContain('open a terminal, type claude')
+    expect(error.message).not.toContain('/login')
+    await runtime.dispose()
+  })
+
+  it('looks Claude Code up at each process start, so a new install needs no restart', async () => {
+    const transport = factory()
+    const owner = fakeAgent()
+    const runtime = supervisor(transport.create)
+    let installed: string | undefined
+    Object.assign(configs.get(runtime)!, {
+      executablePath: '',
+      locateExecutable: async () => {
+        if (installed === undefined) throw new Error('install Claude Code')
+        return installed
+      },
+    })
+    await expect(runtime.runTurn({ agent: owner.agent, prompt: 'hello' })).rejects.toThrow('install Claude Code')
+    expect(transport.queries).toHaveLength(0)
+    installed = '/home/user/.local/bin/claude'
+    const output = await runtime.runTurn({ agent: owner.agent, prompt: 'hello again' })
+    expect(transport.queries[0]!.options).toMatchObject({ pathToClaudeCodeExecutable: installed })
+    transport.queries[0]!.push(init())
+    transport.queries[0]!.push(result('hi'))
+    await collect(output)
+    await runtime.dispose()
+  })
+
   it('surfaces the terminal reason for an is_error failure result', async () => {
     const transport = factory()
     const owner = fakeAgent()
