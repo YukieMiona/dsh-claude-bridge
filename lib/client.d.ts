@@ -93,6 +93,8 @@ declare const en: {
   readonly checkFailed: "Failed";
   readonly checkNotRun: "Not run";
   readonly checkMissing: "Not found";
+  readonly claudeMissingHelp: string;
+  readonly claudePathHelp: string;
   readonly configReadOnly: "Plugin configuration is read-only here.";
   readonly toolsSummary: "{on} of {total} on";
   readonly toolsManage: "Manage";
