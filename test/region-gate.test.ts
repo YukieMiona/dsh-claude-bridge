@@ -261,6 +261,28 @@ describe('while a Claude process runs', () => {
     expect(first.targets.length).toBeGreaterThanOrEqual(2)
   })
 
+  it('ends only the processes that can use the way out of the unsupported answer', async () => {
+    const [oldTrace, newTrace] = [await traceServer({ ipv6: false }), await traceServer({ ipv6: false })]
+    const [before, now] = [await proxyServer(oldTrace.port), await proxyServer(newTrace.port)]
+    let proxy: string = before.address
+    const gate = new RegionGate({ enabled: () => true, proxy: () => proxy, endpoint: oldTrace.endpoint, recheckMs: 10 })
+    const first = running(gate)
+    proxy = now.address
+    const second = running(gate)
+    oldTrace.answer = () => 'CN'
+    await vi.waitFor(() => { expect(first.stop).toHaveBeenCalledOnce() })
+    await pause(40)
+    expect(second.stop).not.toHaveBeenCalled()
+
+    // A process that started with another proxy follows the settings too.
+    oldTrace.answer = () => 'US'
+    const third = running(gate)
+    third.startedWith(before.address)
+    newTrace.answer = () => 'CN'
+    await vi.waitFor(() => { expect(second.stop).toHaveBeenCalledOnce() })
+    expect(third.stop).toHaveBeenCalledOnce()
+  })
+
   it('asks at once through the proxy of a process that started before a restart, while the answer for another one stands', async () => {
     const trace = await traceServer({ ipv6: false })
     const before = await proxyServer(trace.port)

@@ -311,7 +311,7 @@ export class RegionGate {
       this.#pending.delete(proxy)
       if (verdict.kind === 'allowed') this.#kept = { proxy, region: verdict.region, at: this.#now() }
       else if (this.#kept?.proxy === proxy) this.#kept = undefined
-      if (verdict.kind === 'unsupported' && this.#options.enabled()) this.#stopAll(new ClaudeRegionBlockedError({ kind: 'unsupported', region: verdict.region }, true))
+      if (verdict.kind === 'unsupported' && this.#options.enabled()) this.#stopUsing(proxy, new ClaudeRegionBlockedError({ kind: 'unsupported', region: verdict.region }, true))
       return verdict
     })
     this.#pending.set(proxy, asked)
@@ -380,8 +380,13 @@ export class RegionGate {
     this.#timer.unref?.()
   }
 
-  #stopAll(error: ClaudeRegionBlockedError): void {
-    for (const stop of [...this.#running.keys()]) {
+  /** End the processes that can go out through `proxy`: the ones that started
+   *  with it, and every one when the settings name it now, because a running
+   *  Claude Code follows the settings. */
+  #stopUsing(proxy: string | undefined, error: ClaudeRegionBlockedError): void {
+    const all = proxy === this.#options.proxy()
+    for (const [stop, started] of [...this.#running]) {
+      if (!all && started !== proxy) continue
       this.#running.delete(stop)
       try {
         stop(error)
