@@ -66,6 +66,14 @@ vi.mock('../src/client/jira-api.ts', () => ({
   disconnectJira: vi.fn(),
 }))
 
+vi.mock('../src/client/phone-notice-api.ts', () => ({
+  loadPhoneNotice: vi.fn(async () => ({ configured: false, delayMs: 60_000, withTitle: false })),
+  savePhoneNotice: vi.fn(async () => ({ configured: true, host: 'ntfy.example', delayMs: 60_000, withTitle: false })),
+  setPhoneNotice: vi.fn(),
+  deletePhoneNotice: vi.fn(),
+  testPhoneNotice: vi.fn(async () => ({ ok: false, detail: 'HTTP 404' })),
+}))
+
 const { ClaudeCodeSettings, SETTINGS_TABS } = await import('../src/client/ClaudeCodeSettings.tsx')
 const transport = await import('../src/client/plugin-transport.ts')
 
@@ -311,6 +319,37 @@ describe('settings page states', () => {
     await fill(token, 'secret')
     await act(async () => { token.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })) })
     expect(jira.connectJira).toHaveBeenCalledTimes(1)
+  })
+
+  it('offers to read the phone notice again, and still takes an address, after a failed read', async () => {
+    const phone = await import('../src/client/phone-notice-api.ts')
+    vi.mocked(phone.loadPhoneNotice).mockRejectedValueOnce(new Error('offline'))
+    const page = await tabRows(await render(), 'connections')
+    const group = page.querySelector(`[data-group="${en.phoneNotices}"]`)!
+    expect((row(page, 'phone:url').querySelector('input') as HTMLInputElement).disabled).toBe(false)
+    vi.mocked(phone.loadPhoneNotice).mockResolvedValueOnce({ configured: true, host: 'ntfy.example', delayMs: 60_000, withTitle: false })
+    const retry = [...group.querySelectorAll('[role=alert] button')].find(button => button.textContent === en.retry) as HTMLButtonElement
+    await act(async () => { retry.click() })
+    expect(group.textContent).toContain('ntfy.example')
+    expect(group.querySelector('[role=alert]')).toBeNull()
+  })
+
+  it('saves a phone notice address, then shows its host only and what a test answered', async () => {
+    const phone = await import('../src/client/phone-notice-api.ts')
+    const page = await tabRows(await render(), 'connections')
+    const input = row(page, 'phone:url').querySelector('input') as HTMLInputElement
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'https://ntfy.example/topic')
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await act(async () => { input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })) })
+    expect(phone.savePhoneNotice).toHaveBeenCalledWith('https://ntfy.example/topic', 'en')
+    const group = page.querySelector(`[data-group="${en.phoneNotices}"]`)!
+    expect(group.textContent).toContain('ntfy.example')
+    expect(input.value).toBe('')
+    const test = [...group.querySelectorAll('button')].find(button => button.textContent === en.phoneTest)!
+    await act(async () => { test.click() })
+    expect(group.textContent).toContain('Test failed: HTTP 404')
   })
 
   it('picks the default model from the composer\'s list', async () => {

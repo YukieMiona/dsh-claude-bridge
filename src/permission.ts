@@ -15,6 +15,10 @@ import { planFeedbackMessage, planNotesText, type PlanFeedbackGate } from './pla
 export type ApprovalRequester = Pick<ApprovalService, 'request'>
 export type PermissionQuestionAsker = Pick<UserQuestionService, 'ask'>
 
+/** The tool a permission question asks about, keyed by the question object:
+ *  the Host's question request names none (phone-notices.ts). */
+export const permissionQuestionTools = new WeakMap<object, string>()
+
 /** The answers of a permission question that offers a lasting grant. */
 const ALLOW_ONCE = 'Allow once'
 const REJECT = 'Reject'
@@ -313,7 +317,7 @@ export function createPermissionBridge(
       const asked: Promise<ApprovalOutcome | 'allowed-always' | 'rejected-always'> = alreadyFullAccess
         ? Promise.resolve<ApprovalOutcome>('allowed-once')
         : rule !== undefined
-          ? askWithAlways(questions!, active.agent, reason, `Always allow ${rule} ${alwaysScope(options.suggestions!)}`, `Always reject ${rule}`, scopeDetail(rule, input), options.signal)
+          ? askWithAlways(questions!, active.agent, toolName, reason, `Always allow ${rule} ${alwaysScope(options.suggestions!)}`, `Always reject ${rule}`, scopeDetail(rule, input), options.signal)
           : approval.request({
             agent: active.agent,
             toolName,
@@ -463,13 +467,18 @@ function isShapeRefusal(error: unknown): boolean {
 async function askWithAlways(
   questions: PermissionQuestionAsker,
   agent: Agent,
+  toolName: string,
   reason: string,
   always: string,
   rejectAlways: string,
   detail: string,
   signal: AbortSignal,
 ): Promise<ApprovalOutcome | 'allowed-always' | 'rejected-always'> {
-  const ask = (shape: 'remember' | 'always') => questions.ask({ agent, signal, questions: [permissionQuestion(shape, reason, always, rejectAlways, detail)] })
+  const ask = (shape: 'remember' | 'always') => {
+    const question = permissionQuestion(shape, reason, always, rejectAlways, detail)
+    permissionQuestionTools.set(question, toolName)
+    return questions.ask({ agent, signal, questions: [question] })
+  }
   let response
   try {
     try {

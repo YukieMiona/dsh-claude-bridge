@@ -103,6 +103,18 @@ Claude 回答你，就全部完成了。
 
 如果表里没有你的问题，[告诉我们](https://github.com/YukieMiona/dsh-claude-link/issues/new/choose)。你需要一个 GitHub 账号。
 
+## 手机通知
+
+Claude 完成一轮或在等你时，Claude Link 可以给手机发通知。不用打开 DSH 页面。保存 webhook 地址以前，这个功能是关闭的。
+
+1. 打开「设置」，进入「Claude Link」的「连接」。
+2. 在「手机通知」里填地址，点「保存」。
+3. 点「发送测试」。
+
+用 ntfy 应用时，地址写成 `https://ntfy.sh/<topic>?tpl=1&t={{.title}}&m={{.message}}`。这个地址格式没有在 ntfy 上测试过。知道 topic 名字的人都能读通知，所以要用一个长的随机名字。也可以用 Home Assistant 的 webhook 地址。
+
+通知里有一句固定的话、要批准的工具名和你的 DSH 页面地址。打开「带会话标题」后才有会话标题。DSH 会把你的第一条消息当作标题。等待期间回答了，提问和批准的通知就取消。发了新消息，这一轮结束的通知就取消。重启 DSH 也会取消。
+
 ## 更多
 
 - [全部功能](docs/features.md)（英文）

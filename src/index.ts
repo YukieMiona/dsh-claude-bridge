@@ -50,6 +50,8 @@ import { registerClaudeClientDiagnosticsRoute } from './client-diagnostics-route
 import { registerClaudeRewindRoute } from './rewind-routes.ts'
 import { registerClaudeRecapRoute } from './away-summary-routes.ts'
 import { summarizeAway } from './away-summary.ts'
+import { mountPhoneNotices, PhoneNotifier, PhoneNoticeStore } from './phone-notices.ts'
+import { registerClaudePhoneNoticeRoutes } from './phone-notices-routes.ts'
 import { awaySummaryOn, awaySummaryRoute } from './live-settings.ts'
 import { registerClaudeBackgroundTaskRoute } from './background-task-routes.ts'
 import { registerClaudePermissionModeRoute } from './permission-mode-routes.ts'
@@ -804,6 +806,14 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       write(0, true)
     }
   }, 'dsh-claude: activity file')
+  const phoneNoticeStore = new PhoneNoticeStore(dshHomePath('plugins', 'dsh-claude', 'phone-notices.json'))
+  ctx.effect(() => mountPhoneNotices(ctx, {
+    notifier: new PhoneNotifier({ store: phoneNoticeStore, warn: message => { ctx.logger.warn(message) } }),
+    ownsSession: sessionId => {
+      const agent = ctx.agents.get(sessionId as never)
+      return agent !== undefined && ctx.agentPresets.composedPreset(agent.ctx) === CLAUDE_CODE_PRESET_ID
+    },
+  }), 'dsh-claude: phone notices')
   ctx.effect(() => () => reviewComments.dispose(), 'dsh-claude: review comments store')
   ctx.effect(() => () => supervisor.dispose(), 'dsh-claude: process supervisor')
   ctx.effect(() => () => repositoryStatus.dispose(), 'dsh-claude: repository status cache')
@@ -940,6 +950,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       const agent = webCtx.agents.get(sessionId as never)
       return agent === undefined || webCtx.agentPresets.composedPreset(agent.ctx) !== CLAUDE_CODE_PRESET_ID ? undefined : agent
     }
+    registerClaudePhoneNoticeRoutes(webCtx, phoneNoticeStore)
     registerClaudeRecapRoute(webCtx, {
       eventsFor: sessionId => claudeAgent(sessionId)?.session.snapshotEvents(),
       enabled: () => awaySummaryOn(),

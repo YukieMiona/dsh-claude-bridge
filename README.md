@@ -103,6 +103,18 @@ When Claude answers, you are done.
 
 If your problem is not in the table, [tell us](https://github.com/YukieMiona/dsh-claude-link/issues/new/choose). You need a GitHub account.
 
+## Phone notices
+
+Claude Link can send a notice to your phone when Claude finishes a turn, or waits for your permission or answer. No DSH page has to be open. It is off until you save a webhook address.
+
+1. Open **Settings**, then **Claude Link**, then **Connections**.
+2. Enter the address under **Phone notices** and click **Save**.
+3. Click **Send a test**.
+
+For the ntfy app, use `https://ntfy.sh/<topic>?tpl=1&t={{.title}}&m={{.message}}`. This address form is not tested with ntfy itself. Anyone who knows the topic name can read it, so choose a long random name. A Home Assistant webhook address also works.
+
+A notice holds one fixed line, the tool name for a permission, and the address of your DSH page. It holds the session title only if you turn on **Include the session title**. DSH can use your first message as the title. An answer during the wait drops the notice of a permission or a question. A new message drops the notice of a finished turn. A restart of DSH also drops it.
+
 ## More
 
 - [All features](docs/features.md)

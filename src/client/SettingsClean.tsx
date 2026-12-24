@@ -284,7 +284,7 @@ export function CleanSwitch({ checked, label, disabled, onChange }: { checked: b
   return <Switch checked={checked} label={label} disabled={disabled === true} onChange={onChange} />
 }
 
-function CleanSegmented({ value, options, label, disabled, onChange }: {
+export function CleanSegmented({ value, options, label, disabled, onChange }: {
   value: string
   options: readonly { value: string; label: string }[]
   label: string

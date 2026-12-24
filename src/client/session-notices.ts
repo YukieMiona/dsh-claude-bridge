@@ -1,7 +1,8 @@
 // Title mark adapted from oh-my-claude 1.7.2 (MIT, copyright 2026 lcestou).
 
-/** What a session waits on: a turn end or an ask. */
-export type SessionNoticeEvent = 'finished' | 'failed' | 'permission' | 'question'
+import type { SessionNoticeEvent } from '../constants.ts'
+
+export type { SessionNoticeEvent }
 
 /** The part of one Host status-table row (`uiSession.sessionStatus`) read here. */
 export interface NoticeStatusRow {
