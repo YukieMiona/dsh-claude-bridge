@@ -169,8 +169,9 @@ export function mountLateStepInputs(
    *  after a stop the owner keeps the queue (DSH Stop passes `keepInbox`),
    *  and after a restart the next Host picks it up. */
   const failed = new Set<string>()
-  /** The first queued message when a wake opened its turn, by session. */
-  const woken = new Map<string, string>()
+  /** By session, the message whose turn the last wake opened, and whether
+   *  that turn sent it back here because the Claude turn still ran. */
+  const woken = new Map<string, { readonly id: string; sentBack: boolean }>()
 
   /** Queue `messages` for the next turn in one write, and track them. Input
    *  of a first step goes back to the head, where DSH took it: behind the
@@ -187,6 +188,8 @@ export function mountLateStepInputs(
     const ids = left.get(sessionId) ?? new Set<string>()
     for (const message of messages) ids.add(message.id as string)
     left.set(sessionId, ids)
+    const opened = woken.get(sessionId)
+    if (opened !== undefined && messages.some(message => message.id === opened.id)) opened.sentBack = true
   }
 
   /** An idle agent whose last turn failed, with input left in its queue: open
@@ -211,12 +214,14 @@ export function mountLateStepInputs(
     const first = queue[0]
     const last = queue.at(-1)
     if (first === undefined || last === undefined || !queue.some(message => ids.has(message.id as string))) return
-    // The turn the last wake opened failed before it took its first message
-    // (no model, a failed system prompt, a failed step hook), and DSH put the
-    // message back first. Another wake would fail the same way without end,
-    // so the queue waits for the owner, as after a stop (PR #10 review,
-    // 2026-12-17).
-    if (first.id === opened) return
+    // The turn the last wake opened failed, and its message is first again.
+    // Either DSH gave it back, because the turn failed before it took it (no
+    // model, a failed system prompt, a failed step hook), or this hook sent
+    // it back while the Claude turn ran. Another wake would go the same way
+    // without end, so the queue waits for the owner, as after a stop. Only
+    // the end of that Claude turn makes the next one different (PR #10
+    // review, 2026-12-17 and 2026-12-24).
+    if (first.id === opened?.id && (!opened.sentBack || target.isBusy(sessionId))) return
     let removed = false
     try {
       removed = agent.inbox.remove(last.id)
@@ -236,12 +241,10 @@ export function mountLateStepInputs(
     }
     // Left input still queued keeps its wake: the turn just opened can fail
     // too, and then nothing opens a turn for it (PR #10 review, 2026-12-17).
-    // A wake opens a turn only when the last one took its first message, so
-    // a run of failures ends with the queue or with that check.
+    // A run of failures ends with the queue or with the check above.
+    woken.set(sessionId, { id: first.id as string, sentBack: false })
     const still = new Set(agent.inbox.nextTurn.map(message => message.id as string).filter(id => ids.has(id)))
-    if (still.size === 0) return
-    left.set(sessionId, still)
-    woken.set(sessionId, first.id as string)
+    if (still.size > 0) left.set(sessionId, still)
   }
 
   /** Hand `messages` to the session's running Claude turn; whether it took
@@ -307,10 +310,13 @@ export function mountLateStepInputs(
   const stopTurn = ctx.on('session/event', (session, event) => {
     if (event.type !== 'turn/end') return
     const sessionId = session.id as string
-    if (!left.has(sessionId)) return
     const reason = (event.data as { reason?: { kind?: string } }).reason
-    if (reason?.kind === 'error') failed.add(sessionId)
-    else failed.delete(sessionId)
+    if (reason?.kind !== 'error') {
+      failed.delete(sessionId)
+      woken.delete(sessionId)
+    } else if (left.has(sessionId)) {
+      failed.add(sessionId)
+    }
   })
 
   const stopStatus = ctx.on('agent/status', ({ agent, status }) => {

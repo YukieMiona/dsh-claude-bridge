@@ -608,6 +608,51 @@ describe('input between Claude steps', () => {
     expect(nextTurn.map(message => message.id)).toEqual(['m-1', 'm-2'])
   })
 
+  it('opens the turn for its message again when the Claude turn that sent it back has ended', async () => {
+    // The opened turn went on with the held steps of a Claude turn that takes
+    // no prompt, and put its message back at the head. Then that Claude turn
+    // failed. The wake took the message for one that DSH had given back.
+    const target = { canSteer: false, busy: true }
+    const { agent, raw, nextTurn, opened } = stepAgent()
+    const { preStep, turnEnded, idle } = mountStep(target)
+    const first = userMessage('first', 'm-1')
+    const second = userMessage('second', 'm-2')
+    await preStep(agent, [first, second], 1)
+    turnEnded({ kind: 'error', error: { message: 'the step failed', code: 'UNKNOWN' } })
+    raw.status = 'idle'
+    idle(agent)
+    await settle()
+    expect(opened).toEqual([first])
+    raw.status = 'running'
+    await preStep(agent, [first], 1)
+    expect(nextTurn).toEqual([first, second])
+    target.busy = false
+    turnEnded({ kind: 'error', error: { message: 'Claude Code turn failed', code: 'UNKNOWN' } })
+    raw.status = 'idle'
+    idle(agent)
+    await settle()
+    expect(opened).toEqual([first, first])
+    expect(nextTurn).toEqual([second])
+  })
+
+  it('opens no turn after turn while the Claude turn sends the message back', async () => {
+    const { agent, raw, nextTurn, opened } = stepAgent()
+    const { preStep, turnEnded, idle } = mountStep({ canSteer: false, busy: true })
+    const only = userMessage('only', 'm-1')
+    await preStep(agent, [only], 1)
+    for (let failure = 0; failure < 3; failure += 1) {
+      turnEnded({ kind: 'error', error: { message: 'the step failed', code: 'UNKNOWN' } })
+      raw.status = 'idle'
+      idle(agent)
+      await settle()
+      if (nextTurn.length > 0) break
+      raw.status = 'running'
+      await preStep(agent, [only], 1)
+    }
+    expect(opened).toEqual([only])
+    expect(nextTurn).toEqual([only])
+  })
+
   it('opens no second turn when the opened turn completes', async () => {
     const { agent, raw, nextTurn, followups } = stepAgent()
     const { preStep, turnEnded, idle } = mountStep({ canSteer: false })
