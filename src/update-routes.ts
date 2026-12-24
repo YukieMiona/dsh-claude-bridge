@@ -24,7 +24,9 @@ export interface PluginUpdateStatus {
   source: InstallSource
   state: UpdateState
   canUpdate: boolean
+  /** An update is on the disk and this process still runs the old version. */
   restartRequired: boolean
+  /** Only what `state` and `restartRequired` do not say: the page has a translated line for both. */
   message?: string
 }
 
@@ -184,9 +186,9 @@ async function packageContext(deps: UpdateDependencies): Promise<{ version: stri
 export async function checkPluginUpdate(deps: UpdateDependencies = {}, signal: AbortSignal = NEVER_ABORTS): Promise<PluginUpdateStatus> {
   try {
     const { version, installation } = await packageContext(deps)
-    if (installation === undefined) return { currentVersion: version, source: 'unknown', state: 'unavailable', canUpdate: false, restartRequired: false, message: 'Active DSH profile could not be identified uniquely' }
-    if (installation.source === 'link') return { currentVersion: version, source: 'link', state: 'linked', canUpdate: false, restartRequired: false, message: 'Local development link; updates come from the linked checkout' }
-    if (installation.source !== 'registry') return { currentVersion: version, source: installation.source, state: 'unsupported', canUpdate: false, restartRequired: false, message: 'This installation source cannot be updated from the npm registry' }
+    if (installation === undefined) return { currentVersion: version, source: 'unknown', state: 'unavailable', canUpdate: false, restartRequired: false }
+    if (installation.source === 'link') return { currentVersion: version, source: 'link', state: 'linked', canUpdate: false, restartRequired: false }
+    if (installation.source !== 'registry') return { currentVersion: version, source: installation.source, state: 'unsupported', canUpdate: false, restartRequired: false }
     const latest = await (deps.fetchLatest ?? registryLatest)(signal)
     const comparison = compareVersions(version, latest)
     return {
@@ -195,7 +197,7 @@ export async function checkPluginUpdate(deps: UpdateDependencies = {}, signal: A
       source: 'registry',
       state: comparison < 0 ? 'available' : 'current',
       canUpdate: comparison < 0,
-      restartRequired: comparison < 0,
+      restartRequired: false,
     }
   } catch (error) {
     return { currentVersion: 'unknown', source: 'unknown', state: 'error', canUpdate: false, restartRequired: false, message: safeMessage(error) }
@@ -230,7 +232,8 @@ export async function updatePlugin(deps: UpdateDependencies = {}, signal: AbortS
   const handle = spawn({
     argv: [executable, 'plugin', '--profile', installation.profile, 'add', `${PLUGIN_PACKAGE_NAME}@${latest}`],
     cwd: installation.profileDir,
-    env: {},
+    // The runtime drops every DSH_* variable of the Host. Without the folder, `dsh` updates ~/.dsh.
+    env: { DSH_HOME: deps.dshHome ?? resolveDshHome() },
     stdio: { stdin: 'ignore', stdout: { maxBytes: MAX_UPDATE_OUTPUT_BYTES }, stderr: { maxBytes: MAX_UPDATE_OUTPUT_BYTES } },
     graceMs: 2_000,
     signal,
@@ -249,9 +252,7 @@ export async function updatePlugin(deps: UpdateDependencies = {}, signal: AbortS
     state: 'current',
     canUpdate: false,
     restartRequired: deps.requestRestart === undefined,
-    message: deps.requestRestart === undefined
-      ? 'Update installed; restart DeepSeek Harness to load it'
-      : 'Update installed; DeepSeek Harness is restarting to load it',
+    ...(deps.requestRestart === undefined ? {} : { message: 'Update installed; DeepSeek Harness is restarting to load it' }),
   }
 }
 
