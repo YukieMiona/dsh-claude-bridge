@@ -1,0 +1,11 @@
+name: 想要新功能 / An idea
+description: 现在做不到的事 / Something that is not possible today
+labels:
+  - enhancement
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: 你想做什么，现在为什么做不到 / What do you want to do, and what stops you today
+    validations:
+      required: true

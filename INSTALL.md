@@ -88,18 +88,14 @@ This package is developed against the DSH `0.3.0-alpha.1` package line and needs
 
 A Host on `0.1.5` must pin `@norman-else/dsh-claude@0.1.57`. A Host on `0.1.1-rc.2` must pin `@norman-else/dsh-claude@0.1.36`.
 
-## Test a release
+## Optional environment variables
 
-Do these checks after a change to the plugin or an upgrade of DSH:
+Set these variables in the environment of the DSH process. Without them, nothing changes.
 
-1. Confirm that **Claude** is in the mode menu of a new session, and that a native mode still works.
-2. Send a read-only prompt. Confirm the streaming, the final answer, and the title.
-3. In a mode that asks for approval, deny one harmless edit and allow another one once.
-4. Answer a question from Claude and review a plan.
-5. Stop a running turn, then send another prompt.
-6. Restart DSH and continue the same session.
-7. Open the diff, plan, and tasks tabs in the right sidebar. Use the fullscreen and close buttons.
-8. In a repository that you can delete, create a worktree. Keep the changes you need before you delete its workspace, because the cleanup can remove files with changes.
-9. Read the DSH log for `dsh-claude client [boot-check]` and `[slot-entry-crashed]`.
+| Variable | Use |
+| --- | --- |
+| `CLAUDE_GO_KEY_FILE` | A file with the key of an Anthropic-compatible gateway that you run, for example one for the OpenCode Go subscription. Session titles and Timeline reports then use the gateway and not your Claude plan. They get no other Claude or cloud credential. |
+| `CLAUDE_GO_GATEWAY` | The address of that gateway. The default is `http://127.0.0.1:3425`. |
+| `DSH_CLAUDE_GIT_CONFIG_GLOBAL` | The absolute path of a Git configuration file. Claude gets it as `GIT_CONFIG_GLOBAL`, if the file exists. |
 
-On Windows, the log of DSH Desktop is in `%APPDATA%/DSH Desktop/logs/host/`. Write down what you tested. Passing unit tests do not prove the sign-in, the approvals, the streaming, or the resume.
+The recap after time away uses the gateway only when **Recap model** in the settings is OpenCode Go.

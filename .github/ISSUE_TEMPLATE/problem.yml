@@ -1,0 +1,47 @@
+name: 遇到问题 / Something does not work
+description: 安装、登录或使用时出错 / An error in the install, the sign-in or the use
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        这里的内容所有人都能看到。不要贴密码、密钥或私人内容。
+
+        Everybody can read this page. Do not paste passwords, keys or private content.
+
+  - type: textarea
+    id: what
+    attributes:
+      label: 你做了什么，看到了什么 / What did you do, and what did you see
+      description: 可以把截图拖到这里。 / You can drop a screenshot here.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: system
+    attributes:
+      label: 你的电脑 / Your computer
+      options:
+        - Windows
+        - macOS
+        - Linux
+    validations:
+      required: true
+
+  - type: dropdown
+    id: dsh
+    attributes:
+      label: 你怎么打开 DSH / How do you open DSH
+      options:
+        - 桌面应用 / The desktop app
+        - 命令 / A command
+        - 不知道 / Not sure
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: 插件版本，可以不填 / Plugin version, optional
+      description: 在 DSH 的「插件」里点开「Claude Link」就能看到。 / Open "Claude Link" on the Plugins page of DSH.
