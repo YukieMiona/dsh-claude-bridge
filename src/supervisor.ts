@@ -4152,6 +4152,16 @@ export class ClaudeSupervisor {
       this.#writeSegment(active)
       active.rows?.settle('Claude Code failed the turn')
       active.steps?.settle('Claude Code failed the turn')
+      // Behind a gateway a used-up subscription arrives as a failed request
+      // (HTTP 429), with no rate-limit event to carry the reset time. Ask the
+      // gateway when the window starts again, so the loop restarts then. Asked
+      // before DSH hears of the failure: from then on this turn is over, and
+      // DSH can open the next one at once.
+      if (active.loopTurn && active.rateLimitResetAt === undefined && this.#limitResetAt !== undefined
+        && /\b429\b|rate.?limit|hit your .{0,40}limit/iu.test([...(result.errors ?? []), result.failureDetail ?? ''].join(' '))) {
+        const resetAt = await this.#limitResetAt().catch(() => undefined)
+        if (resetAt !== undefined) active.rateLimitResetAt = resetAt
+      }
       if (usageLimitReached(result.terminalReason, [message, result.failureDetail])) {
         void this.#resumeAfterLimit(entry, active).catch(error => {
           this.#logger?.warn(`dsh-claude: cannot resume after a model switch: ${String(error)}`)
@@ -4193,14 +4203,6 @@ export class ClaudeSupervisor {
       }
       active.output.push({ type: 'complete', text: active.text })
       active.output.close()
-    }
-    // Behind a gateway a used-up subscription arrives as a failed request
-    // (HTTP 429), with no rate-limit event to carry the reset time. Ask the
-    // gateway when the window starts again, so the loop restarts then.
-    if (active.loopTurn && !result.success && active.rateLimitResetAt === undefined && this.#limitResetAt !== undefined
-      && /\b429\b|rate.?limit|hit your .{0,40}limit/iu.test([...(result.errors ?? []), result.failureDetail ?? ''].join(' '))) {
-      const resetAt = await this.#limitResetAt().catch(() => undefined)
-      if (resetAt !== undefined) active.rateLimitResetAt = resetAt
     }
     this.#afterLoopTurn(entry, active, result)
     if (active.signal !== undefined && active.abortListener !== undefined) {

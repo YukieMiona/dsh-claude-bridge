@@ -45,7 +45,7 @@ interface Followup { id: string; text: string }
 
 const roots: string[] = []
 
-function harness(idleTimeoutMs = 60_000, saves: Array<[string, SavedLoop | undefined]> = []) {
+function harness(idleTimeoutMs = 60_000, saves: Array<[string, SavedLoop | undefined]> = [], limitResetAt?: () => Promise<number | undefined>) {
   const queries: FakeQuery[] = []
   const create: ClaudeQueryFactory = ({ prompt, options }) => {
     const fake = new FakeQuery(prompt as AsyncIterable<SDKUserMessage>, options)
@@ -89,6 +89,7 @@ function harness(idleTimeoutMs = 60_000, saves: Array<[string, SavedLoop | undef
     sidecar: new ClaudeSidecarRepository({ root }),
     resolveAgent: id => (id === 'loop-session' ? agent : undefined),
     saveLoop: (sessionId, loop) => { saves.push([sessionId, loop]) },
+    ...(limitResetAt === undefined ? {} : { limitResetAt }),
     logger: { warn: message => { warnings.push(message) } },
   })
   /** What DSH does with a follow-up: open a turn for that very message. */
@@ -838,6 +839,30 @@ describe('Claude Code /loop under the supervisor', () => {
     await drain(stream)
     await vi.advanceTimersByTimeAsync(2 * 3_600_000)
     expect(h.followups).toEqual([])
+    await h.supervisor.dispose()
+  })
+
+  it('ends a turn that the gateway refused only once it knows when the loop can go on', async () => {
+    // DSH opens the next turn as soon as it hears of the failure. The turn
+    // was still busy then, for as long as the gateway took to answer.
+    let answer = (_resetAt: number | undefined): void => {}
+    const limitResetAt = vi.fn(() => new Promise<number | undefined>(resolve => { answer = resolve }))
+    const h = harness(60_000, [], limitResetAt)
+    const stream = await h.supervisor.runTurn({ agent: h.agent, prompt: '/loop check CI', model: 'default' })
+    let busyAtTheEnd: boolean | undefined
+    const ended = drain(stream).catch(() => { busyAtTheEnd = h.supervisor.isBusy('loop-session') })
+    const query = h.queries[0]!
+    query.push(init())
+    await vi.waitFor(() => { expect(query.sent).toHaveLength(1) })
+    query.push(result('HTTP 429 rate limit exceeded', { subtype: 'error_during_execution', is_error: true, user_message_uuid: query.sent[0]?.uuid }))
+    await vi.waitFor(() => { expect(limitResetAt).toHaveBeenCalled() })
+    answer(Date.now() + 3_600_000)
+    await ended
+    expect(busyAtTheEnd).toBe(false)
+    await vi.advanceTimersByTimeAsync(3_500_000)
+    expect(h.followups).toHaveLength(0)
+    await vi.advanceTimersByTimeAsync(400_000)
+    expect(h.followups).toHaveLength(1)
     await h.supervisor.dispose()
   })
 
