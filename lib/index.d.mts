@@ -591,7 +591,10 @@ interface ClaudeSteeringService {
 }
 type ClaudeSupervisorState = 'starting' | 'idle' | 'running' | 'interrupting' | 'disconnected' | 'outcome-unknown' | 'disposed';
 interface ClaudeSupervisorConfig {
-  executablePath: string;
+  /** Finds Claude Code. Called for each process start, so a new install or a
+   *  changed path needs no Host restart. Rejects with the text that tells the
+   *  user what to do. */
+  locateExecutable: () => Promise<string>;
   idleTimeoutMs: number;
   maxProcesses: number;
   defaultModel: string;
