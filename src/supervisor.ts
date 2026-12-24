@@ -324,12 +324,6 @@ export interface ClaudeSupervisorSnapshot {
   keptTurn?: true
 }
 
-/** A Claude turn still holds the session, steerable or not: a new turn fails
- *  with `ClaudeTurnBusyError`. */
-function holdsTurn(entry: SupervisorEntry): boolean {
-  return entry.active !== undefined || entry.state === 'interrupting'
-}
-
 export class ClaudeTurnBusyError extends Error {
   constructor(sessionId: string) {
     super(`Claude Code session ${sessionId} already has an active or interrupting turn`)
@@ -1222,12 +1216,11 @@ export class ClaudeSupervisor {
     this.#logger?.warn(`dsh-claude: DSH ended turn ${turn} of ${sessionId} while Claude Code still runs it; no more rows go into that turn`)
   }
 
-  /** Whether a Claude turn still holds the session, steerable or not: one
-   *  that reached its steering bound, or a stop on its way. `runTurn` refuses
-   *  a new turn then. */
+  /** Whether `runTurn` would refuse a new turn now: a Claude turn runs,
+   *  steerable or not. A stop on its way is no such case, because `runTurn`
+   *  waits for it. */
   isBusy(sessionId: string): boolean {
-    const entry = this.#entries.get(sessionId)
-    return entry !== undefined && holdsTurn(entry)
+    return this.#entries.get(sessionId)?.active !== undefined && !this.#interruptions.has(sessionId)
   }
 
   canSteer(sessionId: string): boolean {
@@ -2145,7 +2138,7 @@ export class ClaudeSupervisor {
     if (entry.ownerAgent !== request.agent) {
       throw new Error(`dsh-claude: live agent identity changed for session ${sessionId}`)
     }
-    if (holdsTurn(entry)) throw new ClaudeTurnBusyError(sessionId)
+    if (entry.active !== undefined || entry.state === 'interrupting') throw new ClaudeTurnBusyError(sessionId)
     this.#nativeTurns.delete(sessionId)
     // What this turn sends, decided here: after admission, and after any
     // keeper takeover or adoption registered the entry and restored what the
@@ -2570,7 +2563,7 @@ export class ClaudeSupervisor {
     if (entry.ownerAgent !== agent) {
       throw new Error(`dsh-claude: live agent identity changed for session ${sessionId}`)
     }
-    if (holdsTurn(entry)) throw new ClaudeTurnBusyError(sessionId)
+    if (entry.active !== undefined || entry.state === 'interrupting') throw new ClaudeTurnBusyError(sessionId)
     if (entry.idleTimer !== undefined) {
       clearTimeout(entry.idleTimer)
       entry.idleTimer = undefined

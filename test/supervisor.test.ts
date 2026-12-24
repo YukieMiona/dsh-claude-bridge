@@ -3338,6 +3338,9 @@ describe('Claude supervisor', () => {
     )
     await new Promise(resolve => setImmediate(resolve))
     expect(secondState).toBe('pending')
+    // It waits and is not refused, so the step hook must not keep the stopped
+    // turn's steps for it (steering.ts `mountLateStepInputs`).
+    expect(runtime.isBusy('dsh-session-1')).toBe(false)
 
     finishInterrupt()
     const second = await secondPromise

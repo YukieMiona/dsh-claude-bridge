@@ -172,15 +172,17 @@ export function mountLateStepInputs(
   /** The first queued message when a wake opened its turn, by session. */
   const woken = new Map<string, string>()
 
-  /** Queue `messages` for the next turn in one write, and track them.
+  /** Queue `messages` for the next turn in one write, and track them. Input
+   *  of a first step goes back to the head, where DSH took it: behind the
+   *  messages that were queued after it, it would run out of order.
    *
    *  A write the inbox refuses throws out of the step hook: the step fails
    *  before it starts, and DSH puts the input it claimed back in the queue
    *  (inbox `returnClaims`). Caught here, the input stayed in a step that
    *  the adapter continues without reading it, and no Claude turn got it
    *  (PR #10 review, 2026-12-17). */
-  const leave = (agent: Agent, messages: readonly UserMessage[]): void => {
-    agent.inbox.splice('next-turn', agent.inbox.nextTurn.length, 0, [...messages])
+  const leave = (agent: Agent, messages: readonly UserMessage[], firstStep: boolean): void => {
+    agent.inbox.splice('next-turn', firstStep ? 0 : agent.inbox.nextTurn.length, 0, [...messages])
     const sessionId = agent.id as string
     const ids = left.get(sessionId) ?? new Set<string>()
     for (const message of messages) ids.add(message.id as string)
@@ -269,7 +271,7 @@ export function mountLateStepInputs(
     /** The step without the input queued for the next turn. */
     const without = (waiting: readonly UserMessage[]) => {
       if (waiting.length === 0) return decision
-      leave(agent, waiting)
+      leave(agent, waiting, event.step <= 1)
       const moved = new Set(waiting.map(message => message.id))
       return { ...decision, messages: decision.messages.filter(message => !moved.has(message.id)) }
     }
@@ -282,14 +284,15 @@ export function mountLateStepInputs(
       const joined = target.canSteer(sessionId)
         && (joining.length === 0 || await steer(sessionId, joining, event.signal, 'waits for the next turn, or starts one'))
       if (joined) return without(prompts.filter(message => !joining.includes(message)))
-      // A Claude turn that still holds the session takes no prompt (its
-      // steering bound, a stop on its way), and a new turn fails with
-      // ClaudeTurnBusyError: the held steps go on, and the input waits for
-      // the next turn (2026-12-10; Codex on PR #10, 2026-12-17).
+      // The Claude turn runs but takes no prompt (its steering bound), and a
+      // new turn would fail with ClaudeTurnBusyError: the held steps go on,
+      // and the input waits for the next turn (2026-12-10; Codex on PR #10,
+      // 2026-12-17).
       if (target.isBusy(sessionId)) return without(prompts)
-      // The Claude turn ended: the held steps are dropped and the prompt
-      // starts a Claude turn. Drawn as a continuation, they swallowed the
-      // prompt sent after a stop (PR #10 review, 2026-12-17).
+      // The Claude turn ended, or its stop is on its way: the held steps are
+      // dropped and the prompt starts a Claude turn, which waits for that
+      // stop. Drawn as a continuation, they swallowed the prompt sent after a
+      // stop (PR #10 review, 2026-12-17).
       target.dropSteps(agent)
       return decision
     }

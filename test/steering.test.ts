@@ -362,9 +362,12 @@ describe('input between Claude steps', () => {
       const { agent, nextTurn } = stepAgent()
       const { preStep, dropSteps } = mountStep(target)
       const prompt = userMessage('new question', 'm-1')
+      const later = userMessage('queued after it', 'm-2')
+      nextTurn.push(later)
       expect(ids(await preStep(agent, [prompt], 1))).toEqual(['ctx-1'])
       expect(dropSteps).not.toHaveBeenCalled()
-      expect(nextTurn).toEqual([prompt])
+      // Back where DSH took it: ahead of what was queued behind it.
+      expect(nextTurn).toEqual([prompt, later])
       // A first step with no prompt draws the held steps too.
       const alone = stepAgent()
       const mounted = mountStep(target)
