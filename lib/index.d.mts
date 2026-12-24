@@ -376,7 +376,7 @@ declare class RegionGate {
   refresh(): void;
   /** Run a helper that starts Claude through the SDK, outside the subprocess
    *  runtime, so that its process ends with the others. */
-  helper<T>(run: (query: HelperQuery) => Promise<T>, start?: HelperQuery): Promise<T>;
+  helper<T>(run: (query: HelperQuery) => Promise<T>, start: HelperQuery): Promise<T>;
 }
 //#endregion
 //#region src/permission-mode.d.ts
