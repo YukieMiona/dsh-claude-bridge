@@ -15,6 +15,7 @@ import { ALREADY_SENT_TO_CLAUDE, REATTACHED_TURN_LABEL } from '../src/turn-label
 import { readKeeperInfo } from '../src/keeper-client.ts'
 import { detachedKeepers, KeeperClaudeProcess } from '../src/keeper-spawn.ts'
 import { ClaudeSidecarRepository } from '../src/sidecar.ts'
+import { HostProcess, pageMessage, textOf } from './fixtures/host-queue.ts'
 import { ClaudeSupervisor, MAX_STEERED_PROMPTS_PER_TURN, type ClaudeQueryFactory, type ClaudeTurnStreamEvent } from '../src/supervisor.ts'
 
 const KEEPER = join(import.meta.dirname, '..', 'src', 'keeper.ts')
@@ -248,6 +249,49 @@ describe('Claude across a Host restart', { timeout: 20_000 }, () => {
     expect(output.at(-1)).toMatchObject({ type: 'complete', text: 'done after the restart' })
     // Nothing was sent: the CLI was already working on the earlier prompt.
     expect(second.queries[0]!.sent).toEqual([])
+  })
+
+  it('draws the kept turn first and then sends the message that waited to the same Claude', async () => {
+    const root = fixtureRoot()
+    const first = harness(root)
+    const firstHost = new HostProcess([], { agent: first.agent }).open()
+    firstHost.agent.followup(pageMessage('work on it'))
+    const alpha = firstHost.startTurn()!
+    const turn = first.supervisor.runTurn({ agent: first.agent, prompt: 'work on it', messageId: alpha.id as string, model: 'default' })
+    await until(() => first.queries.length === 1)
+    first.queries[0]!.push(init)
+    await until(() => first.queries[0]!.sent.length === 1)
+    const promptUuid = first.queries[0]!.sent[0]!.uuid!
+    firstHost.agent.followup(pageMessage('beta please'))
+    firstHost.stop()
+    await first.supervisor.dispose()
+    await drain(await turn).catch(() => undefined)
+
+    const second = harness(root)
+    const secondHost = new HostProcess(firstHost.log, { agent: second.agent }).open()
+    await second.supervisor.adoptKeepers(async () => second.agent, join(root, 'keepers'))
+    await until(() => secondHost.waiting.length === 2)
+    const run = async (answer: () => SDKMessage) => {
+      const message = secondHost.startTurn()!
+      const events = drain(await second.supervisor.runTurn({ agent: second.agent, prompt: textOf(message)!, messageId: message.id as string, model: 'default' }))
+      second.queries[0]!.push(init)
+      if (textOf(message) !== REATTACHED_TURN_LABEL) await until(() => second.queries[0]!.sent.length === 1)
+      second.queries[0]!.push(answer())
+      const last = (await events).at(-1)
+      secondHost.endTurn()
+      return { asked: textOf(message), last }
+    }
+    expect(await run(() => result('the rest of alpha', promptUuid))).toMatchObject({
+      asked: REATTACHED_TURN_LABEL, last: { type: 'complete', text: 'the rest of alpha' },
+    })
+    expect(second.queries[0]!.sent).toEqual([])
+    expect(await run(() => result('beta done', second.queries[0]!.sent[0]!.uuid!))).toMatchObject({
+      asked: 'beta please', last: { type: 'complete', text: 'beta done' },
+    })
+    expect(second.queries).toHaveLength(1)
+    expect(JSON.stringify(second.queries[0]!.sent.map(item => item.message.content))).toContain('beta please')
+    expect(second.queries[0]!.sent).toHaveLength(1)
+    expect(secondHost.waiting).toEqual([])
   })
 
   it('lets the reattached turn take steered messages, whatever the earlier turn owned', async () => {

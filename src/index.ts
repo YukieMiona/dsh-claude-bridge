@@ -23,6 +23,7 @@ import { resolveClaudeExecutable } from './executable.ts'
 import { probeNativeToolRows, type NativeRowsSupport } from './native-tool-rows.ts'
 import { CLAUDE_FOREGROUND_BASH_BACKGROUND_MS, ClaudeMetadataDeferredError, ClaudeProcessLimitError, ClaudeSupervisor, ClaudeTurnBusyError, pluginRecordWriter, type ClaudeSteeringOutcome, type ClaudeSteeringService } from './supervisor.ts'
 import { mountClaudeSteering, mountLateStepInputs } from './steering.ts'
+import { mountWaitingMessages } from './waiting-messages.ts'
 import { createClaudeCodeAdapter, thinkingModeFor } from './adapter.ts'
 import { nativeStepsEnabled, registerProxyTools } from './native-steps.ts'
 import { claudeBridgeDiagnostics, registerClaudeDoctorRoutes, type ClaudeBridgeDiagnostic } from './doctor-routes.ts'
@@ -462,6 +463,19 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       async () => (await readRenderMode()) === 'native',
       message => { ctx.logger.warn(message) },
     ), 'dsh-claude: steering bridge')
+    // DSH empties an agent's queue when it stops: the next start fills it again.
+    ctx.effect(() => mountWaitingMessages(ctx, {
+      ownsSession: agent => {
+        // An agent can be announced before its preset is composed; the session
+        // log names the preset at that point already.
+        const projections = ctx.get('sessionProjections') as { stateOf(session: unknown, name: string): unknown } | undefined
+        const preset = ctx.agentPresets.composedPreset(agent.ctx) ?? projections?.stateOf(agent.session, 'agentPreset')
+        return preset === CLAUDE_CODE_PRESET_ID
+      },
+      hostStopping: () => hostStopping(ctx),
+      recordWriter: pluginRecordWriter,
+      warn: message => { ctx.logger.warn(message) },
+    }), 'dsh-claude: messages that waited when DSH stopped')
     // Input DSH claims between two steps of one Claude turn: steered into the
     // turn, or left for the next DSH turn.
     ctx.effect(() => mountLateStepInputs(
