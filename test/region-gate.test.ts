@@ -61,10 +61,14 @@ describe('the region check, switched off', () => {
     on = true
     gate.refresh()
     await vi.waitFor(() => { expect(stop).toHaveBeenCalledOnce() })
+    trace.answer = () => 'US'
     const again = running(gate)
     on = false
     gate.refresh()
+    // A question that was already on its way arrives first.
+    await pause(30)
     const asked = trace.asked.length
+    trace.answer = () => 'CN'
     await pause(50)
     expect(trace.asked).toHaveLength(asked)
     expect(again.stop).not.toHaveBeenCalled()
@@ -248,6 +252,13 @@ describe('while a Claude process runs', () => {
     const asked = trace.asked.length
     await pause(50)
     expect(trace.asked).toHaveLength(asked)
+  })
+
+  it('asks at once about a process that no start asked about', async () => {
+    const { trace, gate } = await setup({ recheckMs: 60_000 })
+    trace.answer = () => 'CN'
+    const { stop } = running(gate)
+    await vi.waitFor(() => { expect(stop).toHaveBeenCalledOnce() })
   })
 
   it('ends nothing while the answer is unknown', async () => {

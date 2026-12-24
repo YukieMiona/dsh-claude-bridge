@@ -52,7 +52,8 @@ import { registerClaudeRecapRoute } from './away-summary-routes.ts'
 import { summarizeAway } from './away-summary.ts'
 import { mountPhoneNotices, PhoneNotifier, PhoneNoticeStore } from './phone-notices.ts'
 import { registerClaudePhoneNoticeRoutes } from './phone-notices-routes.ts'
-import { awaySummaryOn, awaySummaryRoute } from './live-settings.ts'
+import { awaySummaryOn, awaySummaryRoute, regionGuardOn } from './live-settings.ts'
+import { claudeProxy, RegionGate, withRegionWatch, type HelperQuery } from './region-gate.ts'
 import { registerClaudeBackgroundTaskRoute } from './background-task-routes.ts'
 import { registerClaudePermissionModeRoute } from './permission-mode-routes.ts'
 import { claudePermissionMode, type ClaudePermissionModeView, type ClaudePermissionSelector } from './permission-mode.ts'
@@ -299,12 +300,31 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   if (keeperSetting === true && !keeperSupported()) ctx.logger.warn('dsh-claude: keeper is not supported in this Host (Windows or Electron); Claude runs under the Host')
   // Nothing keeps the answer: the user can install, move or upgrade Claude Code
   // while the Host runs. A lookup only checks a few folders.
-  const locateClaude = async (): Promise<string> =>
-    (await resolveClaudeExecutable(subprocess, configValue(config, 'executablePath') || undefined)).path
+  const claudePaths = new Set<string>()
+  const findClaude = async (): Promise<string> => {
+    const { path } = await resolveClaudeExecutable(subprocess, configValue(config, 'executablePath') || undefined)
+    claudePaths.add(path)
+    return path
+  }
+  // Every start of Claude asks for the executable here, so the region check
+  // sits here (region-gate.ts). With its switch off it asks nothing.
+  const regionGate = new RegionGate({ enabled: () => regionGuardOn(), proxy: () => claudeProxy({ systemProxy }) })
+  const locateClaude = async (): Promise<string> => {
+    await regionGate.ensure()
+    return findClaude()
+  }
+  // For the services that start Claude themselves, and the SDK helpers: their
+  // processes end with the others when the region is no longer supported.
+  const claudeRuntime = withRegionWatch(subprocess, regionGate, executable => claudePaths.has(executable))
+  const claudeHelper = async <T>(run: (executablePath: string, query: HelperQuery) => Promise<T>): Promise<T> => {
+    const path = await locateClaude()
+    return regionGate.helper(query => run(path, query))
+  }
   const supervisorConfig = {
     nativeToolRows: () => nativeToolRowsSupport,
     ...(keeperOn ? { keeper: () => ({ log: (message: string) => { ctx.logger.info(message) } }) } : {}),
     locateExecutable: locateClaude,
+    findExecutable: findClaude,
     // Read at each use, so a Settings edit applies to the next session.
     get defaultModel(): string { return configValue(config, 'model') || 'default' },
     get foregroundBashBackgroundMs(): number { return configValue(config, 'foregroundBashBackgroundMs') ?? CLAUDE_FOREGROUND_BASH_BACKGROUND_MS },
@@ -330,7 +350,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   const repositoryStatus = new RepositoryStatusService(subprocess)
   const repositorySetup = new RepositorySetupService(subprocess, {
     branchPrefix: () => readWorktreeBranchPrefix(),
-    summarizeBranch: async intent => summarizeBranchSlug(await locateClaude(), intent),
+    summarizeBranch: intent => claudeHelper((path, query) => summarizeBranchSlug(path, intent, query)),
   })
   const reviewComments = new ReviewCommentStore()
   const commandCatalogs = new Map<string, readonly ClaudeCommandView[]>()
@@ -345,6 +365,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   })
   const supervisor = new ClaudeSupervisor({
     runtime: subprocess,
+    regionGate,
     // Approvals push from the Host's approval events, for every session.
     approval: ctx.approval,
     userQuestions: ctx.userQuestions,
@@ -378,10 +399,10 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   // Without Claude Code the provider is still registered: a Claude session
   // then says what is missing. With no provider it kept the profile's other
   // model, and its first message asked for that vendor's API key.
-  await locateClaude().catch((error: unknown) => { ctx.logger.warn(`dsh-claude: ${error instanceof Error ? error.message : String(error)}`) })
+  await findClaude().catch((error: unknown) => { ctx.logger.warn(`dsh-claude: ${error instanceof Error ? error.message : String(error)}`) })
   try {
     const defaultProvider = (ctx.get('agentDefaultModel') as { currentSelection(): { provider: string } } | undefined)?.currentSelection().provider
-    const adapter = createClaudeCodeAdapter(supervisor, ctx.agents, ctx.attachments, agent => ctx.agentPresets.composedPreset(agent.ctx), sessionId => reviewComments.drain(sessionId), () => readRenderMode(), async request => summarizeSessionTitle(await locateClaude(), request), async () => probeClaudeModels(await locateClaude()), async request => answerTimelineReport(await locateClaude(), request))
+    const adapter = createClaudeCodeAdapter(supervisor, ctx.agents, ctx.attachments, agent => ctx.agentPresets.composedPreset(agent.ctx), sessionId => reviewComments.drain(sessionId), () => readRenderMode(), request => claudeHelper((path, query) => summarizeSessionTitle(path, request, query)), () => claudeHelper(probeClaudeModels), request => claudeHelper((path, query) => answerTimelineReport(path, request, query)))
     const routes: ClaudeRouteRegistration = ctx.llm.registerAdapter(
       initialClaudeProviderRoutes(defaultProvider),
       adapter,
@@ -424,7 +445,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     // session then opens on it and the selector prints `claude/<id>`. Once
     // the lineup is known, a default the lineup maps is rewritten to its row,
     // under the route that lists the row.
-    void ensureClaudeModels(async () => probeClaudeModels(await locateClaude())).then(() => {
+    void ensureClaudeModels(() => claudeHelper(probeClaudeModels)).then(() => {
       const defaults = ctx.get('agentDefaultModel') as {
         currentSelection(): { provider: string; model: string; reasoningEffort?: string }
         saveSelection(next: { provider: string; model: string; reasoningEffort?: string }): Promise<void>
@@ -819,7 +840,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   ctx.effect(() => () => repositoryStatus.dispose(), 'dsh-claude: repository status cache')
   ctx.inject(['webServer'], webCtx => {
     registerClaudeClientDiagnosticsRoute(webCtx)
-    registerClaudeDoctorRoutes(webCtx, subprocess, supervisor, supervisorConfig, () => configValue(config, 'executablePath') || undefined, bootFailure)
+    registerClaudeDoctorRoutes(webCtx, subprocess, supervisor, supervisorConfig, () => configValue(config, 'executablePath') || undefined, bootFailure, () => regionGate.ensure())
     const desktopActions = webCtx.get('desktopActions') as { requestRestart?: () => void } | undefined
     registerClaudeUpdateRoutes(webCtx, subprocess, {
       ...(typeof desktopActions?.requestRestart === 'function'
@@ -834,6 +855,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         await applySettingsOverrides()
         permissionSelector = await readPermissionSelector()
         supervisor.limitsChanged()
+        regionGate.refresh()
       },
     })
     /** Linked pull requests cleaned up, as `clone root + branch`: the log
@@ -845,7 +867,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     })
     registerRepositoryFileRoute(webCtx, repositoryStatus)
     registerJiraRoute(webCtx, new JiraService())
-    const repositoryActions = new RepositoryActionService(subprocess, locateClaude, cwd => repositoryStatus.invalidate(cwd))
+    const repositoryActions = new RepositoryActionService(claudeRuntime, locateClaude, cwd => repositoryStatus.invalidate(cwd))
     /** Checkouts besides its own a session's routes may act on: every root a
      *  projection sweep has ever vouched for, so a transient probe failure in
      *  one sweep does not un-authorise a linked bar the client still shows. */
@@ -914,11 +936,11 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     }
     registerRepositoryActionRoute(webCtx, repositoryActions, cwdForClaudeSession)
     registerClaudePromptsRoute(webCtx)
-    const promptAssist = new PromptAssistService(subprocess, locateClaude)
+    const promptAssist = new PromptAssistService(claudeRuntime, locateClaude)
     registerClaudePromptNameRoute(webCtx, promptAssist)
     registerClaudePromptRefineRoute(webCtx, promptAssist)
     registerPullRequestFeedbackRoute(webCtx, new PullRequestFeedbackService(subprocess), cwdForClaudeSession)
-    registerAskRoute(webCtx, new AskService(subprocess, locateClaude, gatewayEnv), cwdForClaudeSession, sessionId => {
+    registerAskRoute(webCtx, new AskService(claudeRuntime, locateClaude, gatewayEnv), cwdForClaudeSession, sessionId => {
       const snapshot = supervisor.snapshots().find(item => item.sessionId === sessionId)
       return snapshot === undefined ? undefined : { model: claudeModelValue(snapshot.model), ...(snapshot.thinkingMode === undefined ? {} : { thinkingMode: snapshot.thinkingMode }) }
     })
@@ -958,7 +980,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         const agent = claudeAgent(sessionId)
         return agent === undefined ? undefined : pluginRecordWriter(agent.session)
       },
-      summarize: async context => summarizeAway(await locateClaude(), { context, route: awaySummaryRoute() }),
+      summarize: context => claudeHelper((path, query) => summarizeAway(path, { context, route: awaySummaryRoute() }, query)),
     })
     registerClaudeWarmRoute(webCtx, sessionId => {
       const agent = claudeAgent(sessionId)
@@ -971,7 +993,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     })
     registerPlanUsageRoute(webCtx, async fetchedAt => {
       const quotas = await readGatewayQuotas(fetchedAt)
-      return quotas ?? probePlanUsage(await locateClaude(), fetchedAt)
+      return quotas ?? claudeHelper((path, query) => probePlanUsage(path, fetchedAt, query))
     })
     const claudeSessionBusy = (sessionId: string): boolean => supervisor.snapshots().some(item => (
       item.sessionId === sessionId && (item.state === 'running' || item.state === 'interrupting')

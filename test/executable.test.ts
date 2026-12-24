@@ -1,5 +1,5 @@
 import { PassThrough } from 'node:stream'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { SubprocessHandle, SubprocessOutcome } from '@deepseek-ai/dsh-subprocess'
 import {
   ClaudeExecutableNotFoundError,
@@ -169,5 +169,19 @@ describe('Doctor probes', () => {
     expect(JSON.stringify(report)).not.toContain('sk-ant-abcdefghijklmnop')
     expect(JSON.stringify(report)).not.toContain('bearer-value')
     expect((report.subscription ?? '').length).toBeLessThanOrEqual(100)
+  })
+})
+
+describe('Doctor while Claude must not be started', () => {
+  it('finds the program and starts no probe', async () => {
+    const spawn = vi.fn(() => handle('2.1.233 (Claude Code)'))
+    const report = await runClaudeDoctor({ resolveExecutable: async () => '/bin/claude', spawn }, {
+      cwd: '/workspace',
+      allowStart: async () => { throw new Error('the region is not supported') },
+    })
+    expect(report.executable.status).toBe('found')
+    expect(report.version).toEqual({ status: 'not-run', message: 'the region is not supported' })
+    expect(report.authentication).toEqual({ status: 'not-run', message: 'the region is not supported' })
+    expect(spawn).not.toHaveBeenCalled()
   })
 })

@@ -67,6 +67,8 @@ export const SETTING_ROWS: readonly SettingRowSpec[] = [
     parent: 'quotaAlert', disabledWhen: { values: ['off', '20', '10'], note: 'rowQuotaAlertCustomNote' } },
   { key: 'quotaAlertLong', control: 'input', group: 'quotaAlerts', title: 'quotaAlertLongSetting', description: null,
     parent: 'quotaAlert', disabledWhen: { values: ['off', '20', '10'], note: 'rowQuotaAlertCustomNote' } },
+  { key: 'regionGuard', control: 'switch', group: 'processes', title: 'regionGuardSetting', description: null, beta: true,
+    switchValues: { on: 'on', off: 'off' } },
   { key: 'maxProcesses', control: 'input', group: 'processes', title: 'maxProcessesSetting', description: null },
   { key: 'idleTimeoutMinutes', control: 'input', group: 'processes', title: 'idleTimeoutSetting', description: null },
 ]

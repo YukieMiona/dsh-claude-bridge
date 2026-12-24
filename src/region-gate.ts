@@ -275,11 +275,12 @@ export class RegionGate {
   /** A Claude process runs until the returned function is called. While one
    *  does, the region is asked again and again, and `stop` ends the process on
    *  an unsupported answer. No answer ends nothing: a short fault of the check
-   *  must not end a turn. */
+   *  must not end a turn. A process that no start asked about (a kept Claude
+   *  taken back after a restart) is asked about at once. */
   watch(stop: (error: ClaudeRegionBlockedError) => void): () => void {
     const own = (error: ClaudeRegionBlockedError): void => { stop(error) }
     this.#running.add(own)
-    this.#schedule()
+    if (this.#schedule() && this.#kept === undefined) void this.#ask()
     return () => {
       this.#running.delete(own)
       this.#schedule()

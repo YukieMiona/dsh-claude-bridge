@@ -162,7 +162,13 @@ export async function probeClaudeAuthentication(
 
 export async function runClaudeDoctor(
   runtime: ExecutableRuntime,
-  options: { configuredPath?: string | undefined; cwd: string; signal?: AbortSignal },
+  options: {
+    configuredPath?: string | undefined
+    cwd: string
+    signal?: AbortSignal
+    /** Rejects while Claude must not be started: the probes are starts too. */
+    allowStart?: () => Promise<void>
+  },
 ): Promise<ClaudeDoctorReport> {
   let resolution: ClaudeExecutableResolution
   try {
@@ -184,6 +190,14 @@ export async function runClaudeDoctor(
     version: { status: 'not-run' },
     authentication: { status: 'not-run' },
     handshake: 'not-run',
+  }
+  try {
+    await options.allowStart?.()
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    report.version = { status: 'not-run', message }
+    report.authentication = { status: 'not-run', message }
+    return report
   }
   const [versionOutcome, authOutcome] = await Promise.allSettled([
     probeClaudeVersion(runtime, resolution.path, options.cwd, options.signal),

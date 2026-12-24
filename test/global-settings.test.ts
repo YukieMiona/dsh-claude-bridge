@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { readDefaultPermissionMode, readGlobalSettings, readPermissionSelector, readRenderMode, readSupervisorLimitOverrides, updateGlobalSettings } from '../src/global-settings.ts'
 import { isGlobalSettingsView } from '../src/client/ClaudeCodeSettings.tsx'
-import { awaySummaryOn, awaySummaryRoute } from '../src/live-settings.ts'
+import { awaySummaryOn, awaySummaryRoute, regionGuardOn } from '../src/live-settings.ts'
 
 const roots: string[] = []
 
@@ -283,6 +283,19 @@ describe('Claude Code global settings registry', () => {
     await expect(updateGlobalSettings({ awaySummary: 'shown' }, { paths })).rejects.toThrow('Invalid value')
     // ~/.claude/settings.json (and its awaySummaryEnabled key) is never written.
     await expect(stat(paths.settingsFile)).rejects.toThrow()
+  })
+
+  it('stores the region check switch only when it is on, off by default', async () => {
+    const paths = await fixture()
+    const initial = await readGlobalSettings({ paths })
+    expect(initial.settings.find(setting => setting.key === 'regionGuard')).toMatchObject({ kind: 'select', value: 'off', defaultValue: 'off', effect: 'immediate' })
+    expect(regionGuardOn(paths.pluginSettingsFile)).toBe(false)
+    await updateGlobalSettings({ regionGuard: 'on' }, { paths })
+    expect(JSON.parse(await readFile(paths.pluginSettingsFile, 'utf8'))).toEqual({ regionGuard: 'on' })
+    expect(regionGuardOn(paths.pluginSettingsFile)).toBe(true)
+    await updateGlobalSettings({ regionGuard: 'off' }, { paths })
+    expect(JSON.parse(await readFile(paths.pluginSettingsFile, 'utf8'))).toEqual({})
+    await expect(updateGlobalSettings({ regionGuard: 'shown' }, { paths })).rejects.toThrow('Invalid value')
   })
 
   it('serializes concurrent changes without producing malformed settings', async () => {

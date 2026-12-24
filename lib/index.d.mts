@@ -2,6 +2,7 @@ import { EffortLevel, McpSdkServerConfigWithInstance, Options, Query, SDKUserMes
 import z from "@deepseek-ai/schemastery";
 import { EventEmitter } from "node:events";
 import { PassThrough, Writable } from "node:stream";
+import { LookupFunction } from "node:net";
 import { SubprocessRuntime } from "@deepseek-ai/dsh-subprocess";
 import "@deepseek-ai/dsh-llm";
 import { SessionEvent } from "@deepseek-ai/dsh-session";
@@ -312,6 +313,72 @@ declare class PlanFeedbackGate {
   pending(toolUseId: string): boolean;
 }
 //#endregion
+//#region src/region-gate.d.ts
+type Verdict = {
+  readonly kind: 'allowed' | 'unsupported';
+  readonly region: string;
+} | {
+  readonly kind: 'unknown';
+};
+/** `allowed | unsupported` share one shape, so the blocked ones are named apart. */
+type BlockedVerdict = {
+  readonly kind: 'unsupported';
+  readonly region: string;
+} | {
+  readonly kind: 'unknown';
+};
+/** Who is asked for the region. A test puts a local server here. */
+interface TraceEndpoint {
+  readonly host: string;
+  readonly port: number;
+  readonly ca?: string;
+  readonly lookup?: LookupFunction;
+}
+declare class ClaudeRegionBlockedError extends Error {
+  readonly verdict: BlockedVerdict;
+  /** @param stopped - a running Claude was ended; else none was started. */
+  constructor(verdict: BlockedVerdict, stopped?: boolean);
+}
+interface RegionGateOptions {
+  /** The switch, read at each use. */
+  readonly enabled: () => boolean;
+  /** The proxy Claude Code uses, read at each check. */
+  readonly proxy: () => string | undefined;
+  readonly endpoint?: TraceEndpoint;
+  readonly now?: () => number;
+  readonly keptMs?: number;
+  readonly recheckMs?: number;
+  readonly timeoutMs?: number;
+  readonly retryMs?: number;
+}
+/** The SDK's `query`, as a helper takes it. */
+type HelperQuery = (params: {
+  prompt: string | AsyncIterable<SDKUserMessage>;
+  options: Options;
+}) => Query;
+declare class RegionGate {
+  #private;
+  constructor(options: RegionGateOptions);
+  /** Returns when Claude may start or take a turn.
+   *  @throws ClaudeRegionBlockedError when the switch is on and the region is
+   *  unsupported, or could not be found out. */
+  ensure(): Promise<void>;
+  /** The kept "supported" answer, else a new one; callers at one time share it. */
+  check(): Promise<Verdict>;
+  /** A Claude process runs until the returned function is called. While one
+   *  does, the region is asked again and again, and `stop` ends the process on
+   *  an unsupported answer. No answer ends nothing: a short fault of the check
+   *  must not end a turn. A process that no start asked about (a kept Claude
+   *  taken back after a restart) is asked about at once. */
+  watch(stop: (error: ClaudeRegionBlockedError) => void): () => void;
+  /** Call when the switch may have changed. Turned on with processes running,
+   *  it asks at once. */
+  refresh(): void;
+  /** Run a helper that starts Claude through the SDK, outside the subprocess
+   *  runtime, so that its process ends with the others. */
+  helper<T>(run: (query: HelperQuery) => Promise<T>, start?: HelperQuery): Promise<T>;
+}
+//#endregion
 //#region src/permission-mode.d.ts
 /** Every mode the selector offers, in the order it lists them: tightest
  *  first. `auto` hands each ask to Claude Code's own classifier and is a
@@ -595,6 +662,9 @@ interface ClaudeSupervisorConfig {
    *  changed path needs no Host restart. Rejects with the text that tells the
    *  user what to do. */
   locateExecutable: () => Promise<string>;
+  /** The same lookup without the region check, for a Claude that already runs
+   *  in a keeper: attaching to it starts nothing. */
+  findExecutable?: () => Promise<string>;
   idleTimeoutMs: number;
   maxProcesses: number;
   defaultModel: string;
@@ -751,6 +821,9 @@ declare class ClaudeSupervisor {
   readonly planFeedback: PlanFeedbackGate;
   constructor(dependencies: {
     runtime: Pick<SubprocessRuntime, 'spawn' | 'resolveExecutable'>;
+    /** Asked before a turn sends anything; ends the processes on an
+     *  unsupported region (region-gate.ts). */
+    regionGate?: Pick<RegionGate, 'ensure' | 'watch'>;
     approval: Pick<ApprovalService, 'request'>;
     userQuestions: Pick<UserQuestionService, 'ask'>;
     config: ClaudeSupervisorConfig;

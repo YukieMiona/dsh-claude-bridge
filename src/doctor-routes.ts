@@ -113,6 +113,8 @@ export function registerClaudeDoctorRoutes(
   configuredPath: () => string | undefined,
   /** What stopped the plugin's start, if anything did. */
   bootFailure?: { readonly error: unknown },
+  /** Rejects while Claude must not be started (region-gate.ts). */
+  allowStart?: () => Promise<void>,
 ): void {
   registerPluginRoute(ctx, {
     mode: 'unary',
@@ -132,6 +134,7 @@ export function registerClaudeDoctorRoutes(
               configuredPath: configuredPath(),
               cwd: process.cwd(),
               signal: AbortSignal.any([io.signal, AbortSignal.timeout(CLAUDE_DOCTOR_PROBE_TIMEOUT_MS)]),
+              ...(allowStart === undefined ? {} : { allowStart }),
             }).then(res => {
               // A missing program is looked up again at the next refresh:
               // the person may be installing it.
