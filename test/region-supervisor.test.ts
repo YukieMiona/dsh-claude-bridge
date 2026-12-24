@@ -19,7 +19,7 @@ class FakeQuery extends AsyncQueue<SDKMessage> {
   ended = false
   readonly interrupt = vi.fn(async () => undefined)
   readonly setPermissionMode = vi.fn(async () => undefined)
-  readonly askSideQuestion = vi.fn(async (question: string) => ({ response: `re: ${question}` }))
+  readonly askSideQuestion = vi.fn(async (question: string) => ({ response: `re: ${question}`, synthetic: false }))
   readonly initializationResult = vi.fn(async () => ({
     commands: [], agents: [], output_style: 'default', available_output_styles: [], models: [], account: {},
   }))

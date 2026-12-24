@@ -363,7 +363,8 @@ export class ClaudeProtocolError extends Error {
 /** The SDK has this request, but its type file does not list it. The SDK
  *  version is pinned, so it is there. */
 interface SideQuestionQuery {
-  askSideQuestion(question: string, options: { signal: AbortSignal }): Promise<{ readonly response: string } | null>
+  /** `synthetic`: Claude Code wrote the text itself, such as an API error. */
+  askSideQuestion(question: string, options: { signal: AbortSignal }): Promise<{ readonly response: string; readonly synthetic: boolean } | null>
 }
 
 /** A metadata request gave way to a user turn before it started. The caller
@@ -2624,9 +2625,12 @@ export class ClaudeSupervisor {
     const query = entry.query as Query & SideQuestionQuery
     try {
       await withAbort(entry.sdkInitialization, signal)
+      // An idle process stays until it has answered.
+      clearTimeout(entry.idleTimer)
+      entry.idleTimer = undefined
       const answer = await withTimeout(query.askSideQuestion(question, { signal }), CLAUDE_SIDE_QUESTION_TIMEOUT_MS, 'Claude Code side question')
       if (answer === null) return undefined
-      return signInHelp(answer.response, terminalCommand(entry.executablePath)) ?? answer.response
+      return (answer.synthetic ? signInHelp(answer.response, terminalCommand(entry.executablePath)) : undefined) ?? answer.response
     } catch (error) {
       throw entry.regionStop ?? error
     } finally {

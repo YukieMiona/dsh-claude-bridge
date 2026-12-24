@@ -51,7 +51,7 @@ class FakeQuery extends AsyncQueue<SDKMessage> {
   readonly interrupt = vi.fn(async () => undefined)
   readonly backgroundTasks = vi.fn(async (_toolUseId?: string) => true)
   readonly setModel = vi.fn(async () => undefined)
-  readonly askSideQuestion = vi.fn(async (question: string, _options: { signal: AbortSignal }): Promise<{ response: string } | null> => ({ response: `re: ${question}` }))
+  readonly askSideQuestion = vi.fn(async (question: string, _options: { signal: AbortSignal }): Promise<{ response: string; synthetic: boolean } | null> => ({ response: `re: ${question}`, synthetic: false }))
   readonly applyFlagSettings = vi.fn(async (_settings: unknown) => undefined)
   readonly setPermissionMode = vi.fn(async () => undefined)
   readonly initializationResult = vi.fn(async () => ({
@@ -2863,10 +2863,28 @@ describe('Claude supervisor', () => {
       const { agent } = fakeAgent('one')
       await runtime.sideQuestion(agent, 'opus', undefined, 'first', never())
       const ask = transport.queries[0]!.askSideQuestion
-      ask.mockResolvedValueOnce({ response: 'Not logged in · Please run /login' })
+      ask.mockResolvedValueOnce({ response: 'Not logged in · Please run /login', synthetic: true })
       expect(await runtime.sideQuestion(agent, 'opus', undefined, 'again', never())).toContain('auth login')
+      ask.mockResolvedValueOnce({ response: 'In a terminal, please run /login.', synthetic: false })
+      expect(await runtime.sideQuestion(agent, 'opus', undefined, 'how do I sign in?', never())).toBe('In a terminal, please run /login.')
       ask.mockResolvedValueOnce(null)
       expect(await runtime.sideQuestion(agent, 'opus', undefined, 'again', never())).toBeUndefined()
+      await runtime.dispose()
+    })
+
+    it('keeps an idle process until it has answered, and then lets it end', async () => {
+      const transport = factory()
+      const runtime = supervisor(transport.create, 4, 20)
+      const { agent } = fakeAgent('one')
+      const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
+      await runtime.sideQuestion(agent, 'opus', undefined, 'first', never())
+      transport.queries[0]!.askSideQuestion.mockImplementationOnce(async question => { await wait(100); return { response: `re: ${question}`, synthetic: false } })
+      const answer = runtime.sideQuestion(agent, 'opus', undefined, 'slow', never())
+      await wait(60)
+      expect(runtime.snapshots()).toHaveLength(1)
+      expect(await answer).toBe('re: slow')
+      await vi.waitFor(() => expect(runtime.snapshots()).toEqual([]))
+      expect(transport.queries).toHaveLength(1)
       await runtime.dispose()
     })
 
