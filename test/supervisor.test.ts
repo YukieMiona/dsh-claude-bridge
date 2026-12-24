@@ -15,7 +15,9 @@ import type {
 } from '@anthropic-ai/claude-agent-sdk'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SubprocessHandle } from '@deepseek-ai/dsh-subprocess'
-import { ToolCallId, createAssistantMessage, createToolResultMessage } from '@deepseek-ai/dsh-llm'
+import { ToolCallId, createAssistantMessage, createToolResultMessage, createUserMessage, type Message, type StreamChunk } from '@deepseek-ai/dsh-llm'
+import { ClaudeCodeAdapter } from '../src/adapter.ts'
+import { STEP_GATE_TIMEOUT_MS, proxyToolDefinitions } from '../src/native-steps.ts'
 import { hostLogLoader } from '../src/native-tool-rows.ts'
 import { AsyncQueue } from '../src/async-queue.ts'
 import { latestClaudeModels, resetClaudeModels } from '../src/model-catalog.ts'
@@ -43,7 +45,6 @@ import {
   type ClaudeTurnStreamEvent,
 } from '../src/supervisor.ts'
 import { ALREADY_SENT_TO_CLAUDE } from '../src/turn-labels.ts'
-import { ClaudeCodeAdapter } from '../src/adapter.ts'
 
 class FakeQuery extends AsyncQueue<SDKMessage> {
   readonly interrupt = vi.fn(async () => undefined)
@@ -4603,11 +4604,275 @@ describe('Claude native steps', () => {
     type: 'assistant',
     message: { id: messageId, role: 'assistant', content: [{ type: 'tool_use', id, name, input }] },
   }) as SDKMessage
-  const toolResultFor = (id: string, text: string) => ({
+  const toolResultFor = (id: string, text: string, isError = false) => ({
     type: 'user',
-    message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: text }] },
+    message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: text, is_error: isError }] },
     tool_use_result: text,
   }) as SDKMessage
+
+  async function lateDispatch() {
+    const transport = factory()
+    const { agent } = fakeAgent()
+    const runtime = supervisor(transport.create, 4, 86_400_000, undefined, 'native')
+    const stop = new AbortController()
+    const adapter = new ClaudeCodeAdapter(runtime, { currentInitiator: () => agent, get: () => agent }, {
+      imageLimits: { maxImageBytes: 10, maxImagesPerMessage: 2, maxMessageImageBytes: 16, maxImagePixels: 100, mediaTypes: ['image/png'] },
+      readImage: async () => { throw new Error('unexpected image') },
+      fileHostPath: () => undefined,
+    }, () => 'claude', undefined, async () => 'native', undefined, undefined, undefined, () => true)
+    const proxy = proxyToolDefinitions((caller, callId, signal) => adapter.proxyResult(caller, callId, signal)).find(tool => tool.name === 'bash')!
+    const execute = (callId: string, caller: Agent = agent, signal = new AbortController().signal) =>
+      proxy.execute({}, { agent: caller, callId, signal })
+    const messages: Message[] = [createUserMessage({ content: [{ type: 'text', text: 'inspect' }], source: { kind: 'user' } })]
+    async function step() {
+      const chunks: StreamChunk[] = []
+      for await (const chunk of adapter.stream({ provider: 'claude', model: 'default', messages, tools: [proxy], signal: stop.signal })) chunks.push(chunk)
+      return chunks
+    }
+    function answer(...ids: string[]) {
+      messages.push(createAssistantMessage({ source: { provider: 'claude', model: 'default' },
+        content: ids.map(id => ({ type: 'tool-call', id: ToolCallId(id), name: 'bash', arguments: '{}' })) }))
+      for (const id of ids) messages.push(createToolResultMessage({ callId: ToolCallId(id), content: [], isError: id === 'b' }))
+    }
+    const first = step()
+    await vi.waitFor(() => expect(transport.queries).toHaveLength(1))
+    const query = transport.queries[0]!
+    query.push(init())
+    await query.input[Symbol.asyncIterator]().next()
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      query.push(assistantCall('one', 'a', 'Bash', {}))
+      query.push(assistantCall('one', 'b', 'Bash', {}))
+      query.push(toolResultFor('b', 'error on line 2\n', true))
+      query.push(toolResultFor('a', '  first\nsecond\n'))
+      query.push(assistantCall('two', 'c', 'Bash', {}))
+      query.push(toolResultFor('c', 'last'))
+      query.push(result('done'))
+      expect((await first).at(-1)).toEqual({ type: 'finish', reason: { kind: 'tool-calls' } })
+      await vi.waitFor(async () => {
+        await vi.advanceTimersByTimeAsync(STEP_GATE_TIMEOUT_MS)
+        expect(runtime.snapshots()[0]?.state).toBe('idle')
+      }, { interval: 5 })
+    } finally {
+      vi.useRealTimers()
+    }
+    return { runtime, agent, stop, execute, answer, step, query, transport }
+  }
+
+  it('returns the original answers on late dispatch across expired native step gates', async () => {
+    const { runtime, execute, answer, step, query, transport } = await lateDispatch()
+    try {
+      await expect(execute('a')).resolves.toBe('  first\nsecond\n')
+      await expect(execute('b')).rejects.toMatchObject({ message: 'error on line 2\n' })
+      await expect(execute('c')).rejects.toThrow(/no Claude Code/)
+      answer('a', 'b')
+      const second = await step()
+      expect(second).toContainEqual({ type: 'block-end', index: 0, block: { type: 'tool-call', id: 'c', name: 'bash', arguments: '{}' } })
+      await expect(execute('a')).rejects.toThrow(/no Claude Code/)
+      await expect(execute('c')).resolves.toBe('last')
+      answer('c')
+      expect((await step()).at(-1)).toEqual({ type: 'finish', reason: { kind: 'stop' } })
+      await expect(execute('c')).rejects.toThrow(/no Claude Code/)
+      expect(transport.queries).toHaveLength(1)
+      expect(query.input).toBeInstanceOf(AsyncQueue)
+      if (query.input instanceof AsyncQueue) expect(query.input.queued(() => true)).toBe(false)
+    } finally {
+      await runtime.dispose()
+    }
+  })
+
+  it('isolates late dispatch by agent, session and cancellation signal', async () => {
+    const { runtime, agent, stop, execute } = await lateDispatch()
+    try {
+      await expect(execute('a', fakeAgent().agent)).rejects.toThrow(/no Claude Code/)
+      await expect(execute('a', fakeAgent('other-session').agent)).rejects.toThrow(/no Claude Code/)
+      await expect(execute('a', agent, AbortSignal.abort())).rejects.toMatchObject({ name: 'AbortError' })
+      await expect(execute('a')).resolves.toBe('  first\nsecond\n')
+      stop.abort()
+      await expect(execute('a')).rejects.toThrow(/no Claude Code/)
+    } finally {
+      await runtime.dispose()
+    }
+  })
+
+  it.each(['turn end', 'session disposal', 'supervisor disposal', 'next turn'])('rejects late dispatch after %s', async boundary => {
+    const { runtime, agent, execute, query } = await lateDispatch()
+    try {
+      runtime.dshTurnEnded(agent.id, 0)
+      await expect(execute('a')).resolves.toBe('  first\nsecond\n')
+      if (boundary === 'turn end') runtime.dshTurnEnded(agent.id, 1)
+      if (boundary === 'session disposal') await runtime.disposeSession(agent.id)
+      if (boundary === 'supervisor disposal') await runtime.dispose()
+      if (boundary === 'next turn') {
+        const next = await runtime.runTurn({ agent, prompt: 'new request', proxiedTools: new Set(['Bash']) })
+        query.push(init())
+        query.push(assistantCall('next', 'a', 'Bash', {}))
+        query.push(toolResultFor('a', 'different answer'))
+        const iterator = next[Symbol.asyncIterator]()
+        for (;;) {
+          const event = await iterator.next()
+          expect(event.done).toBe(false)
+          if (event.value.type === 'tool-calls') break
+        }
+        await expect(runtime.proxyResult(agent, next, 'a', new AbortController().signal)).resolves.toMatchObject({ text: 'different answer' })
+      }
+      await expect(execute('a')).rejects.toThrow(/no Claude Code/)
+    } finally {
+      await runtime.dispose()
+    }
+  })
+
+  /** A Claude turn whose first DSH turn ended while it ran, now drawn by DSH turn 2 and waiting on call `c`. */
+  async function continuedTurn() {
+    const transport = factory()
+    const { agent, events: dshEvents } = fakeAgent()
+    const runtime = supervisor(transport.create, 4, 86_400_000, undefined, 'native')
+    const stop = new AbortController()
+    const later = new AbortController()
+    const adapter = new ClaudeCodeAdapter(runtime, { currentInitiator: () => agent, get: () => agent }, {
+      imageLimits: { maxImageBytes: 10, maxImagesPerMessage: 2, maxMessageImageBytes: 16, maxImagePixels: 100, mediaTypes: ['image/png'] },
+      readImage: async () => { throw new Error('unexpected image') },
+      fileHostPath: () => undefined,
+    }, () => 'claude', undefined, async () => 'native', undefined, undefined, undefined, () => true)
+    const proxy = proxyToolDefinitions((caller, callId, signal) => adapter.proxyResult(caller, callId, signal)).find(tool => tool.name === 'bash')!
+    const execute = (callId: string, caller: Agent = agent, signal = new AbortController().signal) =>
+      proxy.execute({}, { agent: caller, callId, signal })
+    const messages: Message[] = [createUserMessage({ content: [{ type: 'text', text: 'inspect' }], source: { kind: 'user' } })]
+    const step = async (signal: AbortSignal) => {
+      const chunks: StreamChunk[] = []
+      for await (const chunk of adapter.stream({ provider: 'claude', model: 'default', messages, tools: [proxy], signal })) chunks.push(chunk)
+      return chunks
+    }
+    const first = step(stop.signal)
+    await vi.waitFor(() => expect(transport.queries).toHaveLength(1))
+    const query = transport.queries[0]!
+    query.push(init())
+    await query.input[Symbol.asyncIterator]().next()
+    query.push(assistantCall('one', 'a', 'Bash', {}))
+    query.push(toolResultFor('a', 'first answer'))
+    expect((await first).at(-1)).toEqual({ type: 'finish', reason: { kind: 'tool-calls' } })
+    // DSH closes turn 1 on an error while the Claude turn keeps running.
+    runtime.dshTurnEnded(agent.id, 1)
+    dshEvents.push(
+      { type: 'turn/start', data: { turn: 2 }, seq: dshEvents.length, time: Date.now() },
+      { type: 'step/start', data: { turn: 2, step: 1 }, seq: dshEvents.length + 1, time: Date.now() },
+    )
+    // DSH opens turn 2 with the old results and a new prompt: the adapter continues the running turn.
+    messages.push(createAssistantMessage({ source: { provider: 'claude', model: 'default' },
+      content: [{ type: 'tool-call', id: ToolCallId('a'), name: 'bash', arguments: '{}' }] }))
+    messages.push(createToolResultMessage({ callId: ToolCallId('a'), content: [], isError: false }))
+    messages.push(createUserMessage({ content: [{ type: 'text', text: 'next' }], source: { kind: 'user' } }))
+    const second = step(later.signal)
+    query.push(assistantCall('two', 'c', 'Bash', {}))
+    query.push(toolResultFor('c', 'second answer'))
+    return { agent, runtime, query, execute, stop, later, second }
+  }
+
+  it('answers a proxied call of a Claude turn that DSH continues after it ended the previous DSH turn', async () => {
+    const { agent, runtime, query, execute, stop, later, second } = await continuedTurn()
+    try {
+      query.push(result('done'))
+      expect((await second).at(-1)).toEqual({ type: 'finish', reason: { kind: 'tool-calls' } })
+      const observed = await execute('c').then(
+        value => `resolved:${String(value)}`,
+        (error: unknown) => `rejected:${error instanceof Error ? error.message : String(error)}`,
+      )
+      expect(observed, `observed ${observed} (hasRunningTurn=${String(runtime.hasRunningTurn(agent.id))})`)
+        .toBe('resolved:second answer')
+      // The call of the closed DSH turn stays refused.
+      await expect(execute('a')).rejects.toThrow('no Claude Code call has this id')
+      // The continued step's signal decides: an abort of the closed turn's signal does not refuse the call.
+      stop.abort()
+      await expect(execute('c')).resolves.toBe('second answer')
+      later.abort()
+      await expect(execute('c')).rejects.toThrow('no Claude Code turn is running for this call')
+    } finally {
+      await runtime.dispose()
+    }
+  })
+
+  it('keeps a Claude turn that a DSH turn with no signal draws when an older DSH turn is stopped', async () => {
+    const { agent, runtime, query, later, second } = await continuedTurn()
+    try {
+      expect((await second).at(-1)).toEqual({ type: 'finish', reason: { kind: 'tool-calls' } })
+      expect(runtime.continueTurn(agent)).toBe(true)
+      later.abort()
+      expect(runtime.hasRunningTurn(agent.id)).toBe(true)
+      expect(query.interrupt).not.toHaveBeenCalled()
+    } finally {
+      await runtime.dispose()
+    }
+  })
+
+  it('interrupts a Claude turn when the DSH turn that continues it is stopped', async () => {
+    const { agent, runtime, query, execute, stop, later, second } = await continuedTurn()
+    try {
+      expect((await second).at(-1)).toEqual({ type: 'finish', reason: { kind: 'tool-calls' } })
+      // The closed DSH turn no longer owns the Claude turn.
+      stop.abort()
+      expect(query.interrupt).not.toHaveBeenCalled()
+      expect(runtime.hasRunningTurn(agent.id)).toBe(true)
+      later.abort()
+      expect(runtime.hasRunningTurn(agent.id)).toBe(false)
+      await vi.waitFor(() => expect(query.interrupt).toHaveBeenCalledOnce())
+      await expect(execute('c')).rejects.toThrow('no Claude Code turn is running for this call')
+    } finally {
+      await runtime.dispose()
+    }
+  })
+
+  it('keeps the native renderer stamp on a proxied TaskCreate result after the next step consumes it', async () => {
+    const transport = factory()
+    const { agent } = fakeAgent()
+    const runtime = supervisor(transport.create, 4, 86_400_000, undefined, 'native')
+    const stop = new AbortController()
+    const adapter = new ClaudeCodeAdapter(runtime, { currentInitiator: () => agent, get: () => agent }, {
+      imageLimits: { maxImageBytes: 10, maxImagesPerMessage: 2, maxMessageImageBytes: 16, maxImagePixels: 100, mediaTypes: ['image/png'] },
+      readImage: async () => { throw new Error('unexpected image') },
+      fileHostPath: () => undefined,
+    }, () => 'claude', undefined, async () => 'native', undefined, undefined, undefined, () => true)
+    const proxy = proxyToolDefinitions((caller, callId, signal) => adapter.proxyResult(caller, callId, signal)).find(tool => tool.name === 'TaskCreate')!
+    const execute = (callId: string, caller: Agent = agent, signal = new AbortController().signal) =>
+      proxy.execute({}, { agent: caller, callId, signal })
+    const messages: Message[] = [createUserMessage({ content: [{ type: 'text', text: 'plan' }], source: { kind: 'user' } })]
+    const step = async () => {
+      const chunks: StreamChunk[] = []
+      for await (const chunk of adapter.stream({ provider: 'claude', model: 'default', messages, tools: [proxy], signal: stop.signal })) chunks.push(chunk)
+      return chunks
+    }
+    try {
+      const first = step()
+      await vi.waitFor(() => expect(transport.queries).toHaveLength(1))
+      const query = transport.queries[0]!
+      query.push(init())
+      await query.input[Symbol.asyncIterator]().next()
+      query.push(assistantCall('one', 'task-1', 'TaskCreate', { subject: 's', description: 'd' }))
+      query.push(toolResultFor('task-1', 'created'))
+      expect((await first).at(-1)).toEqual({ type: 'finish', reason: { kind: 'tool-calls' } })
+      await expect(execute('task-1')).resolves.toBe('created')
+      // DSH starts step 2 while the pump is still appending the tool-result row.
+      messages.push(createAssistantMessage({ source: { provider: 'claude', model: 'default' },
+        content: [{ type: 'tool-call', id: ToolCallId('task-1'), name: 'TaskCreate', arguments: '{}' }] }))
+      messages.push(createToolResultMessage({ callId: ToolCallId('task-1'), content: [], isError: false }))
+      const second = step()
+      query.push(result('done'))
+      let secondOutcome: string
+      try {
+        const chunks = await second
+        secondOutcome = `ok:${JSON.stringify(chunks.at(-1))}`
+      } catch (error) {
+        secondOutcome = `threw:${error instanceof Error ? `${error.name}:${error.message}` : String(error)}`
+      }
+      expect(secondOutcome, `second=${secondOutcome}`).toMatch(/^ok:/)
+      await new Promise(resolve => { setTimeout(resolve, 200) })
+      const activities = (await projection(runtime)).activities
+      const resultActivity = activities.find(activity => activity.toolUseId === 'task-1' && activity.kind === 'tool-result') as { renderer?: string } | undefined
+      const seen = JSON.stringify(activities.map(activity => [activity.kind, activity.toolUseId, activity.renderer, activity.step]))
+      expect(resultActivity?.renderer, `renderer=${String(resultActivity?.renderer)} activities=${seen}`).toBe('native')
+    } finally {
+      await runtime.dispose()
+    }
+  })
 
   it('sends proxied calls as one step, answers the proxy, and holds the pump until the next step', async () => {
     const transport = factory()
@@ -4633,7 +4898,7 @@ describe('Claude native steps', () => {
     }
     expect(seen.filter(event => event.type === 'blocks')).toEqual([{ type: 'blocks', blocks: [{ type: 'text', text: 'Listing first.' }] }])
     expect(seen.at(-1)).toEqual({ type: 'tool-calls', calls: [{ id: 'tool-1', name: 'bash', arguments: '{"command":"ls -la"}' }] })
-    await expect(runtime.proxyResult('dsh-session-1', 'tool-1', new AbortController().signal)).resolves.toEqual({ text: 'listed', isError: false })
+    await expect(runtime.proxyResult(owner.agent, output, 'tool-1', new AbortController().signal)).resolves.toEqual({ text: 'listed', isError: false })
     // The Host writes the proxied call itself; only the Grep call has plugin rows.
     expect(owner.events.filter(event => event.type === 'tool/call').map(event => (event.data as { callId: string }).callId)).toEqual(['tool-2'])
 
@@ -4678,7 +4943,7 @@ describe('Claude native steps', () => {
       expect(next.done).toBe(false)
       if (next.value.type === 'tool-calls') break
     }
-    await runtime.proxyResult('dsh-session-1', 'tool-1', new AbortController().signal)
+    await runtime.proxyResult(owner.agent, output, 'tool-1', new AbortController().signal)
     owner.events.push(
       { type: 'step/end', data: { turn: 1, step: 1 }, seq: owner.events.length, time: Date.now() },
       { type: 'step/start', data: { turn: 1, step: 2 }, seq: owner.events.length + 1, time: Date.now() },
@@ -4766,7 +5031,7 @@ describe('Claude native steps: Host log', () => {
       stream: [],
     }, { surfaceOp: 'append' })
     const callSeq = tail('tool/call', { turn: 1, step: 1, callId: 'tool-1', name: 'bash', arguments: '{"command":"ls"}' })
-    const proxied = await runtime.proxyResult('dsh-session-1', 'tool-1', new AbortController().signal)
+    const proxied = await runtime.proxyResult(owner.agent, output, 'tool-1', new AbortController().signal)
     tail('tool/result', {
       turn: 1,
       step: 1,

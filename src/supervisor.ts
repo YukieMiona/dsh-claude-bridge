@@ -932,6 +932,9 @@ type LoopState = LoopSchedule & { fallback?: ReturnType<typeof setTimeout> }
 
 export class ClaudeSupervisor {
   readonly #entries = new Map<string, SupervisorEntry>()
+  // The SDK can finish before DSH drains the turn's native steps. Its process
+  // can then go idle or be evicted while DSH still owns the answers.
+  readonly #nativeTurns = new Map<string, Pick<ActiveTurn, 'agent' | 'output' | 'signal'> & { turn: number; steps: NativeSteps }>()
   readonly #interruptions = new Map<string, Promise<void>>()
   readonly #loops = new Map<string, LoopState>()
   /** The `/goal` each session is being held to, as far as the prompts and
@@ -1206,6 +1209,7 @@ export class ClaudeSupervisor {
    *  it (DSH ended it on an error while Claude worked on) stops writing rows
    *  there; Claude itself goes on. */
   dshTurnEnded(sessionId: string, turn: number): void {
+    if (this.#nativeTurns.get(sessionId)?.turn === turn) this.#nativeTurns.delete(sessionId)
     const active = this.#entries.get(sessionId)?.active
     if (active === undefined || active.cursor.turn !== turn || active.rows === undefined || !active.rows.writing) return
     active.rows.detach()
@@ -1838,11 +1842,15 @@ export class ClaudeSupervisor {
   /** Native steps: the Host started the next step of `agent`'s running
    *  turn. Moves the turn's cursor to that step and lets the pump go on.
    *  Returns false when no native-step turn is running for the agent. */
-  continueTurn(agent: Agent): boolean {
-    const active = this.#entries.get(agent.id as string)?.active
-    if (active === undefined || active.agent !== agent || active.steps === undefined) return false
+  continueTurn(agent: Agent, signal?: AbortSignal): boolean {
+    const sessionId = agent.id as string
+    const entry = this.#entries.get(sessionId)
+    const active = entry?.active
+    if (entry === undefined || active === undefined || active.agent !== agent || active.steps === undefined) return false
+    let turn = this.#nativeTurns.get(sessionId)?.turn ?? active.cursor.turn
     try {
       const next = currentClaudeActivityCursor(agent.session.snapshotEvents())
+      turn = next.turn
       if (next.turn === active.cursor.turn && next.step !== active.cursor.step) {
         // Mutated in place: the rows and records read this object.
         active.cursor.step = next.step
@@ -1851,15 +1859,59 @@ export class ClaudeSupervisor {
     } catch {
       // No open step: keep the cursor; the rows then stay in the last step.
     }
+    // The Claude turn goes on in this DSH step, possibly of a later DSH turn
+    // after dshTurnEnded dropped the record. Its new proxied calls are
+    // answered here, and a Stop of this step refuses them.
+    this.#nativeTurns.set(sessionId, {
+      agent, turn, output: active.output, steps: active.steps,
+      ...(signal === undefined ? {} : { signal }),
+    })
+    this.#watchStop(entry, active, signal)
     active.steps.release()
     return true
   }
 
-  /** Native steps: Claude's result for one proxied call of `sessionId`. */
-  proxyResult(sessionId: string, toolUseId: string, signal: AbortSignal): Promise<ProxyResult> {
-    const steps = this.#entries.get(sessionId)?.active?.steps
-    if (steps === undefined) return Promise.resolve({ text: 'dsh-claude: no Claude Code turn is running for this call', isError: true })
-    return steps.wait(toolUseId, signal)
+  /** Let a Stop of the DSH turn that draws `active` interrupt the Claude turn.
+   *  Each DSH turn has its own signal, so a later turn that goes on with the
+   *  same Claude turn moves the listener to its signal. One with no signal
+   *  cannot be stopped this way, and the Stop of an older turn is not its own. */
+  #watchStop(entry: SupervisorEntry, active: ActiveTurn, signal: AbortSignal | undefined): void {
+    if (active.signal !== undefined && active.abortListener !== undefined) {
+      if (active.signal === signal) return
+      active.signal.removeEventListener('abort', active.abortListener)
+      delete active.signal
+      delete active.abortListener
+    }
+    if (signal === undefined) return
+    const abortListener = () => {
+      if (this.#abortedByHostStop(signal, entry)) {
+        void this.#leaveRunningForRestart(entry)
+        return
+      }
+      void this.#startInterrupt(entry)
+    }
+    active.signal = signal
+    active.abortListener = abortListener
+    if (signal.aborted) abortListener()
+    else signal.addEventListener('abort', abortListener, { once: true })
+  }
+
+  /** Only the adapter stream that received the calls can claim their answers. */
+  proxyResult(agent: Agent, events: AsyncIterable<ClaudeTurnStreamEvent>, toolUseId: string, signal: AbortSignal): Promise<ProxyResult> {
+    const turn = this.#nativeTurns.get(agent.id as string)
+    if (turn?.agent !== agent || turn.output !== events || turn.signal?.aborted) {
+      return Promise.resolve({ text: 'dsh-claude: no Claude Code turn is running for this call', isError: true })
+    }
+    return turn.steps.wait(toolUseId, signal)
+  }
+
+  consumedStep(agent: Agent, events: AsyncIterable<ClaudeTurnStreamEvent>, callIds: readonly string[]): void {
+    const turn = this.#nativeTurns.get(agent.id as string)
+    // After dshTurnEnded the record is gone, but the Claude turn still holds the answers.
+    const active = this.#entries.get(agent.id as string)?.active
+    const steps = turn?.agent === agent && turn.output === events ? turn.steps
+      : active?.agent === agent && active.output === events ? active.steps : undefined
+    steps?.consumed(callIds)
   }
 
   runTurn(request: ClaudeTurnRequest): Promise<AsyncIterable<ClaudeTurnStreamEvent>> {
@@ -2086,6 +2138,7 @@ export class ClaudeSupervisor {
       throw new Error(`dsh-claude: live agent identity changed for session ${sessionId}`)
     }
     if (entry.active !== undefined || entry.state === 'interrupting') throw new ClaudeTurnBusyError(sessionId)
+    this.#nativeTurns.delete(sessionId)
     // What this turn sends, decided here: after admission, and after any
     // keeper takeover or adoption registered the entry and restored what the
     // kept Claude holds. An input counts as received only when the Claude
@@ -2306,6 +2359,10 @@ export class ClaudeSupervisor {
         if (prose.length > 0) active.output.push({ type: 'blocks', blocks: prose })
         active.output.push({ type: 'tool-calls', calls })
       })
+      this.#nativeTurns.set(sessionId, {
+        agent: active.agent, turn: cursor.turn, output: active.output, steps: active.steps,
+        ...(request.signal === undefined ? {} : { signal: request.signal }),
+      })
     }
     entry.active = active
     entry.state = 'running'
@@ -2358,18 +2415,7 @@ export class ClaudeSupervisor {
       await throwIfUnavailable()
       return active.output
     }
-    if (request.signal !== undefined) {
-      const abortListener = () => {
-        const kept = entry as SupervisorEntry
-        if (this.#abortedByHostStop(request.signal, kept)) {
-          void this.#leaveRunningForRestart(kept)
-          return
-        }
-        void this.#startInterrupt(kept)
-      }
-      active.abortListener = abortListener
-      request.signal.addEventListener('abort', abortListener, { once: true })
-    }
+    this.#watchStop(entry, active, request.signal)
     const adoption = entry.adoption
     if (adoption !== undefined) {
       delete entry.adoption
@@ -2675,6 +2721,7 @@ export class ClaudeSupervisor {
     // A disposed or reset session must not be woken by a loop it no longer has.
     this.#clearLoop(sessionId)
     this.#admittedTurns.delete(sessionId)
+    this.#nativeTurns.delete(sessionId)
     this.#keptMidTurn.delete(sessionId)
     this.#legacyKept.delete(sessionId)
     const entry = this.#entries.get(sessionId)
@@ -2700,6 +2747,7 @@ export class ClaudeSupervisor {
     // (2026-12-07), so its turn could not be reattached.
     keeperTrace(`unload: ${String(entries.length)} process(es)${entries.map(entry => ` ${entry.sessionId}=${entry.process instanceof KeeperClaudeProcess ? (entry.process.exitCode === null ? 'keeper' : 'keeper-exited') : 'direct'}${entry.active === undefined ? '' : '(mid-turn)'}`).join('')}`)
     this.#entries.clear()
+    this.#nativeTurns.clear()
     for (const sessionId of [...this.#loops.keys()]) this.#clearLoop(sessionId)
     this.#notifyCapacityChange()
     await Promise.allSettled([
