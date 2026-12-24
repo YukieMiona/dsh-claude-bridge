@@ -25,6 +25,7 @@ import { ClaudeSidecarRepository } from '../src/sidecar.ts'
 import { WorkflowTranscripts } from '../src/workflow-transcripts.ts'
 import { deriveTeam } from '../src/client/team.ts'
 import { teammateTranscript } from '../src/client/conversation-sidecar.ts'
+import { openPage, paragraphs, type LogEvent } from './turn-tail-page.tsx'
 import type { ClaudeActivityInput } from '../src/events.ts'
 import type { ClaudeRenderMode } from '../src/constants.ts'
 import {
@@ -4985,6 +4986,75 @@ describe('Claude native steps', () => {
     expect(owner.events.filter(event => event.type === 'tool/call').map(event => (event.data as { callId: string }).callId)).toEqual(['tool-1'])
     expect(runtime.continueTurn(owner.agent)).toBe(false)
     await runtime.dispose()
+  })
+
+  // Prose before a call that does not go through the DSH loop is logged at the
+  // call; the rest of the step's prose is logged when the step ends.
+  it.each([
+    ['thinking stands between two texts', [
+      delta('I will read the config.'),
+      { type: 'assistant', message: { role: 'assistant', content: [{ type: 'thinking', thinking: 'Hmm.' }] } } as SDKMessage,
+      delta('The flag is off.'),
+      assistantCall('one', 'lookup', 'mcp__docs__lookup', {}),
+      toolResultFor('lookup', 'ok'),
+      assistantCall('two', 'list', 'Bash', { command: 'ls' }),
+      toolResultFor('list', 'ok'),
+    ], ['The flag is off.', 'I will read the config.']],
+    ['a text stands between two calls of one response', [
+      delta('Listing the files.'),
+      assistantCall('one', 'list', 'Bash', { command: 'ls' }),
+      delta('Also asking the docs.'),
+      assistantCall('one', 'lookup', 'mcp__docs__lookup', {}),
+      toolResultFor('list', 'ok'),
+      toolResultFor('lookup', 'ok'),
+    ], ['Also asking the docs.', 'Listing the files.']],
+  ])('repeats no drawn prose after a restart when %s', async (_, stepOne, logged) => {
+    const transport = factory()
+    const { agent, events: log } = fakeAgent()
+    const runtime = supervisor(transport.create, 4, 86_400_000, undefined, 'native')
+    Object.assign(configs.get(runtime)!, { nativeToolRows: () => ({ ok: true, reason: '' }) })
+    const adapter = new ClaudeCodeAdapter(runtime, { currentInitiator: () => agent, get: () => agent }, {
+      imageLimits: { maxImageBytes: 10, maxImagesPerMessage: 2, maxMessageImageBytes: 16, maxImagePixels: 100, mediaTypes: ['image/png'] },
+      readImage: async () => { throw new Error('unexpected image') },
+      fileHostPath: () => undefined,
+    }, () => 'claude', undefined, async () => 'native', undefined, undefined, undefined, () => true)
+    const proxy = proxyToolDefinitions((caller, callId, signal) => adapter.proxyResult(caller, callId, signal)).find(tool => tool.name === 'bash')!
+    try {
+      const messages: Message[] = [createUserMessage({ content: [{ type: 'text', text: 'inspect' }], source: { kind: 'user' } })]
+      const step = (async () => {
+        const chunks: StreamChunk[] = []
+        for await (const chunk of adapter.stream({ provider: 'claude', model: 'default', messages, tools: [proxy] })) chunks.push(chunk)
+        return chunks
+      })()
+      await vi.waitFor(() => expect(transport.queries).toHaveLength(1))
+      const query = transport.queries[0]!
+      query.push(init())
+      await query.input[Symbol.asyncIterator]().next()
+      for (const message of stepOne) query.push(message)
+      // DSH logs the step's own message from the finished blocks, then starts
+      // the next step. The Host stops before it draws the answer in it.
+      const content = (await step).flatMap(chunk => chunk.type === 'block-end' ? [chunk.block] : [])
+      const push = (type: string, data: object) => { log.push({ type, data: { turn: 1, ...data }, seq: log.length, time: log.length }) }
+      push('assistant/message', { step: 1, stream: [{ type: 'chunk' }], message: { role: 'assistant', content, source: { provider: 'claude', model: 'default' } } })
+      push('step/end', { step: 1 })
+      push('step/start', { step: 2 })
+      runtime.continueTurn(agent)
+      query.push(delta('Final answer.'))
+      const activities = await vi.waitFor(async () => {
+        const rows = (await projection(runtime)).activities
+        expect(rows.at(-1)?.text).toBe('Final answer.')
+        return rows
+      })
+      push('turn/end', { reason: { kind: 'interrupted' } })
+
+      const texts = (log as unknown as { type: string; data: { message: Message } }[])
+        .flatMap(event => event.type === 'assistant/message' ? event.data.message.content : [])
+        .flatMap(block => block.type === 'text' && block.text !== '' ? [block.text] : [])
+      expect(texts).toEqual(logged)
+      expect(paragraphs((await openPage(log as unknown as LogEvent[])).tail(activities))).toEqual(['Final answer.'])
+    } finally {
+      await runtime.dispose()
+    }
   })
 })
 

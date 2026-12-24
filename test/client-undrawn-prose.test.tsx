@@ -1,15 +1,6 @@
-import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import type { ConversationTimelineSnapshot, ConversationViewDefinition } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import { normalizeActivity, type ClaudeActivityEvent } from '../src/events.ts'
-import { ClaudeActivityTail } from '../src/client/ClaudeActivityTail.tsx'
-import { claudeTurnDefinition } from '../src/client/conversation-sidecar.ts'
-import { en, type ClaudeCodeSettingsKey } from '../src/client/locales.ts'
-import type { ClaudeClientProjection } from '../src/client/projection.ts'
-import { loadConversationNodeAssembler } from './conversation-assembler.ts'
-
-const t = (key: ClaudeCodeSettingsKey, params?: Record<string, unknown>): string =>
-  en[key].replace(/\{(\w+)\}/gu, (_, name: string) => String(params?.[name] ?? ''))
+import { openPage, paragraphs, type LogEvent } from './turn-tail-page.tsx'
 
 const INTERRUPTED = { kind: 'interrupted' }
 const DISPOSED = { kind: 'aborted', reason: { kind: 'disposed' } }
@@ -21,8 +12,6 @@ interface Message {
   readonly provider?: string
 }
 const drew = (...blocks: (string | null)[]): Message => ({ blocks })
-
-interface LogEvent { readonly type: string; readonly seq: number; readonly time: number; readonly data: object }
 
 /** The log of one DSH turn: a step for each message, then the end if it has one. */
 function turnLog(turn: number, messages: readonly Message[], reason?: object, firstSeq = 1): LogEvent[] {
@@ -43,46 +32,6 @@ function turnLog(turn: number, messages: readonly Message[], reason?: object, fi
 /** One prose row as the plugin stores it: redacted and cut. */
 const row = (step: number, text: string, fields: Partial<ClaudeActivityEvent> = {}): ClaudeActivityEvent =>
   normalizeActivity({ turn: 1, step, ordinal: 0, kind: 'text', phase: 'updated', renderer: 'native', text, ...fields })
-
-async function openPage(events: readonly LogEvent[]) {
-  const Assembler = await loadConversationNodeAssembler()
-  const view: ConversationViewDefinition = {
-    target: 'timeline',
-    create: () => ({
-      empty: { turnOrder: [], turns: new Map() } satisfies ConversationTimelineSnapshot,
-      replace: input => input.timeline,
-      apply: input => input.timeline,
-    }),
-  }
-  const assembler = new Assembler(
-    { entries: () => [claudeTurnDefinition], fallbackEntry: () => undefined },
-    { entries: () => [view] },
-  )
-  assembler.activateTarget('timeline')
-  const entry = (event: LogEvent) => ({ event, view: undefined }) as never
-  assembler.replaceWindow(events.map(entry), false)
-  return {
-    append: (event: LogEvent) => { assembler.append(entry(event)) },
-    /** What the page shows at the end of `turn`. */
-    tail(activities: readonly ClaudeActivityEvent[], turn = 1): string {
-      assembler.flush()
-      const location = (assembler.snapshot('timeline') as ConversationTimelineSnapshot).turns.get(turn)
-      const projection = { schemaVersion: 1, revision: 1, owned: true, commands: [], activities } as ClaudeClientProjection
-      return renderToStaticMarkup(
-        <ClaudeActivityTail
-          turn={location as never}
-          useClaudeProjection={(<T,>(select: (value: ClaudeClientProjection) => T) => select(projection)) as never}
-          t={t}
-          openDiff={() => undefined}
-        />,
-      )
-    },
-  }
-}
-
-/** The paragraphs above the closing line. */
-const paragraphs = (html: string): string[] =>
-  [...html.split('class="dsh-claude-turn-closing"')[0]!.matchAll(/<p\b[^>]*>(.*?)<\/p>/gsu)].map(match => match[1]!.replace(/<[^>]+>/gu, ''))
 
 const prose = async (events: readonly LogEvent[], activities: readonly ClaudeActivityEvent[], turn = 1): Promise<string[]> =>
   paragraphs((await openPage(events)).tail(activities, turn))
@@ -119,6 +68,13 @@ describe('Claude prose DSH had not drawn when a restart cut the turn', () => {
     expect(html).not.toContain('token')
   })
 
+  it('shows a row that starts with a masked value', async () => {
+    const key = `sk-${'x'.repeat(12)}`
+    expect(await prose(turnLog(1, [drew('Looking first.')], INTERRUPTED), [
+      row(1, 'Looking first.'), row(2, `${key} is the key.`),
+    ])).toEqual(['[REDACTED] is the key.'])
+  })
+
   it('leaves out subagent prose, prose the plugin draws and blank rows', async () => {
     expect(await prose(turnLog(1, [drew('Looking first.')], INTERRUPTED), [
       row(1, 'Looking first.'),
@@ -142,6 +98,12 @@ describe('a Claude that goes on after the restart', () => {
     const rows = [row(1, 'Looking first.'), row(2, 'Then the tests.'), row(3, 'Final answer.')]
     expect(paragraphs(page.tail(rows))).toEqual(['Then the tests.', 'Final answer.'])
     expect(paragraphs(page.tail([...rows, next('Final answer.')]))).toEqual(['Then the tests.'])
+  })
+
+  it('leaves the message to a next turn that the plugin draws', async () => {
+    expect(await prose(turnLog(1, [drew('Looking first.')], INTERRUPTED), [
+      row(1, 'Looking first.'), row(2, 'Final answer.'), row(1, 'Final answer.', { turn: 2, renderer: 'plugin' }),
+    ])).toEqual([])
   })
 
   it('keeps the start of a message that the next turn only finishes', async () => {
@@ -175,6 +137,13 @@ describe('Claude prose DSH had drawn', () => {
     ])).toEqual(['Final answer.'])
   })
 
+  it('is not shown again when thinking splits the row behind a masked value', async () => {
+    const drawn = ['Put `token: abc` in ', 'the env file.'] as const
+    expect(await prose(turnLog(1, [drew(drawn[0], null, drawn[1])], INTERRUPTED), [
+      row(1, drawn.join('')), answer,
+    ])).toEqual(['Final answer.'])
+  })
+
   it('is not shown again when the stored copy was cut at its limit', async () => {
     const drawn = 'one more word '.repeat(5_000)
     const stored = row(1, drawn)
@@ -188,6 +157,16 @@ describe('Claude prose DSH had drawn', () => {
     ])).toEqual(['Final answer.'])
   })
 
+  it('is not shown again when a step was logged in another order', async () => {
+    expect(await prose(turnLog(1, [drew('Done.'), drew('Done. Now the docs.')], INTERRUPTED), [
+      row(1, 'Done. Now the docs.'), row(2, 'Done.'), answer,
+    ])).toEqual(['Final answer.'])
+    // A last answer with the words of one of them is still a row of its own.
+    expect(await prose(turnLog(1, [drew('Done.'), drew('Done. Now the docs.')], INTERRUPTED), [
+      row(1, 'Done. Now the docs.'), row(2, 'Done.'), row(3, 'Now the docs.'),
+    ])).toEqual(['Now the docs.'])
+  })
+
   it('does not stand in for a short last answer with the same words', async () => {
     expect(await prose(turnLog(1, [drew('Done. Now the docs.')], INTERRUPTED), [
       row(1, 'Done. Now the docs.'), row(2, 'Done.'),
@@ -198,6 +177,64 @@ describe('Claude prose DSH had drawn', () => {
     expect(await prose(turnLog(1, [drew('Looking first.\n\nDone. Now the d')], DISPOSED), [
       row(1, 'Looking first.'), row(2, 'Done. Now the docs.'), row(3, 'Done.'),
     ])).toEqual(['Done. Now the docs.', 'Done.'])
+  })
+})
+
+describe('a short last answer that the drawn text holds somewhere', () => {
+  const done = row(9, 'Done.')
+
+  it('shows when DSH stopped after a masked value, inside the row before it', async () => {
+    const whole = 'Put `token: abc` in the env file. Done. Then run the tests.'
+    expect(await prose(turnLog(1, [drew('Looking first.'), drew(whole.slice(0, whole.indexOf(' run')))], DISPOSED), [
+      row(1, 'Looking first.'), row(2, whole), done,
+    ])).toEqual(['Put `token: [REDACTED] in the env file. Done. Then run the tests.', 'Done.'])
+  })
+
+  it('shows when the row before it ends with a masked value', async () => {
+    const drawn = 'The last state is token: Done.'
+    expect(row(1, drawn).text).toBe('The last state is token: [REDACTED]')
+    expect(await prose(turnLog(1, [drew(drawn)], INTERRUPTED), [row(1, drawn), done])).toEqual(['Done.'])
+  })
+
+  it('shows when the row before it was cut at its limit', async () => {
+    const kept = row(1, 'x'.repeat(70_000)).text!.replace(/[^x]+$/u, '')
+    const drawn = `${kept}Done. Then the tests.`
+    expect(row(1, drawn).text!.startsWith(kept)).toBe(true)
+    expect(row(1, drawn).text).not.toContain('Done.')
+    expect(await prose(turnLog(1, [drew(drawn)], INTERRUPTED), [row(1, drawn), done])).toEqual(['Done.'])
+  })
+})
+
+describe('prose that a plugin record draws', () => {
+  const said = (text: string) => ({ turn: 1, step: 1, kind: 'text', text })
+  /** One prose block before a tool call: its record, then its marked row. */
+  const log = (text: string): LogEvent[] => [
+    { type: 'turn/start', data: { turn: 1 } },
+    { type: 'step/start', data: { turn: 1, step: 1 } },
+    { type: 'plugin:dsh-claude/prose', data: { ...said(text), toCall: 3, at: 0, of: 1 } },
+    { type: 'assistant/message', data: { turn: 1, step: 1, stream: [], message: { role: 'assistant', content: [{ type: 'text', text }], source: { provider: 'claude', model: 'default', dshClaudeProse: { at: 0, of: 1, record: true } } } } },
+    { type: 'turn/end', data: { turn: 1, reason: DISPOSED } },
+  ].map((event, index) => ({ ...event, seq: index + 1, time: (index + 1) * 1_000 }))
+  // The web client holds the marked rows of a step back until a reload.
+  const live = (events: LogEvent[]): LogEvent[] => events.filter(event => event.type !== 'assistant/message')
+
+  it.each([['live', live], ['reloaded', (events: LogEvent[]) => events]])('counts once as drawn on a %s page', async (_, seen) => {
+    expect(await prose(seen(log('Done.')), [row(1, 'Done.')])).toEqual([])
+    expect(await prose(seen(log('Done.')), [row(1, 'Done.'), row(2, 'Done.')])).toEqual(['Done.'])
+  })
+})
+
+describe('a page that starts inside the cut turn', () => {
+  it('shows the prose DSH had not drawn, and nothing else', async () => {
+    const [, ...events] = turnLog(1, [drew('Looking first.')], INTERRUPTED)
+    const html = (await openPage(events)).tail([row(1, 'Looking first.'), row(2, 'Final answer.')])
+    expect(paragraphs(html)).toEqual(['Final answer.'])
+    expect(html).not.toContain('dsh-claude-turn-closing')
+  })
+
+  it('shows nothing while no drawn prose is loaded', async () => {
+    const events = turnLog(1, [drew('Looking first.')], INTERRUPTED).slice(-1)
+    expect((await openPage(events)).tail([row(1, 'Looking first.'), row(2, 'Final answer.')])).toBe('')
   })
 })
 
