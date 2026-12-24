@@ -1672,6 +1672,28 @@ export class ClaudeSupervisor {
     this.#logger?.warn(`dsh-claude: /loop in ${entry.sessionId} hit a usage limit; restarting it after ${new Date(resetAt).toISOString()}`)
   }
 
+  /** Behind a gateway a used-up subscription arrives as a failed request
+   *  (HTTP 429), with no rate-limit event to carry the reset time. Ask the
+   *  gateway when the window starts again, so the loop restarts then. The turn
+   *  is over by now, and DSH or the owner can open the next one meanwhile. So
+   *  the answer counts only while the loop is the one that was refused. */
+  async #afterRefusedLoopTurn(
+    entry: SupervisorEntry,
+    active: ActiveTurn,
+    result: Extract<NormalizedSdkMessage, { kind: 'result' }>,
+    limitResetAt: () => Promise<number | undefined>,
+  ): Promise<void> {
+    const loop = this.#loops.get(entry.sessionId)
+    if (loop === undefined) return
+    const { command } = loop
+    const resetAt = await limitResetAt().catch(() => undefined)
+    if (this.#loops.get(entry.sessionId) !== loop || loop.command !== command) return
+    // A newer turn of the loop decides at its own end.
+    if (this.#entries.get(entry.sessionId)?.active?.loopTurn === true) return
+    if (resetAt !== undefined) active.rateLimitResetAt = resetAt
+    this.#afterLoopTurn(entry, active, result)
+  }
+
   /** Ask the session's agent for a follow-up turn. Returns the DSH message id
    *  it was asked with, which `runTurn` later recognises. */
   #followup(sessionId: string, text: string, reason: string, kind: 'scheduled' | 'resume', id: string = randomUUID()): string | undefined {
@@ -4152,16 +4174,6 @@ export class ClaudeSupervisor {
       this.#writeSegment(active)
       active.rows?.settle('Claude Code failed the turn')
       active.steps?.settle('Claude Code failed the turn')
-      // Behind a gateway a used-up subscription arrives as a failed request
-      // (HTTP 429), with no rate-limit event to carry the reset time. Ask the
-      // gateway when the window starts again, so the loop restarts then. Asked
-      // before DSH hears of the failure: from then on this turn is over, and
-      // DSH can open the next one at once.
-      if (active.loopTurn && active.rateLimitResetAt === undefined && this.#limitResetAt !== undefined
-        && /\b429\b|rate.?limit|hit your .{0,40}limit/iu.test([...(result.errors ?? []), result.failureDetail ?? ''].join(' '))) {
-        const resetAt = await this.#limitResetAt().catch(() => undefined)
-        if (resetAt !== undefined) active.rateLimitResetAt = resetAt
-      }
       if (usageLimitReached(result.terminalReason, [message, result.failureDetail])) {
         void this.#resumeAfterLimit(entry, active).catch(error => {
           this.#logger?.warn(`dsh-claude: cannot resume after a model switch: ${String(error)}`)
@@ -4204,10 +4216,14 @@ export class ClaudeSupervisor {
       active.output.push({ type: 'complete', text: active.text })
       active.output.close()
     }
-    // A Stop can take the turn while this waited, and the next one can run by
-    // now. The Stop does its own clean-up; the rest is for the current turn.
-    if (active.aborted || entry.active !== active) return
-    this.#afterLoopTurn(entry, active, result)
+    if (active.loopTurn && !result.success && active.rateLimitResetAt === undefined && this.#limitResetAt !== undefined
+      && /\b429\b|rate.?limit|hit your .{0,40}limit/iu.test([...(result.errors ?? []), result.failureDetail ?? ''].join(' '))) {
+      void this.#afterRefusedLoopTurn(entry, active, result, this.#limitResetAt).catch((error: unknown) => {
+        this.#logger?.warn(`dsh-claude: cannot plan the restart of the /loop in ${entry.sessionId}: ${errorSummary(error)}`)
+      })
+    } else {
+      this.#afterLoopTurn(entry, active, result)
+    }
     if (active.signal !== undefined && active.abortListener !== undefined) {
       active.signal.removeEventListener('abort', active.abortListener)
     }
