@@ -67,5 +67,7 @@ const LOGIN_ADVICE = /[\s·.]*\bplease run \/login\b\.?/iu
  *  /login", a command that exists only in its own terminal. */
 export function signInHelp(reported: string, command: string): string | undefined {
   if (!LOGIN_ADVICE.test(reported)) return undefined
-  return `${helpLine(claudeSignInHelp(command))} (${reported.replace(LOGIN_ADVICE, '')})`
+  // The answer to a side question has its own brackets around the reason.
+  const reason = reported.replace(LOGIN_ADVICE, '').trim().replace(/^\((.*)\)$/su, '$1')
+  return `${helpLine(claudeSignInHelp(command))} (${reason})`
 }
