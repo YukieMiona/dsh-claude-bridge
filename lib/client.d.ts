@@ -541,6 +541,10 @@ declare const en: {
   readonly askSendToChat: "Send to chat";
   readonly askClose: "Close";
   readonly askFailed: "The question could not be answered";
+  readonly sideQuestion: "Side question";
+  readonly sideQuestionDescription: "Ask a question that stays out of the conversation. Claude keeps working";
+  readonly sideQuestionHint: "<question>";
+  readonly sideQuestionUsage: "Write the question after /btw.";
   readonly reviewCommentAdd: "Add line comment";
   readonly reviewCommentPlaceholder: "Request changes";
   readonly reviewCommentSubmit: "Comment";
