@@ -38,14 +38,15 @@ const blocked = (gate: RegionGate): Promise<ClaudeRegionBlockedError> => gate.en
 
 describe('the region check, switched off', () => {
   it('asks nothing and starts no timer, for a start and for a running process', async () => {
-    const timers = vi.spyOn(globalThis, 'setInterval')
+    const timers = vi.spyOn(globalThis, 'setTimeout')
     const { trace, gate } = await setup({ enabled: () => false, recheckMs: 5 })
     await gate.ensure()
     const { stop } = running(gate)
     gate.refresh()
     await pause(40)
     expect(trace.asked).toEqual([])
-    expect(timers).not.toHaveBeenCalled()
+    // Only the pause of this test.
+    expect(timers.mock.calls.map(call => call[1])).toEqual([40])
     expect(stop).not.toHaveBeenCalled()
   })
 
@@ -256,6 +257,20 @@ describe('while a Claude process runs', () => {
     proxy = second.address
     await vi.waitFor(() => { expect(second.targets.length).toBeGreaterThanOrEqual(2) })
     expect(first.targets.length).toBeGreaterThanOrEqual(2)
+  })
+
+  it('counts the first new question from the kept answer, not from the start of the process', async () => {
+    let now = 1_000
+    const { trace, gate } = await setup({ now: () => now, keptMs: 60_000, recheckMs: 60_000 })
+    await gate.ensure()
+    const asked = trace.asked.length
+    // Another process starts 59.99 s later on the kept answer.
+    now += 59_990
+    await gate.ensure()
+    expect(trace.asked).toHaveLength(asked)
+    trace.answer = () => 'CN'
+    const { stop } = running(gate)
+    await vi.waitFor(() => { expect(stop).toHaveBeenCalledOnce() })
   })
 
   it('ends nothing while the answer is unknown', async () => {

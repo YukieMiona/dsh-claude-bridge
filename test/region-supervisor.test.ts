@@ -142,7 +142,7 @@ describe('the region check in front of the supervisor', () => {
   })
 
   it('asks nothing and starts no timer when switched off', async () => {
-    const timers = vi.spyOn(globalThis, 'setInterval')
+    const timers = vi.spyOn(globalThis, 'setTimeout')
     const made = await harness({ enabled: () => false, recheckMs: 7 })
     made.trace.answer = () => 'CN'
     const agent = fakeAgent('one')

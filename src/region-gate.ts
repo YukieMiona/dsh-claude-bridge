@@ -190,12 +190,12 @@ export type HelperStart = (params: Parameters<HelperQuery>[0], running: (end: ()
 export class RegionGate {
   readonly #options: RegionGateOptions
   /** The last "supported" answer, and the proxy it came through. */
-  #kept: { readonly proxy: string | undefined; readonly region: string; readonly until: number } | undefined
+  #kept: { readonly proxy: string | undefined; readonly region: string; readonly at: number } | undefined
   /** The question under way for each proxy. */
   readonly #pending = new Map<string | undefined, Promise<Verdict>>()
   /** For each Claude process that runs: its stop, and the proxy it started with. */
   readonly #running = new Map<(error: ClaudeRegionBlockedError) => void, string | undefined>()
-  #timer: ReturnType<typeof setInterval> | undefined
+  #timer: ReturnType<typeof setTimeout> | undefined
 
   constructor(options: RegionGateOptions) {
     this.#options = options
@@ -220,7 +220,7 @@ export class RegionGate {
   check(): Promise<Verdict> {
     const proxy = this.#options.proxy()
     const kept = this.#kept
-    if (kept !== undefined && kept.proxy === proxy && this.#now() < kept.until) return Promise.resolve({ kind: 'allowed', region: kept.region })
+    if (kept !== undefined && kept.proxy === proxy && this.#now() < kept.at + (this.#options.keptMs ?? REGION_KEPT_MS)) return Promise.resolve({ kind: 'allowed', region: kept.region })
     return this.#ask(proxy)
   }
 
@@ -281,7 +281,7 @@ export class RegionGate {
     if (pending !== undefined) return pending
     const asked = this.#request(proxy).then(verdict => {
       this.#pending.delete(proxy)
-      if (verdict.kind === 'allowed') this.#kept = { proxy, region: verdict.region, until: this.#now() + (this.#options.keptMs ?? REGION_KEPT_MS) }
+      if (verdict.kind === 'allowed') this.#kept = { proxy, region: verdict.region, at: this.#now() }
       else if (this.#kept?.proxy === proxy) this.#kept = undefined
       if (verdict.kind === 'unsupported' && this.#options.enabled()) this.#stopAll(new ClaudeRegionBlockedError({ kind: 'unsupported', region: verdict.region }, true))
       return verdict
@@ -321,18 +321,26 @@ export class RegionGate {
    *  @returns whether it was started now. */
   #schedule(): boolean {
     if (this.#running.size === 0 || !this.#options.enabled()) {
-      if (this.#timer !== undefined) clearInterval(this.#timer)
+      if (this.#timer !== undefined) clearTimeout(this.#timer)
       this.#timer = undefined
       return false
     }
     if (this.#timer !== undefined) return false
-    this.#timer = setInterval(() => {
-      // Not the kept answer: it is as old as the interval.
-      if (this.#options.enabled()) this.#askAll()
-      else this.#schedule()
-    }, this.#options.recheckMs ?? REGION_RECHECK_MS)
-    this.#timer.unref?.()
+    // The first one counts from the last answer: a process can start on a kept
+    // one that is almost as old as the interval.
+    const wait = this.#options.recheckMs ?? REGION_RECHECK_MS
+    this.#askAgainIn(this.#kept === undefined ? wait : Math.max(0, this.#kept.at + wait - this.#now()))
     return true
+  }
+
+  #askAgainIn(delayMs: number): void {
+    this.#timer = setTimeout(() => {
+      this.#timer = undefined
+      if (this.#running.size === 0 || !this.#options.enabled()) return
+      this.#askAll()
+      this.#askAgainIn(this.#options.recheckMs ?? REGION_RECHECK_MS)
+    }, delayMs)
+    this.#timer.unref?.()
   }
 
   #stopAll(error: ClaudeRegionBlockedError): void {
