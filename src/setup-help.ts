@@ -12,9 +12,14 @@ export function helpLine({ zh, en }: HelpText): string {
   return `${zh} | ${en}`
 }
 
+export const CLAUDE_INSTALL_STEPS: HelpText = {
+  zh: '安装步骤： https://code.claude.com/docs/zh-CN/terminal-guide',
+  en: 'Steps: https://code.claude.com/docs/en/terminal-guide',
+}
+
 export const CLAUDE_MISSING_HELP: HelpText = {
-  zh: '没有找到 Claude Code。请在运行 DSH 的电脑上安装它，再发一次消息，不用重启 DSH。安装步骤： https://code.claude.com/docs/zh-CN/terminal-guide',
-  en: 'Claude Code was not found. Install it on the computer that runs DSH, then send your message again. DSH does not need a restart. Steps: https://code.claude.com/docs/en/terminal-guide',
+  zh: `没有找到 Claude Code。请在运行 DSH 的电脑上安装它，再发一次消息，不用重启 DSH。${CLAUDE_INSTALL_STEPS.zh}`,
+  en: `Claude Code was not found. Install it on the computer that runs DSH, then send your message again. DSH does not need a restart. ${CLAUDE_INSTALL_STEPS.en}`,
 }
 
 export function claudePathHelp(path: string): HelpText {

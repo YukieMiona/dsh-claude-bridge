@@ -19,6 +19,12 @@ export function installedClaudePaths(platform: NodeJS.Platform = process.platfor
   return platform === 'darwin' ? [native, '/opt/homebrew/bin/claude', '/usr/local/bin/claude'] : [native]
 }
 
+/** A `.cmd` or `.bat` file, which Node does not start without a shell. DSH uses
+ *  no shell, so a search goes on past it: a native install can come later. */
+export function isWindowsShim(path: string): boolean {
+  return process.platform === 'win32' && /\.(?:cmd|bat)$/iu.test(path)
+}
+
 /**
  * Prefer the package's own native binary over a Windows npm shim.
  *
@@ -33,15 +39,14 @@ export function installedClaudePaths(platform: NodeJS.Platform = process.platfor
  * npm installs the package beside the shim it writes, and
  * `@anthropic-ai/claude-code` ships a native executable (its own manifest
  * declares `"bin": { "claude": "bin/claude.exe" }`), which carries no such
- * restriction. Falling back to the shim keeps a layout that does not match
- * this assumption working exactly as before.
+ * restriction. A shim without that executable is the last choice of a search
+ * ({@link isWindowsShim}).
  *
  * @param path - the resolved candidate, possibly a Windows shim.
  * @returns the native executable when one sits beside the shim, else `path`.
  */
 export async function preferNativeWindowsBinary(path: string): Promise<string> {
-  if (process.platform !== 'win32') return path
-  if (!/\.(?:cmd|bat)$/iu.test(path)) return path
+  if (!isWindowsShim(path)) return path
   const native = win32.join(
     win32.dirname(path),
     'node_modules',

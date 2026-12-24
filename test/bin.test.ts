@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import { copyFileSync, cpSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { copyFileSync, cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -35,6 +35,15 @@ describe('dsh-claude doctor in an installed plugin', () => {
     const { code, out, err } = doctor(['--executable', missing])
     expect(err).toBe('')
     expect(out).toContain(missing)
+    expect(code).toBe(1)
+  })
+
+  it('says what to do with a Claude Code that does not start', () => {
+    const broken = join(root, process.platform === 'win32' ? 'broken.exe' : 'broken')
+    writeFileSync(broken, 'no program', { mode: 0o755 })
+    const { code, out } = doctor(['--executable', broken])
+    expect(out).toContain(broken)
+    expect(out).toContain('Install it again. Steps: https://code.claude.com/docs/en/terminal-guide')
     expect(code).toBe(1)
   })
 

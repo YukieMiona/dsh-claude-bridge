@@ -1,6 +1,6 @@
 import { isAbsolute, win32 } from 'node:path'
 import type { SubprocessHandle, SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
-import { installedClaudePaths, parseClaudeVersion, preferNativeWindowsBinary } from './claude-setup.ts'
+import { installedClaudePaths, isWindowsShim, parseClaudeVersion, preferNativeWindowsBinary } from './claude-setup.ts'
 import { redactText } from './events.ts'
 import { CLAUDE_MISSING_HELP, claudePathHelp, helpLine } from './setup-help.ts'
 import { toolPathEnv } from './spawn.ts'
@@ -65,17 +65,20 @@ export async function resolveClaudeExecutable(
   }
 
   let lastError: unknown
+  let shim: string | undefined
   for (const candidate of candidates) {
     if (searched.includes(candidate)) continue
     searched.push(candidate)
     try {
-      const resolved = await runtime.resolveExecutable(candidate, toolPathEnv(), signal)
-      return { path: await preferNativeWindowsBinary(resolved), searched }
+      const path = await preferNativeWindowsBinary(await runtime.resolveExecutable(candidate, toolPathEnv(), signal))
+      if (!isWindowsShim(path)) return { path, searched }
+      shim ??= path
     } catch (error) {
       if (abortError(error) || signal?.aborted === true) throw error
       lastError = error
     }
   }
+  if (shim !== undefined) return { path: shim, searched }
   throw new ClaudeExecutableNotFoundError(
     searched,
     helpLine(configuredPath === undefined ? CLAUDE_MISSING_HELP : claudePathHelp(configuredPath)),

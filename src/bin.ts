@@ -4,8 +4,8 @@ import { access } from 'node:fs/promises'
 import { constants } from 'node:fs'
 import { delimiter, isAbsolute, join } from 'node:path'
 import { spawnSync } from 'node:child_process'
-import { installedClaudePaths, parseClaudeVersion, preferNativeWindowsBinary } from './claude-setup.ts'
-import { CLAUDE_MISSING_HELP, CLAUDE_SIGN_IN_HELP, type HelpText } from './setup-help.ts'
+import { installedClaudePaths, isWindowsShim, parseClaudeVersion, preferNativeWindowsBinary } from './claude-setup.ts'
+import { CLAUDE_INSTALL_STEPS, CLAUDE_MISSING_HELP, CLAUDE_SIGN_IN_HELP, type HelpText } from './setup-help.ts'
 
 // A person runs this command in a terminal, outside the Host. No
 // `@deepseek-ai` package resolves there: import one only inside the command
@@ -24,16 +24,19 @@ async function findClaude(configured?: string): Promise<string | undefined> {
         ...(process.env.PATH ?? '').split(delimiter).filter(Boolean).flatMap(directory => names.map(name => join(directory, name))),
         ...installedClaudePaths(),
       ]
+  let shim: string | undefined
   for (const candidate of candidates) {
     if (!isAbsolute(candidate)) continue
     try {
       await access(candidate, constants.X_OK)
-      return await preferNativeWindowsBinary(candidate)
+      const path = await preferNativeWindowsBinary(candidate)
+      if (!isWindowsShim(path)) return path
+      shim ??= path
     } catch {
       // Continue to the next documented candidate.
     }
   }
-  return undefined
+  return shim
 }
 
 /** Claude Code as the Host starts it: without credential-shaped variables, so
@@ -64,7 +67,7 @@ async function doctor(): Promise<number> {
   const probe = run(path, ['--version'])
   const version = parseClaudeVersion(`${probe.stdout ?? ''}\n${probe.stderr ?? ''}`)
   if (version === undefined) {
-    say({ zh: `Claude Code 无法启动：${path}`, en: `Claude Code does not start: ${path}` })
+    say({ zh: `Claude Code 无法启动：${path} 。请重新安装它。${CLAUDE_INSTALL_STEPS.zh}`, en: `Claude Code does not start: ${path} . Install it again. ${CLAUDE_INSTALL_STEPS.en}` })
     return 1
   }
   process.stdout.write(`Claude Code ${version}: ${path}\n`)

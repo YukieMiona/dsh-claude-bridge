@@ -65,6 +65,28 @@ describe('Claude executable resolution', () => {
     expect(calls[0]).toBe('claude')
   })
 
+  it('looks past a Windows npm shim that Node cannot start', async () => {
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!
+    Object.defineProperty(process, 'platform', { ...platform, value: 'win32' })
+    try {
+      const shim = 'D:\\npm\\claude.CMD'
+      let native = true
+      const runtime = {
+        resolveExecutable: async (candidate: string) => {
+          if (candidate === 'claude') return shim
+          if (!native) throw new Error('missing')
+          return candidate
+        },
+        spawn: () => handle(''),
+      }
+      expect((await resolveClaudeExecutable(runtime)).path).toMatch(/claude\.exe$/)
+      native = false
+      expect((await resolveClaudeExecutable(runtime)).path).toBe(shim)
+    } finally {
+      Object.defineProperty(process, 'platform', platform)
+    }
+  })
+
   it('reports every searched candidate when missing', async () => {
     const runtime = {
       resolveExecutable: async () => { throw new Error('missing') },
