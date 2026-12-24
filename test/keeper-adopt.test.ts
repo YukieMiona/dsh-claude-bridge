@@ -151,7 +151,7 @@ const until = async (check: () => boolean, ms = 10_000): Promise<void> => {
 }
 
 const init = { type: 'system', subtype: 'init', session_id: 'claude-1', claude_code_version: '2.1.337', cwd: '/workspace', capabilities: ['msg_lifecycle_v1'] } as unknown as SDKMessage
-const result = (text: string, promptUuid: string) => ({
+const result = (text: string, promptUuid?: string) => ({
   type: 'result', subtype: 'success', session_id: 'claude-1', result: text, total_cost_usd: 0, usage: { input_tokens: 1, output_tokens: 1 }, user_message_uuid: promptUuid,
 }) as unknown as SDKMessage
 
@@ -1083,7 +1083,7 @@ describe('inputs Claude receives through the adapter after a restart', { timeout
   // CLI answers the two apart. The queue count of the first result misses a
   // prompt that is still in its submit hooks.
   const started = (uuid: string) => ({ type: 'command_lifecycle', command_uuid: uuid, state: 'started', session_id: 'claude-1' }) as unknown as SDKMessage
-  const noneQueued = (text: string, uuid: string) => ({ ...(result(text, uuid) as object), queued_turn_count: 0 }) as unknown as SDKMessage
+  const noneQueued = (text: string, uuid?: string) => ({ ...(result(text, uuid) as object), queued_turn_count: 0 }) as unknown as SDKMessage
 
   /** No DSH turn opens for the reattached turn of two kept prompts; the kept
    *  Claude then sends `frames` unshown. */
@@ -1102,7 +1102,7 @@ describe('inputs Claude receives through the adapter after a restart', { timeout
       const AUTO = log.say('resume-1', AUTO_TEXT, 'session-auto-resume')
       return collect(adapterFor(second).stream(request([Q, A, DEPLOY, ...STEER, AUTO])))
     }
-    return { second, claudePid, autoResume }
+    return { root, second, claudePid, autoResume }
   }
 
   it.each([
@@ -1134,6 +1134,13 @@ describe('inputs Claude receives through the adapter after a restart', { timeout
     expect(sent).toHaveLength(1)
     expect(sent[0]).toContain(AUTO_TEXT)
     expect(sent[0]).not.toMatch(/deploy X|and also Z/)
+  })
+
+  it('a result that names no prompt comes while the steered one waits; a later restart finds a working Claude', async () => {
+    // Claude reacts to a background task between the two prompts.
+    const { root, second } = await unshownSteeredFrames(first => [noneQueued('X done', first), noneQueued('the task ended')])
+    await second.supervisor.dispose()
+    expect(detachedKeepers(join(root, 'keepers'))[0]!.record.midTurn).toBe(true)
   })
 
   it('the kept Claude dies in the steered prompt after it ended the first one unshown; the auto-resume asks the resumed Claude to go on', async () => {
