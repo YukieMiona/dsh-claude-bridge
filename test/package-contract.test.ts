@@ -12,7 +12,7 @@ describe('published package contract', () => {
     const patch = await readFile(join(root, 'cordis.patch.yml'), 'utf8')
     expect(patch).toContain("name: '@deepseek-ai/dsh-agent-preset'")
     expect(patch).toMatch(/config:\s+id: claude\s+name: Claude/u)
-    expect(patch).toContain("name: '@norman-else/dsh-claude/preset-route'")
+    expect(patch).toContain("name: 'dsh-claude-link/preset-route'")
     expect(patch).toContain('claudeCommands: true')
     // The pre-0.1.7 directory root patched a Host entry that no longer exists.
     expect(patch).not.toContain('id: agent-presets')
@@ -83,7 +83,7 @@ describe('published package contract', () => {
     expect(packageJson.files).toContain('locale')
     for (const language of ['en', 'zh']) {
       const { meta } = JSON.parse(await readFile(join(root, 'locale', `${language}.json`), 'utf8')) as { meta: { title: string; description: string } }
-      expect(meta.title).toBe('Claude Bridge')
+      expect(meta.title).toBe('Claude Link')
       expect(meta.description).toContain('Claude Code')
     }
   })

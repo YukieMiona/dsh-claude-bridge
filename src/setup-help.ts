@@ -24,8 +24,8 @@ export const CLAUDE_MISSING_HELP: HelpText = {
 
 export function claudePathHelp(path: string): HelpText {
   return {
-    zh: `设置里填的 Claude Code 路径不能用：${path} 。请在「设置 → Claude Bridge → 可执行文件路径」改正或清空它，再发一次消息。`,
-    en: `The Claude Code path in Settings does not work: ${path} . Correct or clear it in Settings → Claude Bridge → Executable path, then send your message again.`,
+    zh: `设置里填的 Claude Code 路径不能用：${path} 。请在「设置 → Claude Link → 可执行文件路径」改正或清空它，再发一次消息。`,
+    en: `The Claude Code path in Settings does not work: ${path} . Correct or clear it in Settings → Claude Link → Executable path, then send your message again.`,
   }
 }
 

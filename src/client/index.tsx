@@ -952,7 +952,8 @@ ${error.stack ?? ''}`
   ctx.slots.inject('settings.section', () => ctx.slots.register({
     name: 'settings.section',
     id: 'claude-code',
-    order: 16,
+    // Below the Agent presets of the Host (20), above Claude Style (22).
+    order: 21,
     label: () => t('nav'),
     inject: (): ClaudeCodeSettingsInjected => ({ t, pluginConfig: pluginConfigForm(ctx) }),
   }, ClaudeCodeSettings))

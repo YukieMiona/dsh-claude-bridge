@@ -1,5 +1,5 @@
 {
-  "name": "@norman-else/dsh-claude",
+  "name": "dsh-claude-link",
   "description": "Run the local Claude Code CLI as a first-class main conversation inside DeepSeek Harness",
   "version": "0.1.69",
   "type": "module",
@@ -43,11 +43,11 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Norman-else/dsh-claude.git"
+    "url": "git+https://github.com/YukieMiona/dsh-claude-link.git"
   },
-  "homepage": "https://github.com/Norman-else/dsh-claude#readme",
+  "homepage": "https://github.com/YukieMiona/dsh-claude-link#readme",
   "bugs": {
-    "url": "https://github.com/Norman-else/dsh-claude/issues"
+    "url": "https://github.com/YukieMiona/dsh-claude-link/issues"
   },
   "publishConfig": {
     "access": "public"

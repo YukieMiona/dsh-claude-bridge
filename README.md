@@ -64,7 +64,7 @@ Is this your first time in a terminal? Read the [Claude Code terminal guide](htt
 4. Copy this address and paste it into the box:
 
    ```text
-   https://github.com/YukieMiona/dsh-claude-bridge/archive/HEAD.tar.gz
+   https://github.com/YukieMiona/dsh-claude-link/archive/HEAD.tar.gz
    ```
 
 5. Click **Install**.
@@ -95,7 +95,7 @@ When Claude answers, you are done.
 | --- | --- |
 | "Claude Code was not found" | Do step 1. Then go back to DSH and send your message again. DSH does not need a restart. |
 | "Claude is not signed in, or the sign-in expired" | Open a terminal and do items 4 to 6 of step 1 again. Then go back to DSH and send your message again. |
-| The menu has no **Claude** | Open **Plugins** and check that the switch of **Claude Bridge** is on. Then close DSH and open it again. |
+| The menu has no **Claude** | Open **Plugins** and check that the switch of **Claude Link** is on. Then close DSH and open it again. |
 | The terminal does not find `claude` | Copy the line of step 1, item 4. |
 | The terminal does not find `curl` | On Ubuntu or Debian: run `sudo apt install curl`, then do step 1 from item 2. |
 | "The plugin could not be installed" | If you start DSH with a command: run `npm install -g pnpm` in a terminal, then do step 2 again. |

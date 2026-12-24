@@ -9,7 +9,7 @@ import { CLAUDE_UPDATE_CHECK_PATH, CLAUDE_UPDATE_PATH } from './constants.ts'
 import { redactText } from './events.ts'
 import { registerPluginRoute, type PluginMethod } from './http.ts'
 
-export const PLUGIN_PACKAGE_NAME = '@norman-else/dsh-claude'
+export const PLUGIN_PACKAGE_NAME = 'dsh-claude-link'
 const MAX_MANIFEST_BYTES = 256 * 1024
 const MAX_UPDATE_OUTPUT_BYTES = 32 * 1024
 const SEMVER = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/
