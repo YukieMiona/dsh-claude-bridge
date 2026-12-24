@@ -1761,18 +1761,21 @@ export class ClaudeSupervisor {
       agent, turn, output: active.output, steps: active.steps,
       ...(signal === undefined ? {} : { signal }),
     })
-    if (signal !== undefined) this.#watchStop(entry, active, signal)
+    this.#watchStop(entry, active, signal)
     active.steps.release()
     return true
   }
 
   /** Let a Stop of the DSH turn that draws `active` interrupt the Claude turn.
    *  Each DSH turn has its own signal, so a later turn that goes on with the
-   *  same Claude turn moves the listener to its signal. */
+   *  same Claude turn moves the listener to its signal. One with no signal
+   *  cannot be stopped this way, and the Stop of an older turn is not its own. */
   #watchStop(entry: SupervisorEntry, active: ActiveTurn, signal: AbortSignal | undefined): void {
     if (active.signal !== undefined && active.abortListener !== undefined) {
       if (active.signal === signal) return
       active.signal.removeEventListener('abort', active.abortListener)
+      delete active.signal
+      delete active.abortListener
     }
     if (signal === undefined) return
     const abortListener = () => {

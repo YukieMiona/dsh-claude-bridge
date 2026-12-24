@@ -4344,6 +4344,19 @@ describe('Claude native steps', () => {
     }
   })
 
+  it('keeps a Claude turn that a DSH turn with no signal draws when an older DSH turn is stopped', async () => {
+    const { agent, runtime, query, later, second } = await continuedTurn()
+    try {
+      expect((await second).at(-1)).toEqual({ type: 'finish', reason: { kind: 'tool-calls' } })
+      expect(runtime.continueTurn(agent)).toBe(true)
+      later.abort()
+      expect(runtime.hasRunningTurn(agent.id)).toBe(true)
+      expect(query.interrupt).not.toHaveBeenCalled()
+    } finally {
+      await runtime.dispose()
+    }
+  })
+
   it('interrupts a Claude turn when the DSH turn that continues it is stopped', async () => {
     const { agent, runtime, query, execute, stop, later, second } = await continuedTurn()
     try {
