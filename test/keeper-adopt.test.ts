@@ -119,7 +119,7 @@ function harness(root: string, hostStopping = false, harnessOptions: HarnessOpti
     approval: { request: async () => 'allowed-once' },
     userQuestions: { ask: async () => ({ answers: [] }) },
     config: {
-      executablePath: process.execPath, idleTimeoutMs: harnessOptions.idleTimeoutMs ?? 60_000, maxProcesses: 4, defaultModel: 'default', renderMode: 'plugin',
+      locateExecutable: async () => process.execPath, idleTimeoutMs: harnessOptions.idleTimeoutMs ?? 60_000, maxProcesses: 4, defaultModel: 'default', renderMode: 'plugin',
       keeper: () => ({ root: join(root, 'keepers'), entry: KEEPER, scope: false }),
       ...(harnessOptions.scheduledTurnAdoptionTimeoutMs === undefined ? {} : { scheduledTurnAdoptionTimeoutMs: harnessOptions.scheduledTurnAdoptionTimeoutMs }),
     },

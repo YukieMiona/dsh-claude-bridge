@@ -147,12 +147,10 @@ export type ClaudeSupervisorState =
   | 'disposed'
 
 export interface ClaudeSupervisorConfig {
-  /** Where Claude Code was at the last lookup; empty when it was not found. */
-  executablePath: string
-  /** Looks Claude Code up again before each process start, so a new install or
-   *  a changed path needs no Host restart. Rejects with the text that tells the
-   *  user what to do. Undefined: `executablePath` is used as it is. */
-  locateExecutable?: () => Promise<string>
+  /** Finds Claude Code. Called for each process start, so a new install or a
+   *  changed path needs no Host restart. Rejects with the text that tells the
+   *  user what to do. */
+  locateExecutable: () => Promise<string>
   idleTimeoutMs: number
   maxProcesses: number
   defaultModel: string
@@ -2886,7 +2884,7 @@ export class ClaudeSupervisor {
     timing?: HandoffTiming,
   ): Promise<SupervisorEntry> {
     const sessionId = agent.id as string
-    const executablePath = await this.#config.locateExecutable?.() ?? this.#config.executablePath
+    const executablePath = await this.#config.locateExecutable()
     const cwd = agentCwd(agent)
     const input = new AsyncQueue<SDKUserMessage>()
     const lifetime = new AbortController()

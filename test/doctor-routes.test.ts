@@ -66,8 +66,6 @@ describe('Claude Doctor Web route', () => {
   it('returns a missing-executable diagnosis without starting the provider', async () => {
     const ctx = context()
     registerClaudeDoctorRoutes(ctx, runtime, supervisor, {
-      executablePath: '',
-      defaultModel: 'default',
       idleTimeoutMs: 1_000,
       maxProcesses: 4,
     }, () => undefined)
@@ -92,8 +90,6 @@ describe('Claude Doctor Web route', () => {
       spawn: vi.fn(() => { throw new Error('probe not needed') }),
     } as unknown as ExecutableRuntime
     registerClaudeDoctorRoutes(ctx, found, supervisor, {
-      executablePath: '/usr/local/bin/claude',
-      defaultModel: 'default',
       idleTimeoutMs: 1_000,
       maxProcesses: 4,
     }, () => undefined, { error: new Error('an adapter for provider "claude" is already registered') })
@@ -109,8 +105,6 @@ describe('Claude Doctor Web route', () => {
   it('rejects attacker-controlled Host/Origin combinations', async () => {
     const ctx = context()
     registerClaudeDoctorRoutes(ctx, runtime, supervisor, {
-      executablePath: '',
-      defaultModel: 'default',
       idleTimeoutMs: 1_000,
       maxProcesses: 4,
     }, () => undefined)

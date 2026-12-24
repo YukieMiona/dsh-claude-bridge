@@ -66,7 +66,7 @@ describe('ask service', () => {
       delta('PENDING is not cash.'),
       JSON.stringify({ type: 'result', subtype: 'success', result: 'Because PENDING is not cash.' }),
     ]))
-    const service = new AskService({ spawn }, () => '/bin/claude')
+    const service = new AskService({ spawn }, async () => '/bin/claude')
     const chunks: string[] = []
     const thoughts: string[] = []
     const statuses: string[] = []
@@ -87,19 +87,30 @@ describe('ask service', () => {
 
   it('starts a gateway model with the gateway environment', async () => {
     const spawn = vi.fn((_spec: SubprocessSpawnSpec) => streamingHandle([JSON.stringify({ type: 'result', subtype: 'success', result: 'ok' })]))
-    const service = new AskService({ spawn }, () => '/bin/claude', async model => model.includes('/') ? { ANTHROPIC_BASE_URL: 'http://127.0.0.1:8080' } : undefined)
+    const service = new AskService({ spawn }, async () => '/bin/claude', async model => model.includes('/') ? { ANTHROPIC_BASE_URL: 'http://127.0.0.1:8080' } : undefined)
     await service.ask('/repo', { selection: 'x', question: 'why?' }, { model: 'codex/gpt-6-astra' }, () => {})
     await service.ask('/repo', { selection: 'x', question: 'why?' }, { model: 'opus' }, () => {})
     expect(spawn.mock.calls.map(call => call[0].env)).toEqual([{ ANTHROPIC_BASE_URL: 'http://127.0.0.1:8080' }, {}])
   })
 
+  it('looks Claude Code up for each question, so a new install or path counts at once', async () => {
+    const spawn = vi.fn((_spec: { argv: readonly string[] }) => streamingHandle([JSON.stringify({ type: 'result', subtype: 'success', result: 'Whole' })]))
+    const locate = vi.fn(async () => '/new/claude').mockRejectedValueOnce(new Error('install Claude Code'))
+    const service = new AskService({ spawn } as never, locate)
+    const ask = () => service.ask('/repo', { selection: 's', question: 'q' }, {}, () => undefined)
+    await expect(ask()).rejects.toMatchObject({ code: 'claude-unavailable', message: 'install Claude Code' })
+    expect(spawn).not.toHaveBeenCalled()
+    await ask()
+    expect(spawn.mock.calls[0]![0].argv[0]).toBe('/new/claude')
+  })
+
   it('falls back to the final result and surfaces failures', async () => {
-    const onlyResult = new AskService({ spawn: () => streamingHandle([JSON.stringify({ type: 'result', subtype: 'success', result: 'Whole' })]) }, () => '/bin/claude')
+    const onlyResult = new AskService({ spawn: () => streamingHandle([JSON.stringify({ type: 'result', subtype: 'success', result: 'Whole' })]) }, async () => '/bin/claude')
     const chunks: string[] = []
     await onlyResult.ask('/repo', { selection: 's', question: 'q' }, {}, event => chunks.push(event.text))
     expect(chunks).toEqual(['Whole'])
 
-    const failing = new AskService({ spawn: () => streamingHandle([], 1, 'boom: not logged in') }, () => '/bin/claude')
+    const failing = new AskService({ spawn: () => streamingHandle([], 1, 'boom: not logged in') }, async () => '/bin/claude')
     await expect(failing.ask('/repo', { selection: 's', question: 'q' }, {}, () => undefined)).rejects.toMatchObject({ code: 'ask-failed', message: 'boom: not logged in' })
     await expect(failing.ask('/repo', { selection: 's', question: '  ' }, {}, () => undefined)).rejects.toMatchObject({ code: 'invalid-request' })
   })

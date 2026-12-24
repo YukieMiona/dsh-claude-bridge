@@ -108,7 +108,7 @@ export function registerClaudeDoctorRoutes(
   ctx: Context,
   runtime: ExecutableRuntime,
   supervisor: ClaudeSupervisor,
-  config: ClaudeSupervisorConfig,
+  config: Pick<ClaudeSupervisorConfig, 'idleTimeoutMs' | 'maxProcesses'>,
   /** The path in the plugin's settings, if one is set. */
   configuredPath: () => string | undefined,
   /** What stopped the plugin's start, if anything did. */

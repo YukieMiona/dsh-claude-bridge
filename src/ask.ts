@@ -149,14 +149,14 @@ export type AskProgressEvent = Exclude<AskStreamEvent, { type: 'result' }>
 /** One-shot Claude Code query answering a question about selected reply text. */
 export class AskService {
   readonly #runtime: AskRuntime
-  readonly #executablePath: () => string
+  readonly #locateExecutable: () => Promise<string>
   readonly #processEnv: (model: string) => Promise<Record<string, string> | undefined>
 
   /** @param processEnv - what a CLI for this model needs beyond the Host's
    *  environment; a gateway model gets the gateway's address and key. */
-  constructor(runtime: AskRuntime, executablePath: () => string, processEnv: (model: string) => Promise<Record<string, string> | undefined> = async () => undefined) {
+  constructor(runtime: AskRuntime, locateExecutable: () => Promise<string>, processEnv: (model: string) => Promise<Record<string, string> | undefined> = async () => undefined) {
     this.#runtime = runtime
-    this.#executablePath = executablePath
+    this.#locateExecutable = locateExecutable
     this.#processEnv = processEnv
   }
 
@@ -164,8 +164,9 @@ export class AskService {
     if (request.question.trim().length === 0 || request.selection.trim().length === 0) {
       throw new AskError('invalid-request', 'A selection and a question are required.')
     }
-    const executablePath = this.#executablePath()
-    if (executablePath.length === 0) throw new AskError('claude-unavailable', 'Claude Code is unavailable.')
+    const executablePath = await this.#locateExecutable().catch((error: unknown) => {
+      throw new AskError('claude-unavailable', error instanceof Error ? error.message : String(error))
+    })
     const env = preferences.model === undefined ? undefined : await this.#processEnv(preferences.model)
     const timeout = AbortSignal.timeout(ASK_TIMEOUT_MS)
     // The prompt rides stdin: `--tools ''` is variadic and would swallow a
