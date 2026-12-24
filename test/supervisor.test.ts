@@ -1649,7 +1649,7 @@ describe('Claude supervisor', () => {
     transport.queries[0]!.push(init())
     transport.queries[0]!.push({ ...result('Not logged in · Please run /login'), is_error: true, terminal_reason: 'api_error' } as SDKMessage)
     const error = await collect(output).catch((caught: unknown) => caught) as Error
-    expect(error.message).toContain('open a terminal, type /local/claude and press Enter')
+    expect(error.message).toContain('open a terminal, type /local/claude auth login and press Enter')
     expect(error.message).not.toContain('/login')
     await runtime.dispose()
   })

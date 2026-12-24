@@ -1,119 +1,105 @@
-# Installation and removal runbook
+# Upgrade, remove, and other ways to install
 
-Current guidance: 2026-09-14, plugin 0.1.51, development graph DSH 0.1.5-rc.2.
+For a first install, follow the [README](README.md). This page is for everything after that.
 
-## 1. Identify the running installation
+## Upgrade
 
-Use the DSH CLI supplied by the installation you intend to modify. Determine
-its active profile before installing: the local Desktop setup uses `desktop`;
-a standalone Web setup may use `web`. Do not create another profile or server
-to compensate for a command aimed at the wrong one. No port is assumed here.
+1. In DSH, open **Plugins** and select **Claude Bridge**.
+2. Click **Uninstall**. Your sessions stay on the disk.
+3. Do [step 2 of the README](README.md#step-2-add-the-plugin-to-dsh) again.
 
-Examples below use `desktop`; substitute the actual profile throughout.
-If `dsh` is not on PATH, use that installation's CLI entry point instead.
+The **Plugin updates** row in the settings of the plugin works only for an install from npm.
 
-## 2. Install from npm
+## Remove
+
+In DSH, open **Plugins**, select **Claude Bridge**, and click **Uninstall**. The Claude transcripts, the plugin data in `$DSH_HOME/plugins/dsh-claude`, and the Git worktrees that the plugin made stay on the disk.
+
+Plugin 0.1.57 and earlier also copied a preset to `$DSH_HOME/.agent-presets/claude`. Host 0.1.7 and later do not read it, so you can delete that folder. For a DSH that you start with a command, this line deletes it, but keeps a preset that you changed. Run it before you remove the plugin:
 
 ```sh
-dsh plugin --profile desktop add @norman-else/dsh-claude
+dsh plugin --profile web exec dsh-claude remove-preset
 ```
 
-Wait for the profile operation to finish, then quit Desktop completely and
-reopen it. Select **Claude** in a new session. The package's bundle patch
-declares the preset (Desktop 2.0.15 / Host 0.1.7 or later); its route uses the
-active profile package source.
+## Start DSH without the desktop app
 
-## 3. Install from a source checkout
+DSH has a desktop app for Windows and for a Mac with an Apple chip. On another computer, DSH runs in the browser:
 
-Requires Node.js 20 or later and pnpm. From the checkout:
+1. Install [Node.js](https://nodejs.org) `^24.22.3` or `>=26.13.1` (the range of DSH 0.3.0-rc.4).
+2. Run `npm install -g pnpm`. DSH installs plugins with it.
+3. Run `npx @deepseek-ai/dsh web`. DSH opens in the browser. Leave the terminal open.
+
+Then follow the [README](README.md) from step 1.
+
+## Install from the command line
+
+Use this way for a DSH that you start with the `dsh` command. The command changes the `web` profile. DSH Desktop has its own profile: add the plugin in the app, as the README shows.
+
+You need `pnpm`: run `npm install -g pnpm`.
 
 ```sh
+dsh plugin --profile web add https://github.com/YukieMiona/dsh-claude-bridge/archive/HEAD.tar.gz
+```
+
+Restart DSH. To remove the plugin, run:
+
+```sh
+dsh plugin --profile web remove @norman-else/dsh-claude
+```
+
+## Install from source
+
+You need Git, Node.js, and `pnpm`.
+
+```sh
+git clone https://github.com/YukieMiona/dsh-claude-bridge.git
+cd dsh-claude-bridge
 pnpm install --frozen-lockfile
 pnpm check
+dsh plugin --profile web add "link:$(pwd)"
 ```
 
-On macOS, prepend `/opt/homebrew/bin` to PATH if that is where pnpm is installed.
-PowerShell does not use the POSIX `PATH=... command` syntax.
-
-If this checkout is already linked to a running profile, finish active turns
-before rebuilding it. A build can trigger a live client reload and interrupt
-projection subscriptions. During active work, validate in a separate source
-copy with its own dependencies; do not copy its build into the live checkout.
-After a deliberate live rebuild, fully restart Desktop to verify activation.
-
-Link from PowerShell:
+In PowerShell, the last line is:
 
 ```powershell
-dsh plugin --profile desktop add "link:$($PWD.Path.Replace('\', '/'))"
+dsh plugin --profile web add "link:$($PWD.Path.Replace('\', '/'))"
 ```
 
-Or from a POSIX shell:
+Warning: a build in a linked checkout reloads the plugin in the running DSH. Finish the open turns first, or build in a separate copy.
 
-```sh
-dsh plugin --profile desktop add "link:$(pwd)"
-```
+## Sign in with another kind of account
 
-## 4. Check the local Claude CLI
+The sign-in line of the README is for a Claude subscription. For an Anthropic Console account, add `--console` to it. For single sign-on, add `--sso`.
 
-Claude Code owns authentication. Use its existing login or supported settings
-configuration; never request, copy, print, or store credentials in this plugin.
+## Check Claude Code
+
+Run the check of the plugin from its folder:
 
 ```sh
 node lib/bin.mjs doctor
 ```
 
-If discovery fails, use `doctor --executable` with the absolute native Claude
-executable path. The standalone CLI's path search is simpler than the Host
-resolver; on Windows prefer the native executable over an npm `.cmd` shim.
+It prints the version and the path of Claude Code, whether you are signed in, and what to do next. If Claude Code is in an unusual place, add `--executable` and the absolute path. To set that path for DSH, use **Settings → Claude Bridge → Runtime → Executable path**.
 
-Read each report field. A zero exit code from the standalone Doctor establishes
-version detection, not authenticated query success; its handshake is `not-run`.
-An `unknown` authentication report is inconclusive. Use Settings/Doctor inside
-DSH and a minimal real turn to verify the installed environment.
+The check does not send a message to Claude. To test the whole chain, send one message in a Claude session.
 
-Main turns, session titles, and branch summaries load `user`, `project`, and
-`local` settings. Summary calls also inherit behavior settings and use their
-own working directory (`process.cwd()`), not a borrowed session process.
+## Versions
 
-## 5. Smoke test after a full Desktop restart
+This package is developed against the DSH `0.3.0-alpha.1` package line and needs DSH `0.2.3-alpha.4` or later. The install steps were last tested with DSH 0.3.0-rc.4 in the browser on Linux. They were not tested with DSH Desktop.
 
-1. Confirm **Claude** appears in the new-session preset picker.
-2. Verify an existing native preset still works.
-3. Send a minimal read-only Claude prompt; confirm streaming, final output, and title.
-4. Under an access mode that requires approval, exercise deny and allow-once
-   with a harmless temporary edit. Full access intentionally bypasses ordinary approvals.
-5. Test a user question and plan review; both must remain available under Full access.
-6. Stop a running turn, then send another prompt; confirm cleanup and continuity.
-7. Restart Desktop and continue the same conversation to verify resume.
-8. Open diff, plan, and tasks tabs in the right sidebar; exercise
-   fullscreen and close. Check command completion, prompt controls, and queue UI.
-9. In a disposable repository, verify worktree creation and naming. Preserve
-   needed changes before deleting its workspace: managed-worktree reconciliation
-   can remove dirty files. Merged-branch cleanup is a separate guarded action.
-10. Read the new Host log for `dsh-claude client [boot-check]`,
-    `[slot-entry-crashed]`, and plugin refresh failures.
+A Host on `0.1.5` must pin `@norman-else/dsh-claude@0.1.57`. A Host on `0.1.1-rc.2` must pin `@norman-else/dsh-claude@0.1.36`.
 
-On the current Windows Desktop, Host logs are under
-`%APPDATA%/DSH Desktop/logs/host/`; shell startup logs are one directory above.
-Record what was actually exercised. A source audit or green unit tests do not
-establish successful real authentication, approval, streaming, or resume.
+## Test a release
 
-## 6. Remove the plugin
+Do these checks after a change to the plugin or an upgrade of DSH:
 
-The bundle patch declares the preset, so removing the package removes it:
+1. Confirm that **Claude** is in the mode menu of a new session, and that a native mode still works.
+2. Send a read-only prompt. Confirm the streaming, the final answer, and the title.
+3. In a mode that asks for approval, deny one harmless edit and allow another one once.
+4. Answer a question from Claude and review a plan.
+5. Stop a running turn, then send another prompt.
+6. Restart DSH and continue the same session.
+7. Open the diff, plan, and tasks tabs in the right sidebar. Use the fullscreen and close buttons.
+8. In a repository that you can delete, create a worktree. Keep the changes you need before you delete its workspace, because the cleanup can remove files with changes.
+9. Read the DSH log for `dsh-claude client [boot-check]` and `[slot-entry-crashed]`.
 
-```sh
-dsh plugin --profile desktop remove @norman-else/dsh-claude
-```
-
-Plugin 0.1.57 and earlier also wrote a compatibility copy to
-`$DSH_HOME/.agent-presets/claude`, which Host 0.1.7 no longer reads. Delete it
-while the package is still installed:
-
-```sh
-dsh plugin --profile desktop exec dsh-claude remove-preset
-```
-
-Cleanup refuses user-modified presets; review them manually rather than forcing
-removal. Restart Desktop after uninstalling. Removing the plugin does not mean
-all Claude transcripts, sidecars, settings, or worktrees have been deleted.
+On Windows, the log of DSH Desktop is in `%APPDATA%/DSH Desktop/logs/host/`. Write down what you tested. Passing unit tests do not prove the sign-in, the approvals, the streaming, or the resume.

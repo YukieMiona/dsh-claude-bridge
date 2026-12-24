@@ -29,11 +29,13 @@ export function claudePathHelp(path: string): HelpText {
   }
 }
 
-/** @param command - what starts Claude Code in a terminal of this computer. */
+/** `auth login` signs in at once. A plain start asks for a sign-in only the first
+ *  time: after the sign-in expired, it shows its normal prompt.
+ *  @param command - what starts Claude Code in a terminal of this computer. */
 export function claudeSignInHelp(command: string): HelpText {
   return {
-    zh: `还没有登录 Claude，或者登录已过期。请在运行 DSH 的电脑上打开终端，输入 ${command} 并按回车，在浏览器里登录。然后回到 DSH 再发一次消息。`,
-    en: `Claude is not signed in, or the sign-in expired. On the computer that runs DSH, open a terminal, type ${command} and press Enter, then sign in with the browser. Then go back to DSH and send your message again.`,
+    zh: `还没有登录 Claude，或者登录已过期。请在运行 DSH 的电脑上打开终端，输入 ${command} auth login 并按回车，在浏览器里登录。然后回到 DSH 再发一次消息。`,
+    en: `Claude is not signed in, or the sign-in expired. On the computer that runs DSH, open a terminal, type ${command} auth login and press Enter, then sign in with the browser. Then go back to DSH and send your message again.`,
   }
 }
 

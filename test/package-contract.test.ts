@@ -77,12 +77,23 @@ describe('published package contract', () => {
     expect(host).toContain('ctx.attachments')
   })
 
+  it('gives the plugin page a name and a sentence in both languages', async () => {
+    const packageJson = JSON.parse(await readFile(join(root, 'package.json'), 'utf8')) as { exports: Record<string, unknown>; files: string[] }
+    expect(packageJson.exports['./locale/*.json']).toBe('./locale/*.json')
+    expect(packageJson.files).toContain('locale')
+    for (const language of ['en', 'zh']) {
+      const { meta } = JSON.parse(await readFile(join(root, 'locale', `${language}.json`), 'utf8')) as { meta: { title: string; description: string } }
+      expect(meta.title).toBe('Claude Bridge')
+      expect(meta.description).toContain('Claude Code')
+    }
+  })
+
   it('documents the DSH package line the plugin is actually built on', async () => {
-    const readme = await readFile(join(root, 'README.md'), 'utf8')
-    expect(readme).toContain('developed against the DSH `0.1.7-rc.2` package line')
-    expect(readme).not.toContain('developed against the DSH `0.1.5-rc.2` package line')
-    expect(readme).toContain('0.1.36')
-    expect(readme).toContain('0.1.57')
+    const install = await readFile(join(root, 'INSTALL.md'), 'utf8')
+    expect(install).toContain('developed against the DSH `0.3.0-alpha.1` package line')
+    expect(install).not.toContain('developed against the DSH `0.1.5-rc.2` package line')
+    expect(install).toContain('0.1.36')
+    expect(install).toContain('0.1.57')
   })
 
   it('declares every required client service provider in the boot graph', async () => {
