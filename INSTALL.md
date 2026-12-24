@@ -32,7 +32,7 @@ dsh plugin --profile web exec dsh-claude remove-preset
 
 DSH has a desktop app for Windows and for a Mac with an Apple chip. On another computer, DSH runs in the browser:
 
-1. Install [Node.js](https://nodejs.org) `^24.22.3` or `>=26.13.1` (the range of DSH 0.3.0-rc.4).
+1. Install [Node.js](https://nodejs.org) `^24.22.3` or `>=26.13.1` (the range of DSH 0.3.0-rc.5).
 2. Run `npm install -g pnpm`. DSH installs plugins with it.
 3. Run `npx @deepseek-ai/dsh web`. DSH opens in the browser. Leave the terminal open.
 
@@ -92,7 +92,7 @@ The check does not send a message to Claude. To test the whole chain, send one m
 
 ## Versions
 
-This package is developed against the DSH `0.3.0-alpha.1` package line and needs DSH `0.2.3-alpha.4` or later. The install steps were last tested with DSH 0.3.0-rc.4 in the browser on Linux. They were not tested with DSH Desktop.
+This package is developed against the DSH `0.3.0-alpha.1` package line and needs DSH `0.2.3-alpha.4` or later. The install steps were last tested with DSH 0.3.0-rc.5 in the browser on Linux. They were not tested with DSH Desktop.
 
 A Host on `0.1.5` must pin `@norman-else/dsh-claude@0.1.57`. A Host on `0.1.1-rc.2` must pin `@norman-else/dsh-claude@0.1.36`.
 
