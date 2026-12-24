@@ -12,7 +12,7 @@ import { ClaudeRegionBlockedError, RegionGate, type RegionGateOptions } from '..
 import { ClaudeSidecarRepository } from '../src/sidecar.ts'
 import { ClaudeSupervisor, type ClaudeQueryFactory, type ClaudeTurnStreamEvent } from '../src/supervisor.ts'
 import { WorkflowTranscripts } from '../src/workflow-transcripts.ts'
-import { closeTraceServers, traceServer } from './region-trace.ts'
+import { closeTraceServers, proxyServer, traceServer } from './region-trace.ts'
 
 class FakeQuery extends AsyncQueue<SDKMessage> {
   readonly sent: SDKUserMessage[] = []
@@ -160,6 +160,30 @@ describe('the region check in front of the supervisor', () => {
     await expect(turn(made, agent)).rejects.toBeInstanceOf(ClaudeRegionBlockedError)
     expect(query.sent).toHaveLength(1)
     expect(query.ended).toBe(false)
+  })
+
+  it('takes the next turn on a new process after the proxy changed', async () => {
+    let proxy: string | undefined
+    const made = await harness({ proxy: () => proxy })
+    const agent = fakeAgent('one')
+    const first = await finishedTurn(made, agent)
+    await finishedTurn(made, agent)
+    expect(made.queries).toHaveLength(1)
+    proxy = (await proxyServer(made.trace.port)).address
+    const second = await finishedTurn(made, agent)
+    expect(made.queries).toHaveLength(2)
+    expect(first.ended).toBe(true)
+    expect([first.sent.length, second.sent.length]).toEqual([2, 1])
+  })
+
+  it('stays on its process when the proxy changes with the check switched off', async () => {
+    let proxy: string | undefined
+    const made = await harness({ enabled: () => false, proxy: () => proxy })
+    const agent = fakeAgent('one')
+    await finishedTurn(made, agent)
+    proxy = '127.0.0.1:9'
+    await finishedTurn(made, agent)
+    expect(made.queries).toHaveLength(1)
   })
 
   it('leaves idle and running processes while the answer is unknown, and ends both on an unsupported one', async () => {

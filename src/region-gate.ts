@@ -187,6 +187,15 @@ export type HelperQuery = (params: { prompt: string | AsyncIterable<SDKUserMessa
 /** Starts a helper's query. `running` takes what ends its process at once. */
 export type HelperStart = (params: Parameters<HelperQuery>[0], running: (end: () => void) => void) => Query
 
+/** One Claude process under the check. */
+export interface RegionWatch {
+  /** Call when the process has ended. */
+  release(): void
+  /** Whether the proxy changed since the process started. Claude Code then
+   *  sends some requests through the old one and some through the new one. */
+  rerouted(): boolean
+}
+
 export class RegionGate {
   readonly #options: RegionGateOptions
   /** The last "supported" answer, and the proxy it came through. */
@@ -224,18 +233,21 @@ export class RegionGate {
     return this.#ask(proxy)
   }
 
-  /** A Claude process runs until the returned function is called. While one
-   *  does, the region is asked again and again, and `stop` ends the process on
+  /** A Claude process runs until its watch is released. While one does, the region is asked again and again, and `stop` ends the process on
    *  an unsupported answer. No answer ends nothing: a short fault of the check
    *  must not end a turn. A process that no start asked about (a kept Claude
    *  taken back after a restart) is asked about at once. */
-  watch(stop: (error: ClaudeRegionBlockedError) => void): () => void {
+  watch(stop: (error: ClaudeRegionBlockedError) => void): RegionWatch {
     const own = (error: ClaudeRegionBlockedError): void => { stop(error) }
-    this.#running.set(own, this.#options.proxy())
+    const proxy = this.#options.proxy()
+    this.#running.set(own, proxy)
     if (this.#schedule() && this.#kept === undefined) this.#askAll()
-    return () => {
-      this.#running.delete(own)
-      this.#schedule()
+    return {
+      release: () => {
+        this.#running.delete(own)
+        this.#schedule()
+      },
+      rerouted: () => this.#options.enabled() && this.#options.proxy() !== proxy,
     }
   }
 
@@ -249,13 +261,13 @@ export class RegionGate {
   /** Run a helper that starts Claude through the SDK, outside the subprocess
    *  runtime, so that its process ends with the others. */
   async helper<T>(run: (query: HelperQuery) => Promise<T>, start: HelperStart): Promise<T> {
-    const releases: (() => void)[] = []
+    const watches: RegionWatch[] = []
     let stopped: ClaudeRegionBlockedError | undefined
     const query: HelperQuery = params => {
       // A helper tries a second route when the first one fails: not after a stop.
       if (stopped !== undefined) throw stopped
       let end = (): void => {}
-      releases.push(this.watch(error => {
+      watches.push(this.watch(error => {
         stopped = error
         // An abort alone leaves the process 2 s, and it goes on with its requests.
         end()
@@ -268,7 +280,7 @@ export class RegionGate {
     } catch (error) {
       throw stopped ?? error
     } finally {
-      for (const release of releases) release()
+      for (const { release } of watches) release()
     }
   }
 
@@ -374,7 +386,7 @@ export function withRegionWatch(
       return (spec: SubprocessSpawnSpec) => {
         if (!isClaude(spec.argv[0] ?? '')) return target.spawn(spec)
         const handle = target.spawn(prepare(spec))
-        const release = gate.watch(() => { handle.terminate() })
+        const { release } = gate.watch(() => { handle.terminate() })
         void handle.done.then(release, release)
         return handle
       }

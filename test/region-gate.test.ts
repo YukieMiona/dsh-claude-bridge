@@ -22,9 +22,9 @@ async function setup(options: Partial<RegionGateOptions> = {}, listen: { ipv4?: 
 /** A watched process, released after the test. */
 function running(gate: RegionGate) {
   const stop = vi.fn()
-  const release = gate.watch(stop)
-  releases.push(release)
-  return { stop, release }
+  const watch = gate.watch(stop)
+  releases.push(watch.release)
+  return { stop, ...watch }
 }
 
 const pause = (ms: number): Promise<void> => new Promise(done => { setTimeout(done, ms) })
@@ -253,8 +253,10 @@ describe('while a Claude process runs', () => {
     const second = await proxyServer(trace.port)
     let proxy: string = first.address
     const gate = new RegionGate({ enabled: () => true, proxy: () => proxy, endpoint: trace.endpoint, recheckMs: 10 })
-    running(gate)
+    const { rerouted } = running(gate)
+    expect(rerouted()).toBe(false)
     proxy = second.address
+    expect(rerouted()).toBe(true)
     await vi.waitFor(() => { expect(second.targets.length).toBeGreaterThanOrEqual(2) })
     expect(first.targets.length).toBeGreaterThanOrEqual(2)
   })
