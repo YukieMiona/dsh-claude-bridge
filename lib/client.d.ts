@@ -1,8 +1,8 @@
 import { Context } from "@deepseek-ai/cordis";
 //#region src/client/locales.d.ts
 declare const en: {
-  readonly nav: "Claude Code";
-  readonly title: "Claude Code";
+  readonly nav: "Claude Bridge";
+  readonly title: "Claude Bridge";
   readonly description: "DSH uses the local Claude Code and preserves its agent loop, tools, CLAUDE.md, Skills, Hooks, and MCP configuration.";
   readonly activity: "Claude Code activity";
   readonly detail: "Show redacted detail";
@@ -162,6 +162,9 @@ declare const en: {
   readonly turnDurationSetting: "Turn duration";
   readonly workingDockSetting: "Running status while reading back";
   readonly awaySummarySetting: "Recap after away";
+  readonly awaySummaryRouteSetting: "Recap model";
+  readonly optionRecapClaude: "Claude";
+  readonly optionRecapGo: "OpenCode Go";
   readonly recapLabel: "Recap";
   readonly displayShown: "Shown";
   readonly displayHidden: "Hidden";
