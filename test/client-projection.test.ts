@@ -526,9 +526,11 @@ describe('Claude client sidecar projection', () => {
     await vi.advanceTimersByTimeAsync(FRAME_MS)
     expect(source.getSnapshot().promptSuggestion).toBe('run the tests')
     stream.push('session', { type: 'promptSuggestion' })
+    stream.push('session', { type: 'sideQuestion', value: { question: 'which port?', answer: '3080' } })
     await flush()
     await vi.advanceTimersByTimeAsync(FRAME_MS)
     expect(source.getSnapshot().promptSuggestion).toBeUndefined()
+    expect(source.getSnapshot().sideQuestion).toEqual({ question: 'which port?', answer: '3080' })
     // Other checkouts the session wrote into ride the same meta line, and a
     // later one without them clears them.
     stream.push('session', {
@@ -542,10 +544,14 @@ describe('Claude client sidecar projection', () => {
     await flush()
     await vi.advanceTimersByTimeAsync(FRAME_MS)
     expect(source.getSnapshot().repositories?.map(repository => repository.root)).toEqual(['/other'])
+    // A meta line says nothing about the side question. Its own line does.
+    expect(source.getSnapshot().sideQuestion?.answer).toBe('3080')
+    stream.push('session', { type: 'sideQuestion' })
     stream.push('session', { type: 'meta', owned: true, commands: [], reviewComments: [] })
     await flush()
     await vi.advanceTimersByTimeAsync(FRAME_MS)
     expect(source.getSnapshot().repositories).toBeUndefined()
+    expect(source.getSnapshot().sideQuestion).toBeUndefined()
     unsubscribe()
     stream.close()
     store.dispose()

@@ -79,6 +79,8 @@ export const CLAUDE_HISTORY_PATH = '/plugins/dsh-claude/history'
 export const CLAUDE_RECAP_PATH = '/plugins/dsh-claude/recap'
 /** The person began to write in a session: start its Claude (warm-start-routes.ts). */
 export const CLAUDE_WARM_PATH = '/plugins/dsh-claude/warm'
+/** `/btw`: a question beside the conversation (side-question.ts). */
+export const CLAUDE_SIDE_QUESTION_PATH = '/plugins/dsh-claude/side-question'
 export const CLAUDE_PHONE_NOTICE_PATH = '/plugins/dsh-claude/phone-notice'
 export const CLAUDE_PHONE_NOTICE_TEST_PATH = '/plugins/dsh-claude/phone-notice/test'
 

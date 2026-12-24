@@ -21,36 +21,45 @@ export interface SideQuestionCommand {
   readonly hint: () => string
   /** What to say when the question is missing. */
   readonly usage: () => string
-  readonly ask: (sessionId: string, question: string) => void
+  /** What to say when an image or a file is attached. */
+  readonly noAttachments: () => string
+  readonly failed: () => string
+  readonly ask: (sessionId: string, question: string) => Promise<void>
 }
 
 function commandsFor(store: ClaudeProjectionStore, session: ClientSessionContext, aside: SideQuestionCommand): readonly ClaudeCommandView[] {
   const projection = store.source(session.sessionId).getSnapshot()
   if (!projection.owned) return []
   const sideQuestion = { publicName: SIDE_QUESTION_NAME, claudeName: SIDE_QUESTION_NAME, description: aside.description(), hint: aside.hint(), prefixed: false }
-  return [sideQuestion, ...projection.commands.filter(command => command.publicName !== SIDE_QUESTION_NAME)]
+  return [sideQuestion, ...projection.commands]
 }
 
 function findCommand(
   store: ClaudeProjectionStore,
   session: ClientSessionContext,
-  publicName: string,
+  typedName: string,
   aside: SideQuestionCommand,
 ): ClaudeCommandView | undefined {
+  const publicName = typedName.toLowerCase() === SIDE_QUESTION_NAME ? SIDE_QUESTION_NAME : typedName
   return commandsFor(store, session, aside).find(command => command.publicName === publicName)
 }
 
-function claimFor(ctx: ClientContext, session: ClientSessionContext, command: ClaudeCommandView, aside: SideQuestionCommand): CommandClaim {
+function claimFor(ctx: ClientContext, session: ClientSessionContext, command: ClaudeCommandView, aside: SideQuestionCommand, typedName = command.publicName): CommandClaim {
   return {
     name: command.publicName,
-    token: `/${command.publicName} `,
+    // As typed: DSH takes the arguments from the draft after this text.
+    token: `/${typedName} `,
     ...(command.hint === undefined ? {} : { hint: command.hint }),
     async submit(args) {
       if (command.publicName === SIDE_QUESTION_NAME) {
         const question = args.trim()
         if (question.length === 0) return { kind: 'error', text: aside.usage() }
-        aside.ask(session.sessionId, question)
-        return { kind: 'success' }
+        try {
+          await aside.ask(session.sessionId, question)
+          return { kind: 'success' }
+        } catch {
+          return { kind: 'error', text: aside.failed() }
+        }
       }
       return await submitClaudeCommand(ctx, session, command, args)
     },
@@ -86,15 +95,18 @@ export function createClaudeCommandSource(ctx: ClientContext, store: ClaudeProje
     },
     matchSpace(session, token) {
       if (!token.startsWith('/')) return undefined
-      const command = findCommand(store, session, token.slice(1), aside)
-      return command === undefined ? undefined : { claim: claimFor(ctx, session, command, aside) }
+      const typedName = token.slice(1)
+      const command = findCommand(store, session, typedName, aside)
+      return command === undefined ? undefined : { claim: claimFor(ctx, session, command, aside, typedName) }
     },
-    async matchEnter(session, line) {
+    async matchEnter(session, line, _signal, envelope) {
       if (!line.startsWith('/')) return undefined
-      const separator = line.indexOf(' ')
-      const publicName = line.slice(1, separator === -1 ? undefined : separator)
-      const command = findCommand(store, session, publicName, aside)
-      return command === undefined ? undefined : { claim: claimFor(ctx, session, command, aside) }
+      const separator = line.search(/\s/u)
+      const typedName = line.slice(1, separator === -1 ? undefined : separator)
+      const command = findCommand(store, session, typedName, aside)
+      if (command === undefined) return undefined
+      if (command.publicName === SIDE_QUESTION_NAME && envelope.attachments > 0) throw new Error(aside.noAttachments())
+      return { claim: claimFor(ctx, session, command, aside, typedName) }
     },
     lexicon(session) {
       return commandsFor(store, session, aside).map(command => command.publicName)

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Tooltip } from '@deepseek-ai/dsh-client-ui-primitives'
-import { askClaude, type AskProgress } from './ask-api.ts'
+import { askAboutSelection, type AskProgress } from './ask-api.ts'
 import type { ClaudeCodeSettingsKey } from './locales.ts'
 import { ClaudeMarkdown, useClaudeMarkdownLabels } from './markdown-labels.tsx'
 import * as styles from './styles.ts'
@@ -290,7 +290,7 @@ export function ClaudeSelectionAsk({ t, currentSessionId, ownsSession, insertInt
     setStarted(false)
     setError(undefined)
     setPhase('answering')
-    void askClaude(selection.sessionId, { selection: selection.text, context: selection.context, question }, progress => {
+    void askAboutSelection(selection.sessionId, { selection: selection.text, context: selection.context, question }, progress => {
       if (progress.type === 'status') setStarted(true)
       else if (progress.type === 'thinking') setThinking(current => current + progress.text)
       else setBlocks(current => appendAnswerBlock(current, progress))

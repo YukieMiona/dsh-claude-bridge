@@ -23,9 +23,11 @@ function registryName(claudeName: string): string | undefined {
  * a host command name equals a contribution name
  * ("contribution /model collides with a host command"), so these can never
  * be registered by this bridge. Keep in sync with the client bundles:
- * dsh-client-ui-model-selection registers "model".
+ * dsh-client-ui-model-selection registers "model". The page of this plugin
+ * takes "btw" itself (claude-command-source.ts), so a skill with that name
+ * gets the prefix.
  */
-const CLIENT_CONTRIBUTION_NAMES: ReadonlySet<string> = new Set(['model', 'settings', 'compact', 'plan', 'clear', 'export'])
+const CLIENT_CONTRIBUTION_NAMES: ReadonlySet<string> = new Set(['model', 'settings', 'compact', 'plan', 'clear', 'export', 'btw'])
 
 export interface ClaudeCommandTarget {
   list(): readonly Pick<CommandDescriptor, 'name'>[]

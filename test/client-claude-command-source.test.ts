@@ -46,29 +46,61 @@ function context(send = vi.fn(async () => undefined)): { ctx: ClientContext; sen
   return { ctx, send }
 }
 
-function aside(ask = vi.fn()) {
-  return { description: () => 'Ask beside the conversation', hint: () => '<question>', usage: () => 'Write the question after /btw.', ask }
+function aside(ask: (sessionId: string, question: string) => Promise<void> = async () => undefined) {
+  return {
+    description: () => 'Ask beside the conversation',
+    hint: () => '<question>',
+    usage: () => 'Write the question after /btw.',
+    noAttachments: () => 'Text only.',
+    failed: () => 'Not asked.',
+    ask,
+  }
 }
 
 describe('Claude client slash source', () => {
-  it('takes /btw itself: the question goes to the side, not into the conversation', async () => {
-    const { ctx, send } = context()
-    const ask = vi.fn()
-    // A later Claude Code can publish the command too: the menu shows it once.
-    const listed = { ...projection, commands: [...projection.commands, { publicName: 'btw', claudeName: 'btw', description: 'from Claude Code', prefixed: false }] }
-    const source = createClaudeCommandSource(ctx, store(listed), aside(ask))
+  describe('/btw goes to the side, not into the conversation', () => {
     const session = { sessionId: 'session-1' } as never
     const signal = new AbortController().signal
-    await expect(source.candidates(session, { query: 'btw', position: 'leading', signal })).resolves.toEqual([
-      { name: 'btw', description: 'Ask beside the conversation', hint: '<question>' },
-    ])
-    const match = await source.matchEnter?.(session, '/btw which port?', signal)
-    if (match === undefined || match === 'handled' || !('claim' in match)) throw new Error('expected command claim')
-    await expect(match.claim.submit('  ', {} as ClientContext)).resolves.toEqual({ kind: 'error', text: 'Write the question after /btw.' })
-    expect(ask).not.toHaveBeenCalled()
-    await expect(match.claim.submit(' which port? ', {} as ClientContext)).resolves.toEqual({ kind: 'success' })
-    expect(ask).toHaveBeenCalledWith('session-1', 'which port?')
-    expect(send).not.toHaveBeenCalled()
+    /** What DSH does with a line and Enter: the claim gets the draft after its token. */
+    async function enter(line: string, ask: (sessionId: string, question: string) => Promise<void>, attachments = 0) {
+      const { ctx, send } = context()
+      const match = await createClaudeCommandSource(ctx, store(), aside(ask)).matchEnter?.(session, line, signal, { attachments })
+      if (match === undefined || match === 'handled' || !('claim' in match)) throw new Error('sent as a message')
+      const typed = match.claim.token.trimEnd()
+      expect(line.startsWith(typed)).toBe(true)
+      const answer = await match.claim.submit(line.slice(typed.length), {} as ClientContext)
+      expect(send).not.toHaveBeenCalled()
+      return answer
+    }
+
+    it.each([
+      ['/btw which port?', 'which port?'],
+      ['/btw\nwhich port?', 'which port?'],
+      ['/btw\twhich port?', 'which port?'],
+      ['/btw\u3000端口是多少', '端口是多少'],
+      ['/BTW which port?', 'which port?'],
+      ['/btw which port?\nand why?', 'which port?\nand why?'],
+    ])('%j', async (line, question) => {
+      const ask = vi.fn(async () => undefined)
+      await expect(enter(line, ask)).resolves.toEqual({ kind: 'success' })
+      expect(ask).toHaveBeenCalledWith('session-1', question)
+    })
+
+    it('says what is missing, and keeps the draft when the question did not go out', async () => {
+      const ask = vi.fn(async () => { throw new Error('offline') })
+      await expect(enter('/btw', ask)).resolves.toEqual({ kind: 'error', text: 'Write the question after /btw.' })
+      expect(ask).not.toHaveBeenCalled()
+      await expect(enter('/btw which port?', ask)).resolves.toEqual({ kind: 'error', text: 'Not asked.' })
+      await expect(enter('/btw what is this?', ask, 1)).rejects.toThrow('Text only.')
+    })
+
+    it('is in the menu, and leaves a longer name alone', async () => {
+      const source = createClaudeCommandSource(context().ctx, store(), aside())
+      await expect(source.candidates(session, { query: 'BT', position: 'leading', signal })).resolves.toEqual([
+        { name: 'btw', description: 'Ask beside the conversation', hint: '<question>' },
+      ])
+      await expect(source.matchEnter?.(session, '/btwice now', signal, { attachments: 0 })).resolves.toBeUndefined()
+    })
   })
 
   it('filters owned commands by the case-insensitive public-name query', async () => {

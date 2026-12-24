@@ -103,6 +103,11 @@ const SIDECAR_DRAIN_TIMEOUT_MS = 3_000
 export const CLAUDE_METADATA_TIMEOUT_MS = 15_000
 /** A side question waits for a whole answer of the model. */
 export const CLAUDE_SIDE_QUESTION_TIMEOUT_MS = 180_000
+/** Why a process can end while its session goes on. The reasons that end the
+ *  session, the region check and a failure of Claude Code are not here. */
+const ENDS_THAT_SPARE_A_QUESTION: ReadonlySet<string | undefined> = new Set([
+  'process limit reached', 'process limit lowered', 'turn interrupt cleanup', 'model or effort switch', 'proxy change', 'idle timeout', 'stale process replaced',
+])
 /** A blocking Bash call that runs this long is moved to the background on its
  *  own, where the Host job list can show and stop it. One minute caught
  *  ordinary test and build runs, and Claude Code then told the model the user
@@ -2620,44 +2625,67 @@ export class ClaudeSupervisor {
     question: string,
     signal: AbortSignal,
   ): Promise<string | undefined> {
-    await withAbort(this.#regionGate?.ensure() ?? Promise.resolve(), signal)
-    const entry = await withAbort(this.#asideEntry(agent, model, thinkingMode), signal)
-    const query = entry.query as Query & SideQuestionQuery
+    const settled = new AbortController()
     try {
-      await withAbort(entry.sdkInitialization, signal)
-      // An idle process stays until it has answered.
-      clearTimeout(entry.idleTimer)
-      entry.idleTimer = undefined
-      const answer = await withTimeout(query.askSideQuestion(question, { signal }), CLAUDE_SIDE_QUESTION_TIMEOUT_MS, 'Claude Code side question')
-      if (answer === null) return undefined
-      return (answer.synthetic ? signInHelp(answer.response, terminalCommand(entry.executablePath)) : undefined) ?? answer.response
-    } catch (error) {
-      throw entry.regionStop ?? error
+      return await withTimeout(
+        this.#askAside(agent, model, thinkingMode, question, AbortSignal.any([signal, settled.signal])),
+        CLAUDE_SIDE_QUESTION_TIMEOUT_MS,
+        'Claude Code side question',
+      )
     } finally {
-      entry.lastUsedAt = Date.now()
-      if (entry.active === undefined && entry.state === 'idle') this.#armIdleTimer(entry)
+      settled.abort()
     }
   }
 
-  /** The process for a side question: the one a turn runs on, or an idle one
-   *  that uses the proxy of now, started when there is none. */
-  async #asideEntry(agent: Agent, model: string, thinkingMode: ClaudeThinkingMode | undefined): Promise<SupervisorEntry> {
+  async #askAside(agent: Agent, model: string, thinkingMode: ClaudeThinkingMode | undefined, question: string, signal: AbortSignal): Promise<string | undefined> {
     while (true) {
+      await withAbort(this.#regionGate?.ensure() ?? Promise.resolve(), signal)
+      const entry = await withAbort(this.#asideEntry(agent, model, thinkingMode), signal)
+      const query = entry.query as Query & SideQuestionQuery
+      try {
+        await withAbort(entry.sdkInitialization, signal)
+        clearTimeout(entry.idleTimer)
+        entry.idleTimer = undefined
+        entry.lastUsedAt = Date.now()
+        const answer = await query.askSideQuestion(question, { signal })
+        if (answer === null) return undefined
+        return (answer.synthetic ? signInHelp(answer.response, terminalCommand(entry.executablePath)) : undefined) ?? answer.response
+      } catch (error) {
+        if (entry.regionStop !== undefined) throw entry.regionStop
+        // The process ended for a reason that has nothing to do with the
+        // question. A question changes nothing, so the next process gets it.
+        if (signal.aborted || this.#disposed || !ENDS_THAT_SPARE_A_QUESTION.has(entry.disposeReason)) throw error
+      } finally {
+        entry.lastUsedAt = Date.now()
+        if (entry.active === undefined && entry.state === 'idle') this.#armIdleTimer(entry)
+      }
+    }
+  }
+
+  /** The process for a side question: the one that lives, or a new one. Only a
+   *  start waits for the admission gate. An idle process that uses an earlier
+   *  proxy is replaced; a turn keeps its own. */
+  async #asideEntry(agent: Agent, model: string, thinkingMode: ClaudeThinkingMode | undefined): Promise<SupervisorEntry> {
+    const sessionId = agent.id as string
+    const rerouted = (entry: SupervisorEntry): boolean => entry.active === undefined && entry.regionWatch?.rerouted() === true
+    while (true) {
+      const live = this.#hasLiveEntry(agent) ? this.#entries.get(sessionId) : undefined
+      if (live !== undefined && !rerouted(live)) return live
       try {
         return await this.#admitMetadata(agent, async cancellation => {
-          const live = this.#entries.get(agent.id as string)
-          if (live?.active !== undefined) return live
-          if (live?.regionWatch?.rerouted() === true) {
-            this.#entries.delete(live.sessionId)
-            await this.#disposeEntry(live, 'proxy change')
+          const idle = this.#entries.get(sessionId)
+          if (idle !== undefined && rerouted(idle)) {
+            this.#entries.delete(sessionId)
+            await this.#disposeEntry(idle, 'proxy change')
           }
           const entry = await this.#metadataEntry(agent, model, cancellation, thinkingMode)
           this.#armIdleTimerOnceReady(entry)
           return entry
         })
       } catch (error) {
-        // A turn went first. The question then goes to the process of that turn.
-        if (!(error instanceof ClaudeMetadataDeferredError)) throw error
+        // A turn went first, or a kept Claude still works on one. The question
+        // then goes to the process of that turn.
+        if (!(error instanceof ClaudeMetadataDeferredError || error instanceof ClaudeTurnBusyError)) throw error
       }
     }
   }

@@ -7,11 +7,6 @@ export interface AskSelectionRequest {
   readonly question: string
 }
 
-/** A question beside the conversation (`/btw`): the running Claude answers it. */
-export interface SideQuestionRequest {
-  readonly question: string
-}
-
 export interface AskToolEvent {
   readonly type: 'tool'
   readonly id: string
@@ -55,7 +50,7 @@ export function parseAskEvent(line: string): AskEvent {
   throw new Error('Invalid ask stream event.')
 }
 
-async function openAnswer(sessionId: string, request: AskSelectionRequest | SideQuestionRequest, cancel: AbortSignal): Promise<ReadableStreamDefaultReader<Uint8Array>> {
+async function openAnswer(sessionId: string, request: AskSelectionRequest, cancel: AbortSignal): Promise<ReadableStreamDefaultReader<Uint8Array>> {
   try {
     return await pluginNdjson(CLAUDE_ASK_PATH, cancel, { method: 'POST', query: { sessionId }, json: request })
   } catch (error) {
@@ -66,10 +61,10 @@ async function openAnswer(sessionId: string, request: AskSelectionRequest | Side
   }
 }
 
-/** Stream an answer; resolves when the answer completes. */
-export async function askClaude(
+/** Stream an answer about selected reply text; resolves when the answer completes. */
+export async function askAboutSelection(
   sessionId: string,
-  request: AskSelectionRequest | SideQuestionRequest,
+  request: AskSelectionRequest,
   onProgress: (progress: AskProgress) => void,
   signal?: AbortSignal,
 ): Promise<void> {

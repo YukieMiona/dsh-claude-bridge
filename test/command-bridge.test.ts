@@ -24,9 +24,11 @@ describe('Claude command projection', () => {
     expect(projectClaudeCommands([
       { name: 'compact', description: 'Claude compact', argumentHint: '' },
       { name: 'model', description: 'Claude model picker', argumentHint: '' },
+      { name: 'btw', description: 'A skill of the person', argumentHint: '' },
     ], target(['compact']))).toEqual([
       { publicName: 'claude-compact', claudeName: 'compact', description: 'Claude compact', prefixed: true },
       { publicName: 'claude-model', claudeName: 'model', description: 'Claude model picker', prefixed: true },
+      { publicName: 'claude-btw', claudeName: 'btw', description: 'A skill of the person', prefixed: true },
     ])
   })
 

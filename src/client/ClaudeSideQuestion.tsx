@@ -1,23 +1,28 @@
-import { useEffect, useState, useSyncExternalStore } from 'react'
+import { useEffect, useState } from 'react'
 import { Tooltip } from '@deepseek-ai/dsh-client-ui-primitives'
+import type { SnapshotSelectorHook } from '@deepseek-ai/dsh-client-ui-slots'
 import { CheckIcon, CopyIcon } from './ClaudeSelectionAsk.tsx'
 import type { ClaudeCodeSettingsKey } from './locales.ts'
 import { ClaudeMarkdown, useClaudeMarkdownLabels } from './markdown-labels.tsx'
-import type { SideQuestionStore } from './side-question.ts'
+import type { ClaudeClientProjection } from './projection.ts'
 import * as styles from './styles.ts'
 
 export interface ClaudeSideQuestionInjected {
   t: (key: ClaudeCodeSettingsKey, params?: Record<string, unknown>) => string
-  sideQuestions: Pick<SideQuestionStore, 'subscribe' | 'get' | 'close'>
+  close: (sessionId: string) => Promise<void>
+}
+
+export interface ClaudeSideQuestionProps extends ClaudeSideQuestionInjected {
+  sessionId: string
+  useClaudeProjection: SnapshotSelectorHook<ClaudeClientProjection>
 }
 
 /** The answer to `/btw`, above the composer, until the person closes it. */
-export function ClaudeSideQuestion({ sessionId, t, sideQuestions }: ClaudeSideQuestionInjected & { sessionId: string }) {
-  const read = () => sideQuestions.get(sessionId)
-  const current = useSyncExternalStore(sideQuestions.subscribe, read, read)
+export function ClaudeSideQuestion({ sessionId, t, close, useClaudeProjection }: ClaudeSideQuestionProps) {
+  const current = useClaudeProjection(projection => projection.sideQuestion)
   const labels = useClaudeMarkdownLabels(t)
   const [copied, setCopied] = useState(false)
-  useEffect(() => { setCopied(false) }, [current])
+  useEffect(() => { setCopied(false) }, [current?.answer])
   if (current === undefined) return null
   const { question, answer, error } = current
   const copyLabel = copied ? t('askCopied') : t('askCopyAnswer')
@@ -33,7 +38,7 @@ export function ClaudeSideQuestion({ sessionId, t, sideQuestions }: ClaudeSideQu
             </button>
           </Tooltip>
         )}
-        <button type="button" style={styles.compactCardClose} aria-label={t('askClose')} onClick={() => { sideQuestions.close(sessionId) }}>×</button>
+        <button type="button" style={styles.compactCardClose} aria-label={t('askClose')} onClick={() => { void close(sessionId).catch(() => undefined) }}>×</button>
       </header>
       <div role="status" style={styles.sideQuestionAnswer}>
         {error !== undefined ? <p role="alert" style={styles.askError}>{error}</p>
