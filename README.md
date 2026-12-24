@@ -71,7 +71,7 @@ Is this your first time in a terminal? Read the [Claude Code terminal guide](htt
 
    ![Paste the address and click Install](docs/images/paste-address.en.png)
 
-6. When you see **Installed**, click **Enable now**.
+6. When you see **Installed**, click **Enable now**. Wait until the window closes by itself, which can take half a minute. If **Get started** comes up again, close it again with the **×**.
 
    ![Click Enable now](docs/images/enable.en.png)
 
