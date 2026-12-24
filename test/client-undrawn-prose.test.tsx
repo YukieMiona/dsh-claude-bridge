@@ -203,6 +203,11 @@ describe('a short last answer that the drawn text holds somewhere', () => {
     expect(row(1, drawn).text).not.toContain('Done.')
     expect(await prose(turnLog(1, [drew(drawn)], INTERRUPTED), [row(1, drawn), done])).toEqual(['Done.'])
   })
+
+  it('shows when Claude said the same two things before and thinking split the first', async () => {
+    const messages = [drew('Let', null, 'me check.\n\nDone.'), drew('Let me check.')]
+    expect(await prose(turnLog(1, messages, INTERRUPTED), [row(1, 'Let me check.'), row(1, 'Done.', { ordinal: 1 }), row(2, 'Let me check.'), done])).toEqual(['Done.'])
+  })
 })
 
 describe('prose that a plugin record draws', () => {
@@ -232,8 +237,8 @@ describe('a page that starts inside the cut turn', () => {
     expect(html).not.toContain('dsh-claude-turn-closing')
   })
 
-  it('shows nothing while no drawn prose is loaded', async () => {
-    const events = turnLog(1, [drew('Looking first.')], INTERRUPTED).slice(-1)
+  it.each([['no message', -1], ['only a blank one', -4]])('shows nothing while %s is loaded', async (_, from) => {
+    const events = turnLog(1, [drew('Looking first.'), drew('')], INTERRUPTED).slice(from)
     expect((await openPage(events)).tail([row(1, 'Looking first.'), row(2, 'Final answer.')])).toBe('')
   })
 })

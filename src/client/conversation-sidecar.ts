@@ -1154,15 +1154,16 @@ export const claudeRecapDefinition: ConversationNodeDefinition<ClaudeRecapData &
   },
 }
 
-/** The blocks of Claude prose the page draws for a turn. A marked row whose
- *  record draws it is no second one, and a live page does not have it yet. */
+/** The blocks of Claude prose the page draws for a turn, without blank ones. A
+ *  marked row whose record draws it is no second one, and a live page does not
+ *  have it yet. */
 export function drawnBlocks(matches: readonly Pick<ConversationMatch, 'event'>[]): string[] {
   return matches.flatMap(({ event }) => {
     const prose = proseOf(event)
     if (prose !== undefined) return prose.hidden || prose.block.kind !== 'text' ? [] : [prose.block.text]
     if (event.type !== 'assistant/message') return []
     return event.data.message.content.flatMap(block => block.type === 'text' ? [block.text] : [])
-  })
+  }).filter(text => text.trim() !== '')
 }
 
 /** Publish a marker for turns containing standard assistant output from the

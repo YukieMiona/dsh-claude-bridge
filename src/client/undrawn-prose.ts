@@ -37,11 +37,44 @@ function proseRows(activities: readonly ClaudeActivityEvent[], turn: number): Pr
  *  of a block counts once. In doubt a row counts as not drawn. */
 export function undrawnProse(rows: readonly ProseRow[], drawn: readonly string[]): readonly ProseRow[] {
   const free = drawn.map(withoutSpace)
+  const whole = rowsBefore(free.join(''), rows)
+  if (whole !== undefined) return rows.slice(whole)
   let shown = 0
   for (const [index, row] of rows.entries()) {
     if (takeRow(row.text, free)) shown = index + 1
   }
   return rows.slice(shown)
+}
+
+/** How many rows DSH drew in full, when what it drew is just the first rows and
+ *  perhaps the start of the next one. The characters are only counted, so equal
+ *  rows, the split into blocks and the order of the log do not matter.
+ *  Undefined when a row is masked or cut, or is missing from the log. */
+function rowsBefore(drawn: string, rows: readonly ProseRow[]): number | undefined {
+  let expected = ''
+  let count = 0
+  for (const row of rows) {
+    const next = expected + withoutSpace(row.text)
+    if (next.length > drawn.length) {
+      expected = next.slice(0, drawn.length)
+      break
+    }
+    expected = next
+    count += 1
+  }
+  return sameCharacters(expected, drawn) ? count : undefined
+}
+
+function sameCharacters(left: string, right: string): boolean {
+  if (left === right || left.length !== right.length) return left === right
+  const counts = new Map<string, number>()
+  for (const character of left) counts.set(character, (counts.get(character) ?? 0) + 1)
+  for (const character of right) {
+    const count = counts.get(character) ?? 0
+    if (count === 0) return false
+    counts.set(character, count - 1)
+  }
+  return true
 }
 
 /** Take a stored row from the free text of the blocks. Returns whether all of
