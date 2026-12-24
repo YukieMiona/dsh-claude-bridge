@@ -1621,6 +1621,25 @@ describe('Claude supervisor', () => {
     await runtime.dispose()
   })
 
+  it('gives a subagent notice to the running turn while the words of the user wait for the gateway model', async () => {
+    const transport = factory()
+    const { agent } = fakeAgent()
+    const runtime = supervisor(transport.create)
+    Object.assign(agent, { model: { current: () => ({ provider: 'claude:auto', model: 'auto/gpt-6.3-astra' }) } })
+    const output = await runtime.runTurn({ agent, prompt: 'wait for the reviewer', model: 'opus' })
+    const query = transport.queries[0]!
+    query.push(init())
+    await vi.waitFor(() => expect(runtime.canSteer(agent.id)).toBe(true))
+    const input = query.input[Symbol.asyncIterator]()
+    await input.next()
+    expect(runtime.deliverSteering(agent.id, 'change of plan', ['message-1'], false)).toBe('next-turn')
+    expect(runtime.deliverSteering(agent.id, 'the reviewer finished', ['notice-1'], true)).toBe('delivered')
+    expect((await input.next()).value?.message.content).toBe('the reviewer finished')
+    query.push(result('done'))
+    await collect(output)
+    await runtime.dispose()
+  })
+
   it('surfaces the terminal reason for an is_error failure result', async () => {
     const transport = factory()
     const owner = fakeAgent()

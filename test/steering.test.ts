@@ -91,7 +91,7 @@ describe('steering bridge', () => {
     await settle()
     // Text-only resolves to a plain prompt string, exactly as an ordinary send does.
     // The id goes along, so the next native step does not steer it again.
-    expect(deliverSteering).toHaveBeenCalledWith('dsh-session-1', 'change of plan', ['message-1'])
+    expect(deliverSteering).toHaveBeenCalledWith('dsh-session-1', 'change of plan', ['message-1'], false)
     expect(pending).toHaveLength(0)
     expect(agent.inbox.append).not.toHaveBeenCalled()
     // The plugin transcript draws its own row where the message arrived, so
@@ -159,7 +159,7 @@ describe('steering bridge', () => {
     const { insert } = mount({ canSteer: () => true, deliverSteering })
     insert({ agent, message: notice })
     await settle()
-    expect(deliverSteering).toHaveBeenCalledWith('dsh-session-1', expect.stringContaining('<dsh-notice source="subagent-settled">'), ['message-1'])
+    expect(deliverSteering).toHaveBeenCalledWith('dsh-session-1', expect.stringContaining('<dsh-notice source="subagent-settled">'), ['message-1'], true)
     expect(pending).toHaveLength(0)
   })
 
@@ -423,7 +423,7 @@ describe('input between Claude steps', () => {
     const { agent, nextTurn } = stepAgent()
     const { preStep, deliverSteering } = mountStep({ canSteer: true })
     expect(ids(await preStep(agent, [userMessage('also check X', 'm-1')]))).toEqual(['m-1', 'ctx-1'])
-    expect(deliverSteering).toHaveBeenCalledWith('dsh-session-1', 'also check X', ['m-1'])
+    expect(deliverSteering).toHaveBeenCalledWith('dsh-session-1', 'also check X', ['m-1'], false)
     expect(nextTurn).toEqual([])
   })
 
@@ -446,7 +446,7 @@ describe('input between Claude steps', () => {
     const wakeup = { ...userMessage('CI finished', 's-1'), source: { kind: 'sentinel' } } as unknown as UserMessage
     const words = userMessage('also check X', 'm-1')
     expect(ids(await preStep(agent, [wakeup, words]))).toEqual(['m-1', 'ctx-1'])
-    expect(deliverSteering).toHaveBeenCalledWith('dsh-session-1', 'also check X', ['m-1'])
+    expect(deliverSteering).toHaveBeenCalledWith('dsh-session-1', 'also check X', ['m-1'], false)
     expect(nextTurn).toEqual([wakeup])
     // Alone, it waits as well and steers nothing.
     const alone = stepAgent()
@@ -496,7 +496,7 @@ describe('input between Claude steps', () => {
     const early = userMessage('notice already delivered', 'm-early')
     const late = userMessage('new one', 'm-2')
     expect(ids(await preStep(agent, [early, late]))).toEqual(['m-early', 'm-2', 'ctx-1'])
-    expect(deliverSteering).toHaveBeenCalledWith('dsh-session-1', 'new one', ['m-2'])
+    expect(deliverSteering).toHaveBeenCalledWith('dsh-session-1', 'new one', ['m-2'], false)
     expect(nextTurn).toEqual([])
   })
 

@@ -468,7 +468,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       {
         isBusy: sessionId => supervisor.isBusy(sessionId),
         canSteer: sessionId => supervisor.canSteer(sessionId),
-        deliverSteering: (sessionId, prompt, messageIds) => supervisor.deliverSteering(sessionId, prompt, messageIds),
+        deliverSteering: (sessionId, prompt, messageIds, notice) => supervisor.deliverSteering(sessionId, prompt, messageIds, notice),
         wasSteered: (sessionId, messageId) => supervisor.wasSteered(sessionId, messageId),
         holdsSteps: agent => adapter.holdsSteps(agent),
         dropSteps: agent => { adapter.dropSteps(agent) },
