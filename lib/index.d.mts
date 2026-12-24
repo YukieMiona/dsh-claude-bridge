@@ -813,6 +813,9 @@ declare class ClaudeSupervisor {
    *  message removed for a turn that cannot take it would have to be put back,
    *  and a restored message has already lost the insertion that would wake an
    *  idle driver. */
+  /** DSH opened `turn`. The snapshot of its files is taken now, while DSH
+   *  still composes the request, so that the prompt does not wait for it. */
+  dshTurnStarted(agent: Agent, turn: number): void;
   /** DSH closed `turn` of the session. A Claude turn that still writes into
    *  it (DSH ended it on an error while Claude worked on) stops writing rows
    *  there; Claude itself goes on. */

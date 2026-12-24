@@ -1,3 +1,4 @@
+import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { timelineProgressMode } from '../src/live-settings.ts'
 import { randomUUID } from 'node:crypto'
@@ -14,7 +15,7 @@ import type {
   SDKUserMessage,
 } from '@anthropic-ai/claude-agent-sdk'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { SubprocessHandle } from '@deepseek-ai/dsh-subprocess'
+import type { SubprocessHandle, SubprocessSpawnSpec } from '@deepseek-ai/dsh-subprocess'
 import { ToolCallId, createAssistantMessage, createToolResultMessage, createUserMessage, type Message, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import { ClaudeCodeAdapter } from '../src/adapter.ts'
 import { STEP_GATE_TIMEOUT_MS, proxyToolDefinitions } from '../src/native-steps.ts'
@@ -1320,6 +1321,46 @@ describe('Claude supervisor', () => {
     expect(transport.queries[1]!.options.model).toBe('claude-opus-5-5[1m]')
     expect(spawned(transport.queries[1]!.options)).not.toHaveProperty('ANTHROPIC_BASE_URL')
     expect(asked).toEqual(['opencode-go/step-5[1m]', 'claude-opus-5-5[1m]'])
+    await runtime.dispose()
+  })
+
+  it.each([
+    ['as they were when DSH opened the turn', 1, ['before.txt']],
+    ['as they are, when only another turn was opened', 7, ['before.txt', 'composing.txt']],
+  ] as const)('snapshots the files %s', async (_name, opened, files) => {
+    const root = join(tmpdir(), `dsh-claude-early-${randomUUID()}`)
+    sidecarRoots.push(root)
+    const cwd = join(root, 'checkout')
+    await mkdir(cwd, { recursive: true })
+    const git = (...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' })
+    git('init', '-q')
+    await writeFile(join(cwd, 'before.txt'), 'x\n')
+    let trees = 0
+    const transport = factory()
+    const sidecar = new ClaudeSidecarRepository({ root: join(root, 'sidecar') })
+    const runtime = new ClaudeSupervisor({
+      runtime: {
+        resolveExecutable: async (name: string) => name,
+        spawn: ({ argv, cwd: at, env }: SubprocessSpawnSpec) => {
+          const child = spawnSync(argv[0]!, argv.slice(1), { cwd: at, env: { ...process.env, ...env }, encoding: 'utf8' })
+          if (argv.includes('write-tree')) trees += 1
+          return { collected: { stdout: { readFrom: () => ({ text: child.stdout }) } }, done: Promise.resolve({ exitCode: child.status, signal: null }) }
+        },
+      },
+      approval: { request: async () => 'rejected' },
+      userQuestions: { ask: async () => ({ answers: [] }) },
+      config: { locateExecutable: async () => '/local/claude', idleTimeoutMs: 60_000, maxProcesses: 4, defaultModel: 'default', renderMode: 'plugin' },
+      queryFactory: transport.create,
+      sidecar,
+    } as never)
+    const { agent } = fakeAgent('one', cwd)
+    runtime.dshTurnStarted(agent, opened)
+    await vi.waitFor(() => { expect(trees).toBe(1) })
+    await writeFile(join(cwd, 'composing.txt'), 'x\n')
+    await runtime.runTurn({ agent, prompt: 'hello' })
+    const [snapshot] = (await sidecar.read('one')).rewind?.snapshots ?? []
+    expect(snapshot?.turn).toBe(1)
+    expect(git('ls-tree', '--name-only', String(snapshot?.tree)).trim().split('\n')).toEqual(files)
     await runtime.dispose()
   })
 
