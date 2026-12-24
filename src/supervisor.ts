@@ -1758,6 +1758,8 @@ export class ClaudeSupervisor {
     prompt: SDKUserMessage['message']['content'],
     /** The DSH messages this prompt carries, so a later step does not send them again. */
     messageIds: readonly string[] = [],
+    /** Whether the prompt holds only DSH notices (a subagent finished). */
+    notice = false,
   ): ClaudeSteeringOutcome {
     const entry = this.#entries.get(sessionId)
     const active = entry?.active
@@ -1767,9 +1769,10 @@ export class ClaudeSupervisor {
     // old CLI can discard unread input on a limit. After a limit the resume
     // starts the kept message on the gateway model; after a success DSH starts
     // it; after another error it waits in the queue, as DSH keeps any queued
-    // input after a failed turn.
+    // input after a failed turn. A notice is not kept: the turn that runs can
+    // be waiting for the subagent it names.
     const target = active.agent.model?.current()
-    if (messageIds.length && target && isClaudeProvider(target.provider) && isGatewayModel(target.model)
+    if (!notice && messageIds.length && target && isClaudeProvider(target.provider) && isGatewayModel(target.model)
       && !isGatewayModel(claudeModelValue(entry.model))) {
       const deferred = active.deferredForGateway ??= new Set<string>()
       for (const id of messageIds) deferred.add(id)

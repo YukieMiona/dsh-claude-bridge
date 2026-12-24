@@ -96,7 +96,7 @@ export function mountClaudeSteering(
       // The same builder an ordinary send uses, so image limits and the wording
       // a file arrives with cannot drift between a steered message and a turn.
       const prompt = await resolveDirectUserPrompt([message], attachments as SteeringAttachments)
-      const outcome = supervisor.deliverSteering(sessionId, prompt, [message.id as string])
+      const outcome = supervisor.deliverSteering(sessionId, prompt, [message.id as string], isNoticeMessage(message))
       if (outcome === 'next-turn') {
         agent.inbox.append('next-turn', message)
         return
@@ -253,7 +253,7 @@ export function mountLateStepInputs(
     if (!target.canSteer(sessionId)) return false
     try {
       const prompt = await resolveInputs(messages, attachments as SteeringAttachments, signal)
-      return target.deliverSteering(sessionId, prompt, messages.map(message => message.id as string)) === 'delivered'
+      return target.deliverSteering(sessionId, prompt, messages.map(message => message.id as string), messages.every(isNoticeMessage)) === 'delivered'
     } catch (error) {
       if (signal.aborted) throw error
       onError(`dsh-claude: input of ${sessionId} ${otherwise}: ${error instanceof Error ? error.message : String(error)}`)
