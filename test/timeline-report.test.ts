@@ -73,15 +73,16 @@ describe('answerTimelineReport', () => {
     const dir = mkdtempSync(join(tmpdir(), 'go-key-'))
     writeFileSync(join(dir, 'key'), 'gateway-key\n')
     process.env.CLAUDE_GO_KEY_FILE = join(dir, 'key')
-    const seen: { model?: string; base?: string; token?: string }[] = []
+    const seen: { model?: string; base?: string; token?: string; settings?: readonly string[] }[] = []
     const reply = await answerTimelineReport('', { messages: [user(QUESTION)] }, value => {
-      seen.push({ model: value.options.model, base: value.options.env?.ANTHROPIC_BASE_URL, token: value.options.env?.ANTHROPIC_AUTH_TOKEN })
+      seen.push({ model: value.options.model, base: value.options.env?.ANTHROPIC_BASE_URL, token: value.options.env?.ANTHROPIC_AUTH_TOKEN, settings: value.options.settingSources })
       if (seen.length === 1) throw new Error('gateway down')
       return fakeQuery(success(REPORT))
     })
     expect(reply).toBe(REPORT)
-    expect(seen[0]).toEqual({ model: 'opencode-go/deepseek-v4.1-flash', base: 'http://127.0.0.1:3425', token: 'gateway-key' })
+    expect(seen[0]).toEqual({ model: 'opencode-go/deepseek-v4.1-flash', base: 'http://127.0.0.1:3425', token: 'gateway-key', settings: [] })
     expect(seen[1]?.model).toBe('sonnet')
+    expect(seen[1]?.settings).toEqual(['user', 'project', 'local'])
     expect(seen[1]?.token).toBeUndefined()
   })
 
