@@ -139,7 +139,7 @@ describe('plugin update discovery', () => {
     const { home, packageDir } = await fixture('1.0.0')
     await profile(home, 'desktop', '^1.0.0', packageDir)
     const status = await checkPluginUpdate({ dshHome: home, packageDir, fetchLatest: async () => '1.1.0' })
-    expect(status).toMatchObject({ currentVersion: '1.0.0', latestVersion: '1.1.0', source: 'registry', state: 'available', canUpdate: true, restartRequired: true })
+    expect(status).toMatchObject({ currentVersion: '1.0.0', latestVersion: '1.1.0', source: 'registry', state: 'available', canUpdate: true, restartRequired: false })
   })
 
   it('disables updates when more than one profile resolves to the package', async () => {
@@ -173,9 +173,10 @@ describe('plugin update execution', () => {
     expect(spawn).toHaveBeenCalledWith(expect.objectContaining({
       argv: ['C:/bin/dsh.cmd', 'plugin', '--profile', 'desktop', 'add', `${PLUGIN_PACKAGE_NAME}@1.1.0`],
       cwd: profileDir,
-      env: {},
+      env: { DSH_HOME: home },
     }))
     expect(status).toMatchObject({ currentVersion: '1.1.0', latestVersion: '1.1.0', state: 'current', restartRequired: true })
+    expect(status.message).toBeUndefined()
   })
 
   it('requests a Desktop restart only after the exact installed version is verified', async () => {
