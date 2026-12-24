@@ -54,7 +54,8 @@ import { summarizeAway } from './away-summary.ts'
 import { mountPhoneNotices, PhoneNotifier, PhoneNoticeStore } from './phone-notices.ts'
 import { registerClaudePhoneNoticeRoutes } from './phone-notices-routes.ts'
 import { awaySummaryOn, awaySummaryRoute, regionGuardOn } from './live-settings.ts'
-import { claudeProxy, RegionGate, withRegionWatch, type HelperQuery } from './region-gate.ts'
+import { claudeProxy, claudeProxyVariables, missingProxyVariables } from './claude-proxy.ts'
+import { RegionGate, withRegionWatch, type HelperQuery } from './region-gate.ts'
 import { registerClaudeBackgroundTaskRoute } from './background-task-routes.ts'
 import { registerClaudePermissionModeRoute } from './permission-mode-routes.ts'
 import { claudePermissionMode, type ClaudePermissionModeView, type ClaudePermissionSelector } from './permission-mode.ts'
@@ -67,7 +68,7 @@ import { registerClaudeUpdateRoutes } from './update-routes.ts'
 import { registerClaudeWarmRoute } from './warm-start-routes.ts'
 import { canonicalClaudeSelection, claudeModelRow, claudeModelsOf, claudeModelValue, ensureClaudeModels, latestClaudeModels, onClaudeLineup, probeClaudeModels, recordGatewayModels } from './model-catalog.ts'
 import { withElectronNodeRunner } from './windows-job-runner.ts'
-import { detectWindowsSystemProxy, withSystemProxy, withSystemProxyEnv, type ProxyEnv } from './system-proxy.ts'
+import { detectWindowsSystemProxy, withSystemProxy, type ProxyEnv } from './system-proxy.ts'
 import { normalizePlanUsage, probePlanUsage, recordPlanUsage, type PlanUsageReport } from './plan-usage.ts'
 import { registerPlanUsageRoute } from './plan-usage-routes.ts'
 import { claudeGateway, claudeLimitResetAt, gatewayProcessEnv, isGatewayModel, readGatewayModels, readMagpieQuotas } from './magpie.ts'
@@ -309,18 +310,27 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   }
   // Every start of Claude asks for the executable here, so the region check
   // sits here (region-gate.ts). With its switch off it asks nothing.
-  const regionGate = new RegionGate({ enabled: () => regionGuardOn(), proxy: () => claudeProxy({ systemProxy }) })
+  const proxyVariables = (): Readonly<Record<string, string>> => claudeProxyVariables({ systemProxy })
+  const regionGate = new RegionGate({ enabled: () => regionGuardOn(), proxy: () => claudeProxy(proxyVariables()) })
   const locateClaude = async (): Promise<string> => {
     await systemProxyKnown
     await regionGate.ensure()
     return findClaude()
   }
   // For the services that start Claude themselves, and the SDK helpers: their
-  // processes end with the others when the region is no longer supported.
-  const claudeRuntime = withRegionWatch(subprocess, regionGate, executable => claudePaths.has(executable))
+  // processes go out through the proxy of the conversations (claude-proxy.ts),
+  // and end with the others when the region is no longer supported.
+  const claudeRuntime = withRegionWatch(subprocess, regionGate, executable => claudePaths.has(executable), spec => (
+    { ...spec, env: { ...spec.env, ...missingProxyVariables({ ...process.env, ...spec.env }, proxyVariables()) } }
+  ))
+  // The `env` of an SDK query replaces the Host's environment.
+  const startHelper: HelperQuery = ({ prompt, options }) => {
+    const env = options.env ?? process.env
+    return claudeQuery({ prompt, options: { ...options, env: { ...env, ...missingProxyVariables(env, proxyVariables()) } } })
+  }
   const claudeHelper = async <T>(run: (executablePath: string, query: HelperQuery) => Promise<T>): Promise<T> => {
     const path = await locateClaude()
-    return regionGate.helper(query => run(path, query), params => claudeQuery({ ...params, options: withSystemProxyEnv(params.options, systemProxy) }))
+    return regionGate.helper(query => run(path, query), startHelper)
   }
   const supervisorConfig = {
     nativeToolRows: () => nativeToolRowsSupport,

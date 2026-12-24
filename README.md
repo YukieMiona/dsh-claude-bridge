@@ -130,7 +130,6 @@ Limits:
 
 - It looks at the network only. It cannot tell where you are or who employs you.
 - Up to 60 seconds pass between two checks.
-- A proxy in the settings file of one project is not read.
 - If `ANTHROPIC_BASE_URL` names a gateway, the check does not know which way the gateway goes out.
 - It does not cover Claude Code that runs outside this plugin. While DSH restarts, a running Claude is not checked.
 - It cannot ask through a SOCKS proxy, so Claude does not start.

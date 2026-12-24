@@ -6,14 +6,11 @@
  *
  * The question goes to Cloudflare, never to Anthropic: a request to Anthropic
  * is the one to avoid. It takes the route Claude Code takes, through the same
- * proxy. The address of that proxy can hold a password, so nothing here logs it
- * or puts it in an error.
+ * proxy (claude-proxy.ts). The address of that proxy can hold a password, so
+ * nothing here logs it or puts it in an error.
  */
-import { readFileSync } from 'node:fs'
 import { request as httpRequest, type IncomingMessage } from 'node:http'
 import { request as httpsRequest } from 'node:https'
-import { homedir } from 'node:os'
-import { join } from 'node:path'
 import type { Duplex } from 'node:stream'
 import { isIP, type LookupFunction } from 'node:net'
 import { connect as tlsConnect } from 'node:tls'
@@ -21,7 +18,6 @@ import type { Options as ClaudeOptions, Query, SDKUserMessage } from '@anthropic
 import type { SubprocessRuntime, SubprocessSpawnSpec } from '@deepseek-ai/dsh-subprocess'
 import { helpLine, regionUnknownHelp, regionUnsupportedHelp } from './setup-help.ts'
 import { SUPPORTED_REGIONS } from './supported-regions.ts'
-import { hasProxyEnv, type ProxyEnv } from './system-proxy.ts'
 
 export type Verdict =
   | { readonly kind: 'allowed' | 'unsupported'; readonly region: string }
@@ -38,11 +34,8 @@ export const REGION_TIMEOUT_MS = 5_000
 /** A start that got no answer asks once more after this. */
 export const REGION_RETRY_MS = 1_000
 
-const CLAUDE_API_HOST = 'api.anthropic.com'
 const TRACE_PATH = '/cdn-cgi/trace'
 const MAX_TRACE_CHARS = 4 * 1024
-const PROXY_NAMES = ['https_proxy', 'HTTPS_PROXY', 'http_proxy', 'HTTP_PROXY'] as const
-const NO_PROXY_NAMES = ['no_proxy', 'NO_PROXY'] as const
 
 /** Who is asked for the region. A test puts a local server here. */
 export interface TraceEndpoint {
@@ -63,50 +56,6 @@ export class ClaudeRegionBlockedError extends Error {
     this.name = 'ClaudeRegionBlockedError'
     this.verdict = verdict
   }
-}
-
-// --- which proxy Claude Code uses ---
-
-export interface ProxySources {
-  /** Claude Code's user settings; their `env` block wins over the Host's. */
-  readonly settingsFile?: string
-  readonly env?: Readonly<Record<string, string | undefined>>
-  readonly systemProxy?: ProxyEnv | undefined
-}
-
-function settingsEnv(file: string): Record<string, string> {
-  try {
-    const env = (JSON.parse(readFileSync(file, 'utf8')) as { env?: unknown } | null)?.env
-    if (env === null || typeof env !== 'object') return {}
-    return Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === 'string'))
-  } catch {
-    return {}
-  }
-}
-
-/** Whether a NO_PROXY value keeps Claude Code's requests off the proxy, as
- *  Claude Code reads it: `*` only when it stands alone, and no `*.` form. */
-function bypasses(noProxy: string): boolean {
-  if (noProxy.trim() === '*') return true
-  return noProxy.toLowerCase().split(/[\s,]+/u).some(entry => (
-    entry.startsWith('.') ? `.${CLAUDE_API_HOST}`.endsWith(entry) : entry === CLAUDE_API_HOST || entry === `${CLAUDE_API_HOST}:443`
-  ))
-}
-
-/** The proxy that Claude Code's requests to Anthropic go through, or undefined
- *  when they go out directly. */
-export function claudeProxy(sources: ProxySources = {}): string | undefined {
-  const host = sources.env ?? process.env
-  const env: Readonly<Record<string, string | undefined>> = {
-    ...host,
-    // The system proxy reaches a child only when the Host names none (system-proxy.ts).
-    ...(hasProxyEnv(host) ? undefined : sources.systemProxy),
-    // Claude Code replaces its environment with these name by name, also with
-    // an empty value, and then takes the first proxy that is set.
-    ...settingsEnv(sources.settingsFile ?? join(process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), '.claude'), 'settings.json')),
-  }
-  if (NO_PROXY_NAMES.some(name => bypasses(env[name] ?? ''))) return undefined
-  return PROXY_NAMES.map(name => env[name]?.trim()).find(value => value !== undefined && value !== '')
 }
 
 // --- the question ---
@@ -160,8 +109,9 @@ function openTunnel(endpoint: TraceEndpoint, proxy: URL, signal: AbortSignal): P
     : Buffer.from(`${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`).toString('base64')
   return new Promise(resolve => {
     const secure = proxy.protocol === 'https:'
+    const host = proxy.hostname.replace(/^\[|\]$/gu, '')
     const connect = {
-      host: proxy.hostname.replace(/^\[|\]$/gu, ''),
+      host,
       port: proxy.port === '' ? (secure ? 443 : 80) : Number(proxy.port),
       method: 'CONNECT',
       path: target,
@@ -169,7 +119,10 @@ function openTunnel(endpoint: TraceEndpoint, proxy: URL, signal: AbortSignal): P
       agent: false,
       signal,
     } as const
-    const request = secure ? httpsRequest(connect) : httpRequest(connect)
+    // Without a name here, `https` takes the one of the `host` header: the target.
+    const request = secure
+      ? httpsRequest({ ...connect, servername: isIP(host) === 0 ? host : '', ...(endpoint.ca === undefined ? {} : { ca: endpoint.ca }) })
+      : httpRequest(connect)
     request.on('connect', (response, socket) => {
       socket.on('error', () => {})
       if (response.statusCode === 200) {
@@ -235,11 +188,12 @@ export type HelperQuery = (params: { prompt: string | AsyncIterable<SDKUserMessa
 
 export class RegionGate {
   readonly #options: RegionGateOptions
-  /** The last "supported" answer. */
-  #kept: { readonly region: string; readonly until: number } | undefined
-  #pending: Promise<Verdict> | undefined
-  /** One stop for each Claude process that runs. */
-  readonly #running = new Set<(error: ClaudeRegionBlockedError) => void>()
+  /** The last "supported" answer, and the proxy it came through. */
+  #kept: { readonly proxy: string | undefined; readonly region: string; readonly until: number } | undefined
+  /** The question under way for each proxy. */
+  readonly #pending = new Map<string | undefined, Promise<Verdict>>()
+  /** For each Claude process that runs: its stop, and the proxy it started with. */
+  readonly #running = new Map<(error: ClaudeRegionBlockedError) => void, string | undefined>()
   #timer: ReturnType<typeof setInterval> | undefined
 
   constructor(options: RegionGateOptions) {
@@ -263,9 +217,10 @@ export class RegionGate {
 
   /** The kept "supported" answer, else a new one; callers at one time share it. */
   check(): Promise<Verdict> {
+    const proxy = this.#options.proxy()
     const kept = this.#kept
-    if (kept !== undefined && this.#now() < kept.until) return Promise.resolve({ kind: 'allowed', region: kept.region })
-    return this.#ask()
+    if (kept !== undefined && kept.proxy === proxy && this.#now() < kept.until) return Promise.resolve({ kind: 'allowed', region: kept.region })
+    return this.#ask(proxy)
   }
 
   /** A Claude process runs until the returned function is called. While one
@@ -275,8 +230,8 @@ export class RegionGate {
    *  taken back after a restart) is asked about at once. */
   watch(stop: (error: ClaudeRegionBlockedError) => void): () => void {
     const own = (error: ClaudeRegionBlockedError): void => { stop(error) }
-    this.#running.add(own)
-    if (this.#schedule() && this.#kept === undefined) void this.#ask()
+    this.#running.set(own, this.#options.proxy())
+    if (this.#schedule() && this.#kept === undefined) this.#askAll()
     return () => {
       this.#running.delete(own)
       this.#schedule()
@@ -287,7 +242,7 @@ export class RegionGate {
    *  it asks at once. */
   refresh(): void {
     if (!this.#options.enabled()) this.#kept = undefined
-    if (this.#schedule()) void this.#ask()
+    if (this.#schedule()) this.#askAll()
   }
 
   /** Run a helper that starts Claude through the SDK, outside the subprocess
@@ -317,21 +272,29 @@ export class RegionGate {
     return (this.#options.now ?? Date.now)()
   }
 
-  #ask(): Promise<Verdict> {
-    this.#pending ??= this.#request().then(verdict => {
-      this.#pending = undefined
-      this.#kept = verdict.kind === 'allowed' ? { region: verdict.region, until: this.#now() + (this.#options.keptMs ?? REGION_KEPT_MS) } : undefined
+  #ask(proxy: string | undefined): Promise<Verdict> {
+    const pending = this.#pending.get(proxy)
+    if (pending !== undefined) return pending
+    const asked = this.#request(proxy).then(verdict => {
+      this.#pending.delete(proxy)
+      if (verdict.kind === 'allowed') this.#kept = { proxy, region: verdict.region, until: this.#now() + (this.#options.keptMs ?? REGION_KEPT_MS) }
+      else if (this.#kept?.proxy === proxy) this.#kept = undefined
       if (verdict.kind === 'unsupported' && this.#options.enabled()) this.#stopAll(new ClaudeRegionBlockedError({ kind: 'unsupported', region: verdict.region }, true))
       return verdict
     })
-    return this.#pending
+    this.#pending.set(proxy, asked)
+    return asked
   }
 
-  async #request(): Promise<Verdict> {
+  /** A process can keep the proxy it started with after the settings changed. */
+  #askAll(): void {
+    for (const proxy of new Set([...this.#running.values(), this.#options.proxy()])) void this.#ask(proxy)
+  }
+
+  async #request(proxy: string | undefined): Promise<Verdict> {
     try {
       const endpoint = this.#options.endpoint ?? CLOUDFLARE
       const limit = (): AbortSignal => AbortSignal.timeout(this.#options.timeoutMs ?? REGION_TIMEOUT_MS)
-      const proxy = this.#options.proxy()
       let answers: (string | undefined)[]
       if (proxy === undefined) {
         // Which address family Claude Code takes is not known, so both count.
@@ -361,7 +324,7 @@ export class RegionGate {
     if (this.#timer !== undefined) return false
     this.#timer = setInterval(() => {
       // Not the kept answer: it is as old as the interval.
-      if (this.#options.enabled()) void this.#ask()
+      if (this.#options.enabled()) this.#askAll()
       else this.#schedule()
     }, this.#options.recheckMs ?? REGION_RECHECK_MS)
     this.#timer.unref?.()
@@ -369,7 +332,7 @@ export class RegionGate {
   }
 
   #stopAll(error: ClaudeRegionBlockedError): void {
-    for (const stop of [...this.#running]) {
+    for (const stop of [...this.#running.keys()]) {
       this.#running.delete(stop)
       try {
         stop(error)
@@ -381,9 +344,15 @@ export class RegionGate {
   }
 }
 
-/** A runtime whose Claude processes end with the others. For the services that
- *  start Claude themselves; `isClaude` tells their other commands apart. */
-export function withRegionWatch(runtime: SubprocessRuntime, gate: Pick<RegionGate, 'watch'>, isClaude: (executable: string) => boolean): SubprocessRuntime {
+/** A runtime whose Claude processes end with the others, each started as
+ *  `prepare` returns it. For the services that start Claude themselves;
+ *  `isClaude` tells their other commands apart. */
+export function withRegionWatch(
+  runtime: SubprocessRuntime,
+  gate: Pick<RegionGate, 'watch'>,
+  isClaude: (executable: string) => boolean,
+  prepare: (spec: SubprocessSpawnSpec) => SubprocessSpawnSpec = spec => spec,
+): SubprocessRuntime {
   return new Proxy(runtime, {
     get(target, property, receiver) {
       if (property !== 'spawn') {
@@ -391,11 +360,10 @@ export function withRegionWatch(runtime: SubprocessRuntime, gate: Pick<RegionGat
         return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(target) : value
       }
       return (spec: SubprocessSpawnSpec) => {
-        const handle = target.spawn(spec)
-        if (isClaude(spec.argv[0] ?? '')) {
-          const release = gate.watch(() => { handle.terminate() })
-          void handle.done.then(release, release)
-        }
+        if (!isClaude(spec.argv[0] ?? '')) return target.spawn(spec)
+        const handle = target.spawn(prepare(spec))
+        const release = gate.watch(() => { handle.terminate() })
+        void handle.done.then(release, release)
         return handle
       }
     },

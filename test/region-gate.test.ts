@@ -1,20 +1,15 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Query } from '@anthropic-ai/claude-agent-sdk'
 import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
-import { claudeProxy, ClaudeRegionBlockedError, RegionGate, withRegionWatch, type HelperQuery, type RegionGateOptions } from '../src/region-gate.ts'
+import { ClaudeRegionBlockedError, RegionGate, withRegionWatch, type HelperQuery, type RegionGateOptions } from '../src/region-gate.ts'
 import { closeTraceServers, proxyServer, traceServer } from './region-trace.ts'
 
 const releases: (() => void)[] = []
-const roots: string[] = []
 
 afterEach(async () => {
   for (const release of releases.splice(0)) release()
   vi.restoreAllMocks()
   await closeTraceServers()
-  await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true })))
 })
 
 async function setup(options: Partial<RegionGateOptions> = {}, listen: { ipv4?: boolean; ipv6?: boolean } = {}) {
@@ -150,6 +145,18 @@ describe('through a proxy', () => {
     expect(proxy.targets).toHaveLength(1)
   })
 
+  it('asks through a proxy that itself speaks TLS, under the name of the proxy', async () => {
+    const trace = await traceServer({ ipv6: false })
+    const proxy = await proxyServer(trace.port, 'someone:right', true)
+    for (const host of ['localhost', '127.0.0.1']) {
+      const gate = new RegionGate({ enabled: () => true, proxy: () => `https://someone:right@${proxy.address.replace('127.0.0.1', host)}`, endpoint: trace.endpoint, retryMs: 5 })
+      await gate.ensure()
+    }
+    expect(proxy.targets).toHaveLength(2)
+    // An address has no server name to send.
+    expect(proxy.serverNames).toEqual(['localhost', undefined])
+  })
+
   it('puts the address of the proxy in no error and no log', async () => {
     const logs = (['log', 'info', 'warn', 'error', 'debug'] as const).map(level => vi.spyOn(console, level))
     const trace = await traceServer({ ipv6: false })
@@ -174,62 +181,6 @@ describe('through a proxy', () => {
   })
 })
 
-describe('the proxy Claude Code uses', () => {
-  async function settings(env: Record<string, unknown> | undefined): Promise<string> {
-    const root = await mkdtemp(join(tmpdir(), 'dsh-claude-region-'))
-    roots.push(root)
-    const file = join(root, 'settings.json')
-    if (env !== undefined) await writeFile(file, JSON.stringify({ env }))
-    return file
-  }
-
-  it('takes https_proxy, HTTPS_PROXY, http_proxy, HTTP_PROXY in that order, and skips an empty one', async () => {
-    const settingsFile = await settings(undefined)
-    const env = { https_proxy: 'http://a', HTTPS_PROXY: 'http://b', http_proxy: 'http://c', HTTP_PROXY: 'http://d' }
-    expect(claudeProxy({ settingsFile, env })).toBe('http://a')
-    expect(claudeProxy({ settingsFile, env: { ...env, https_proxy: '' } })).toBe('http://b')
-    expect(claudeProxy({ settingsFile, env: { http_proxy: 'http://c', HTTP_PROXY: 'http://d' } })).toBe('http://c')
-    expect(claudeProxy({ settingsFile, env: { HTTP_PROXY: 'http://d' } })).toBe('http://d')
-    expect(claudeProxy({ settingsFile, env: {} })).toBeUndefined()
-  })
-
-  it('takes the settings file before the environment, and the environment before the system proxy', async () => {
-    const settingsFile = await settings({ HTTPS_PROXY: 'http://settings', NOT_A_STRING: 1 })
-    const systemProxy = { HTTPS_PROXY: 'http://system', HTTP_PROXY: 'http://system' }
-    expect(claudeProxy({ settingsFile, env: { HTTPS_PROXY: 'http://host' }, systemProxy })).toBe('http://settings')
-    expect(claudeProxy({ settingsFile, env: {}, systemProxy })).toBe('http://settings')
-    const none = await settings({})
-    expect(claudeProxy({ settingsFile: none, env: { https_proxy: 'http://host' }, systemProxy })).toBe('http://host')
-    expect(claudeProxy({ settingsFile: none, env: {}, systemProxy })).toBe('http://system')
-    // A Host with a proxy of its own keeps children off the system proxy.
-    expect(claudeProxy({ settingsFile: none, env: { ALL_PROXY: 'socks5://x' }, systemProxy })).toBeUndefined()
-  })
-
-  // What Claude Code 2.1.357 did with both places set.
-  it('replaces the environment by the settings file name by name, not as a whole', async () => {
-    expect(claudeProxy({ settingsFile: await settings({ HTTPS_PROXY: 'http://settings' }), env: { https_proxy: 'http://host' } })).toBe('http://host')
-    expect(claudeProxy({ settingsFile: await settings({ HTTP_PROXY: 'http://settings' }), env: { HTTPS_PROXY: 'http://host' } })).toBe('http://host')
-    expect(claudeProxy({ settingsFile: await settings({ HTTPS_PROXY: '' }), env: { HTTPS_PROXY: 'http://host' } })).toBeUndefined()
-    expect(claudeProxy({ settingsFile: await settings({ NO_PROXY: 'a.test' }), env: { HTTPS_PROXY: 'http://host', NO_PROXY: 'api.anthropic.com' } })).toBe('http://host')
-  })
-
-  it('goes out directly when one of the two spellings of NO_PROXY says so', async () => {
-    const settingsFile = await settings(undefined)
-    expect(claudeProxy({ settingsFile, env: { HTTPS_PROXY: 'http://p', no_proxy: 'a.test', NO_PROXY: 'api.anthropic.com' } })).toBeUndefined()
-    expect(claudeProxy({ settingsFile, env: { HTTPS_PROXY: 'http://p', no_proxy: 'api.anthropic.com', NO_PROXY: 'a.test' } })).toBeUndefined()
-  })
-
-  it.each(['*', 'api.anthropic.com', 'localhost,.anthropic.com', 'api.anthropic.com:443', 'a.test API.ANTHROPIC.COM'])('goes out directly when NO_PROXY is %s', async noProxy => {
-    const settingsFile = await settings(undefined)
-    expect(claudeProxy({ settingsFile, env: { HTTPS_PROXY: 'http://p', NO_PROXY: noProxy } })).toBeUndefined()
-  })
-
-  it.each(['', 'localhost,127.0.0.1', 'anthropic.com', '*.anthropic.com', 'a.test,*', 'anthropic.com.example', '.example.com', 'console.anthropic.com'])('keeps the proxy when NO_PROXY is "%s"', async noProxy => {
-    const settingsFile = await settings(undefined)
-    expect(claudeProxy({ settingsFile, env: { HTTPS_PROXY: 'http://p', NO_PROXY: noProxy } })).toBe('http://p')
-  })
-})
-
 describe('the kept answer', () => {
   it('lets two starts at once make one check, and holds "supported" for its time', async () => {
     let now = 1_000
@@ -242,6 +193,21 @@ describe('the kept answer', () => {
     now += 1
     await gate.ensure()
     expect(trace.asked).toHaveLength(4)
+  })
+
+  it('holds for the proxy it came through, and for no other', async () => {
+    const trace = await traceServer({ ipv6: false })
+    const first = await proxyServer(trace.port)
+    const second = await proxyServer(trace.port)
+    let proxy: string = first.address
+    const gate = new RegionGate({ enabled: () => true, proxy: () => proxy, endpoint: trace.endpoint, retryMs: 5 })
+    await gate.ensure()
+    trace.answer = () => 'CN'
+    await gate.ensure()
+    expect(first.targets).toHaveLength(1)
+    proxy = second.address
+    expect((await blocked(gate)).verdict).toEqual({ kind: 'unsupported', region: 'CN' })
+    expect(second.targets).toHaveLength(1)
   })
 
   it('keeps no other answer', async () => {
@@ -274,6 +240,18 @@ describe('while a Claude process runs', () => {
     trace.answer = () => 'CN'
     const { stop } = running(gate)
     await vi.waitFor(() => { expect(stop).toHaveBeenCalledOnce() })
+  })
+
+  it('asks through the proxy that a process started with, also after the settings changed', async () => {
+    const trace = await traceServer({ ipv6: false })
+    const first = await proxyServer(trace.port)
+    const second = await proxyServer(trace.port)
+    let proxy: string = first.address
+    const gate = new RegionGate({ enabled: () => true, proxy: () => proxy, endpoint: trace.endpoint, recheckMs: 10 })
+    running(gate)
+    proxy = second.address
+    await vi.waitFor(() => { expect(second.targets.length).toBeGreaterThanOrEqual(2) })
+    expect(first.targets.length).toBeGreaterThanOrEqual(2)
   })
 
   it('ends nothing while the answer is unknown', async () => {
@@ -327,9 +305,10 @@ describe('while a Claude process runs', () => {
         return handle
       },
     } as unknown as SubprocessRuntime
-    const watched = withRegionWatch(runtime, gate, executable => executable === '/bin/claude')
+    const watched = withRegionWatch(runtime, gate, executable => executable === '/bin/claude', spec => ({ ...spec, argv: [...spec.argv, 'prepared'] }))
     watched.spawn({ argv: ['/usr/bin/git', 'status'] } as never)
     watched.spawn({ argv: ['/bin/claude', '-p'] } as never)
+    expect(handles.map(handle => handle.argv)).toEqual([['/usr/bin/git', 'status'], ['/bin/claude', '-p', 'prepared']])
     trace.answer = () => 'CN'
     await vi.waitFor(() => { expect(handles[1]!.terminate).toHaveBeenCalledOnce() })
     expect(handles[0]!.terminate).not.toHaveBeenCalled()

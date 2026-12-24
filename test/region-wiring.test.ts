@@ -48,8 +48,10 @@ describe('the starts of Claude', () => {
     }
   })
 
-  it('send an SDK helper through the proxy that the check asks through', () => {
-    expect(index).toContain('withSystemProxyEnv(params.options, systemProxy)')
+  it('go out through the proxy that the check asks through', () => {
+    expect(index).toContain('proxy: () => claudeProxy(proxyVariables())')
+    expect(index).toContain('missingProxyVariables(env, proxyVariables())')
+    expect(index).toContain('missingProxyVariables({ ...process.env, ...spec.env }, proxyVariables())')
     expect(index.match(/\bclaudeQuery\(/gu)).toHaveLength(1)
   })
 

@@ -3,6 +3,7 @@
 import { createServer as createHttpServer, type Server } from 'node:http'
 import { createServer as createHttpsServer } from 'node:https'
 import { connect, type AddressInfo, type LookupFunction, type Socket } from 'node:net'
+import type { TLSSocket } from 'node:tls'
 import type { TraceEndpoint } from '../src/region-gate.ts'
 
 // Self-signed, made for this file alone, for the name `trace.test`.
@@ -78,10 +79,16 @@ export async function traceServer(options: { readonly ipv4?: boolean; readonly i
   return Object.assign(state, { port, endpoint })
 }
 
-/** An HTTP proxy that opens every tunnel to the trace server at `port`. */
-export async function proxyServer(port: number, credentials?: string) {
-  const state = { targets: [] as string[] }
-  const server = createHttpServer()
+/** An HTTP proxy that opens every tunnel to the trace server at `port`. With
+ *  `secure`, it is reached over TLS. */
+export async function proxyServer(port: number, credentials?: string, secure = false) {
+  const state = {
+    targets: [] as string[],
+    /** The name that each TLS client asked for. */
+    serverNames: [] as (string | undefined)[],
+  }
+  const server = secure ? createHttpsServer({ key: KEY, cert: CERT }) : createHttpServer()
+  server.on('secureConnection', (socket: TLSSocket) => { state.serverNames.push(typeof socket.servername === 'string' ? socket.servername : undefined) })
   server.on('connect', (request, client: Socket) => {
     client.on('error', () => {})
     state.targets.push(request.url ?? '')

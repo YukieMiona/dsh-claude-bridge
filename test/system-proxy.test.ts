@@ -1,6 +1,6 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { SubprocessRuntime, SubprocessSpawnSpec } from '@deepseek-ai/dsh-subprocess'
-import { hasProxyEnv, parseWindowsInternetSettings, withSystemProxy, withSystemProxyEnv } from '../src/system-proxy.ts'
+import { hasProxyEnv, parseWindowsInternetSettings, withSystemProxy } from '../src/system-proxy.ts'
 
 const REG = [
   '',
@@ -71,27 +71,5 @@ describe('withSystemProxy', () => {
     wrapped.spawn(spec())
     expect(specs[0]!.env).toEqual({ HTTPS_PROXY: 'http://own:1' })
     expect(specs[1]!.env).toBeUndefined()
-  })
-})
-
-describe('withSystemProxyEnv', () => {
-  const proxy = parseWindowsInternetSettings(REG)
-
-  beforeEach(() => { for (const name of ['HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'https_proxy', 'http_proxy', 'all_proxy']) vi.stubEnv(name, '') })
-  afterEach(() => { vi.unstubAllEnvs() })
-
-  it('adds the system proxy to the environment that the SDK would pass on', () => {
-    vi.stubEnv('FROM_HOST', 'kept')
-    expect(withSystemProxyEnv({}, proxy).env).toMatchObject({ FROM_HOST: 'kept', HTTPS_PROXY: 'http://127.0.0.1:7890' })
-    expect(withSystemProxyEnv({ env: { FOO: '1' } }, proxy).env).toEqual({ ...proxy, FOO: '1' })
-  })
-
-  it('changes nothing without a system proxy, or beside one that is set already', () => {
-    const options = { env: { HTTPS_PROXY: 'http://own:1' } }
-    expect(withSystemProxyEnv(options, proxy)).toBe(options)
-    expect(withSystemProxyEnv(options, undefined)).toBe(options)
-    vi.stubEnv('HTTPS_PROXY', 'http://host:2')
-    const bare = {}
-    expect(withSystemProxyEnv(bare, proxy)).toBe(bare)
   })
 })
