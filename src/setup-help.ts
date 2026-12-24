@@ -29,6 +29,27 @@ export function claudePathHelp(path: string): HelpText {
   }
 }
 
+/** A region by its name and code; a code that is no region (`T1`) stands alone. */
+function regionName(language: string, code: string): string {
+  const name = /^[A-Z]{2}$/u.test(code) ? new Intl.DisplayNames([language], { type: 'region' }).of(code) : undefined
+  return name === undefined || name === code ? code : `${name} (${code})`
+}
+
+/** @param stopped - a running Claude was ended; else none was started. */
+export function regionUnsupportedHelp(region: string, stopped: boolean): HelpText {
+  return {
+    zh: `${stopped ? '已停止 Claude' : '没有启动 Claude'}：网络请求从 ${regionName('zh-CN', region)} 发出，Anthropic 不支持这个地区。请检查代理或 VPN，然后再发一次消息。`,
+    en: `Claude was ${stopped ? 'stopped' : 'not started'}: network requests leave from ${regionName('en', region)}, a region that Anthropic does not support. Check the proxy or VPN, then send your message again.`,
+  }
+}
+
+export function regionUnknownHelp(): HelpText {
+  return {
+    zh: '没有启动 Claude：查不到网络请求从哪个地区发出。请检查网络或代理，然后再发一次消息。开关在「设置 → Claude Link → 地区检查」。',
+    en: 'Claude was not started: the region that network requests leave from could not be found out. Check the network or the proxy, then send your message again. The switch is in Settings → Claude Link → Region check.',
+  }
+}
+
 /** `auth login` signs in at once. A plain start asks for a sign-in only the first
  *  time: after the sign-in expired, it shows its normal prompt.
  *  @param command - what starts Claude Code in a terminal of this computer. */
