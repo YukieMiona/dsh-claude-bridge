@@ -2756,12 +2756,13 @@ export class ClaudeSupervisor {
     const ended = entries.map(entry => this.#disposeEntry(entry, PLUGIN_UNLOADED))
     // Beside the wait for the processes, not after it: a closed query ends its
     // pump at once, and both waits have to fit in what DSH allows.
-    const written = withTimeout(this.#writeRest(entries), SIDECAR_DRAIN_TIMEOUT_MS, 'Claude sidecar drain')
+    const cancelled = [...pendingAdmissions, ...pendingMetadata]
+    const written = withTimeout(this.#writeRest(entries, cancelled), SIDECAR_DRAIN_TIMEOUT_MS, 'Claude sidecar drain')
       .catch((error: unknown) => {
         this.#logger?.warn(`dsh-claude: rows can be missing after this unload: ${error instanceof Error ? error.message : String(error)}`)
       })
       .then(() => this.#sidecar.close())
-    await Promise.allSettled([...pendingAdmissions, ...pendingMetadata, ...ended, written])
+    await Promise.allSettled([...cancelled, ...ended, written])
   }
 
   /** Put on disk what ended entries still have to write.
@@ -2770,11 +2771,13 @@ export class ClaudeSupervisor {
    *  message it had, and a changed task board can wait up to a second. A
    *  reload starts the next supervisor in this process at once, and its first
    *  write failed while one of these was under way; a Host that exits would
-   *  lose them. */
-  async #writeRest(entries: readonly SupervisorEntry[]): Promise<void> {
+   *  lose them. The cancelled requests come last: one that takes long must not
+   *  keep the rows of the others waiting. */
+  async #writeRest(entries: readonly SupervisorEntry[], cancelled: readonly Promise<unknown>[]): Promise<void> {
     await Promise.allSettled(entries.map(entry => entry.pump))
     await Promise.allSettled(entries.map(entry => entry.workflowReading))
     await Promise.all(entries.filter(entry => entry.taskSnapshotTimer !== undefined).map(entry => this.#flushTasksSnapshot(entry)))
+    await Promise.allSettled(cancelled)
     await this.#sidecar.drain()
   }
 

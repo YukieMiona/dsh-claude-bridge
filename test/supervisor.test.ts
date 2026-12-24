@@ -2465,6 +2465,33 @@ describe('Claude supervisor', () => {
     expect(runtime.snapshots()).toHaveLength(0)
   })
 
+  it('writes the rows of a turn that the unload cancels before its prompt is sent', async () => {
+    const transport = factory()
+    const root = join(tmpdir(), `dsh-claude-cancelled-rows-${randomUUID()}`)
+    sidecarRoots.push(root)
+    let release = (): void => {}
+    let reached = (): void => {}
+    const held = new Promise<void>(resolve => { release = resolve })
+    const started = new Promise<void>(resolve => { reached = resolve })
+    class HeldSidecar extends ClaudeSidecarRepository {
+      override async writePromptSuggestion(...input: Parameters<ClaudeSidecarRepository['writePromptSuggestion']>) {
+        reached()
+        await held
+        return super.writePromptSuggestion(...input)
+      }
+    }
+    const runtime = supervisor(transport.create, 4, 60_000, new HeldSidecar({ root }))
+    const outcome = runtime.runTurn({ agent: fakeAgent().agent, prompt: 'cancelled' }).catch((error: unknown) => String(error))
+    await started
+    const disposing = runtime.dispose()
+    await new Promise(resolve => setTimeout(resolve, 50))
+    release()
+    await disposing
+    expect(await outcome).toContain('supervisor is disposed')
+    const { activities } = await new ClaudeSidecarRepository({ root }).read('dsh-session-1')
+    expect(activities.map(row => row.title)).toContain('Claude Code turn started')
+  })
+
   it('cancels metadata still importing sidecar state when its session is disposed', async () => {
     const transport = factory()
     const root = join(tmpdir(), `dsh-claude-deferred-metadata-${randomUUID()}`)
