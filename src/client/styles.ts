@@ -2309,6 +2309,8 @@ export const askAnswer: CSSProperties = {
   wordBreak: 'break-word',
 }
 
+export const sideQuestionAnswer: CSSProperties = { ...askAnswer, padding: 0 }
+
 export const askButton: CSSProperties = {
   minHeight: 32,
   padding: '6px 12px',

@@ -35,7 +35,7 @@ export function ClaudeSideQuestion({ sessionId, t, sideQuestions }: ClaudeSideQu
         )}
         <button type="button" style={styles.compactCardClose} aria-label={t('askClose')} onClick={() => { sideQuestions.close(sessionId) }}>×</button>
       </header>
-      <div role="status" style={styles.askAnswer}>
+      <div role="status" style={styles.sideQuestionAnswer}>
         {error !== undefined ? <p role="alert" style={styles.askError}>{error}</p>
           : answer === undefined ? <span style={styles.askStatus}>{t('askThinking')}</span>
             : <ClaudeMarkdown text={answer} labels={labels} streaming={false} />}

@@ -2829,15 +2829,31 @@ describe('Claude supervisor', () => {
 
     it('gives a question that a turn overtook to the process of that turn', async () => {
       const transport = factory()
-      const runtime = supervisor(transport.create)
+      let ready: () => void = () => undefined
+      const started = new Promise<void>(resolve => { ready = resolve })
+      const runtime = supervisor(args => {
+        const query = transport.create(args)
+        if (transport.queries.length === 1) {
+          const initialization = transport.queries[0]!.initializationResult.getMockImplementation()!
+          transport.queries[0]!.initializationResult.mockImplementation(async () => { await started; return initialization() })
+        }
+        return query
+      })
+      // Another session holds the admission while its Claude starts.
+      const holding = runtime.supportedCommands(fakeAgent('other', '/workspace/other').agent)
+      await vi.waitFor(() => expect(transport.queries).toHaveLength(1))
       const { agent } = fakeAgent('one')
       const answer = runtime.sideQuestion(agent, 'opus', undefined, 'which port?', never())
-      const output = await runtime.runTurn({ agent, prompt: 'work', model: 'opus' })
+      await new Promise(resolve => setTimeout(resolve, 5))
+      const turn = runtime.runTurn({ agent, prompt: 'work', model: 'opus' })
+      ready()
+      await holding
       expect(await answer).toBe('re: which port?')
-      transport.queries.at(-1)!.push(init('one-claude-session'))
-      transport.queries.at(-1)!.push(result('one', 'one-claude-session'))
-      await collect(output)
-      expect(transport.queries).toHaveLength(1)
+      expect(transport.queries).toHaveLength(2)
+      expect(transport.queries[1]!.askSideQuestion).toHaveBeenCalledOnce()
+      transport.queries[1]!.push(init('one-claude-session'))
+      transport.queries[1]!.push(result('one', 'one-claude-session'))
+      await collect(await turn)
       await runtime.dispose()
     })
 
