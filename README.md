@@ -129,7 +129,7 @@ The check asks `www.cloudflare.com` which region your requests leave from, throu
 Limits:
 
 - It looks at the network only. It cannot tell where you are or who employs you.
-- Up to 60 seconds pass between two checks.
+- Up to 60 seconds pass between two checks. After a check without an answer, the next one comes after 10 seconds.
 - If `ANTHROPIC_BASE_URL` names a gateway, the check does not know which way the gateway goes out.
 - It does not cover Claude Code that runs outside this plugin. While DSH restarts, a running Claude is not checked.
 - It cannot ask through a SOCKS proxy, so Claude does not start.

@@ -296,6 +296,20 @@ describe('while a Claude process runs', () => {
     await vi.waitFor(() => { expect(stop).toHaveBeenCalledOnce() })
   })
 
+  it('asks again soon after a question that got no answer', async () => {
+    const { trace, gate } = await setup({ recheckMs: 60_000, unknownRecheckMs: 10 })
+    trace.answer = () => ({ status: 503, body: '' })
+    const { stop } = running(gate)
+    await vi.waitFor(() => { expect(trace.asked.length).toBeGreaterThan(6) })
+    expect(stop).not.toHaveBeenCalled()
+    trace.answer = () => 'US'
+    await gate.ensure()
+    await pause(40)
+    const asked = trace.asked.length
+    await pause(60)
+    expect(trace.asked).toHaveLength(asked)
+  })
+
   it('ends nothing while the answer is unknown', async () => {
     const { trace, gate } = await setup({ recheckMs: 10 })
     trace.answer = () => ({ status: 503, body: '' })

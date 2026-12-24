@@ -30,6 +30,9 @@ export type BlockedVerdict = { readonly kind: 'unsupported'; readonly region: st
 export const REGION_KEPT_MS = 60_000
 /** How often the region is asked again while a Claude process runs. */
 export const REGION_RECHECK_MS = 60_000
+/** The same after a question that got no answer: the network just changed, or
+ *  the check had a short fault, and the region is not known until the next one. */
+export const REGION_UNKNOWN_RECHECK_MS = 10_000
 export const REGION_TIMEOUT_MS = 5_000
 /** A start that got no answer asks once more after this. */
 export const REGION_RETRY_MS = 1_000
@@ -177,6 +180,7 @@ export interface RegionGateOptions {
   readonly now?: () => number
   readonly keptMs?: number
   readonly recheckMs?: number
+  readonly unknownRecheckMs?: number
   readonly timeoutMs?: number
   readonly retryMs?: number
 }
@@ -249,7 +253,7 @@ export class RegionGate {
       proxy = value
       this.#running.set(own, proxy)
       this.#schedule()
-      if (this.#options.enabled() && (this.#kept === undefined || this.#kept.proxy !== proxy)) void this.#ask(proxy)
+      if (this.#options.enabled() && (this.#kept === undefined || this.#kept.proxy !== proxy)) this.#askForRunning(proxy)
     }
     through(begin)
     return {
@@ -316,7 +320,16 @@ export class RegionGate {
 
   /** A process can keep the proxy it started with after the settings changed. */
   #askAll(): void {
-    for (const proxy of new Set([...this.#running.values(), this.#options.proxy()])) void this.#ask(proxy)
+    for (const proxy of new Set([...this.#running.values(), this.#options.proxy()])) this.#askForRunning(proxy)
+  }
+
+  /** Without an answer, the next question comes soon. */
+  #askForRunning(proxy: string | undefined): void {
+    void this.#ask(proxy).then(({ kind }) => {
+      if (kind !== 'unknown' || this.#timer === undefined) return
+      clearTimeout(this.#timer)
+      this.#askAgainIn(Math.min(this.#options.unknownRecheckMs ?? REGION_UNKNOWN_RECHECK_MS, this.#options.recheckMs ?? REGION_RECHECK_MS))
+    })
   }
 
   async #request(proxy: string | undefined): Promise<Verdict> {
