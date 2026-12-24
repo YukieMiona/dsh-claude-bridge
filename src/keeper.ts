@@ -8,6 +8,7 @@
  * Ported from dsh-oh-my-claude 1.7.2 `src/keeper.ts` (MIT, lcestou), with
  * only the acknowledging protocol. One JSON message per line:
  *   client to keeper: { t: 'hello' } | { t: 'in', line, probe? } | { t: 'ack', n } | { t: 'kill', atOnce? }
+ *                   | { t: 'proxy', proxy }
  *   optional timing reply: { t: 'forwarded', probe, atMs } on the requesting socket only
  *   keeper to client: { t: 'hello', pid, claudePid, buffered, dropped, proxy? }
  *                   | { t: 'out', line, n } | { t: 'err', line } | { t: 'exit', code, signal }
@@ -39,10 +40,6 @@ export interface KeeperSpec {
   readonly cwd: string
   readonly env: Readonly<Record<string, string>>
   readonly sessionId: string
-  /** The proxy Claude starts with, null for none, for the region check of a
-   *  later Host (region-gate.ts). It can hold a password: like `env` it is on
-   *  the disk only until the keeper starts, and then goes out in the hello. */
-  readonly proxy?: string | null
   /** End Claude after this long with nobody attached and no output. Absent: never. */
   readonly orphanMs?: number
   /** Socket path; absent means `<dir>/keeper.sock`. */
@@ -130,6 +127,10 @@ export function runKeeper(dir: string): void {
   /** stderr and exit messages waiting while nobody is attached. */
   const buffer: string[] = []
   let lastOut = 0
+  /** The proxy Claude started with, null for none, as the Host that started it
+   *  says, for the region check of a later Host (region-gate.ts). It can hold a
+   *  password, so it stays in memory and goes out in the hello only. */
+  let proxy: string | null | undefined
   let dropped = 0
   let orphanTimer: ReturnType<typeof setTimeout> | undefined
   const attached = (): boolean => client !== undefined && !client.destroyed
@@ -243,7 +244,7 @@ export function runKeeper(dir: string): void {
       }
       if (!isRecord(message)) return
       if (message.t === 'hello') {
-        sock.write(`${JSON.stringify({ t: 'hello', pid: process.pid, claudePid: child.pid, buffered: unacked.size + buffer.length, dropped, ...(spec.proxy === undefined ? {} : { proxy: spec.proxy }) })}\n`)
+        sock.write(`${JSON.stringify({ t: 'hello', pid: process.pid, claudePid: child.pid, buffered: unacked.size + buffer.length, dropped, ...(proxy === undefined ? {} : { proxy }) })}\n`)
         if (dropped > 0) sock.write(`${JSON.stringify({ t: 'err', line: `keeper: ${String(dropped)} output lines dropped while detached` })}\n`)
         for (const line of unacked.values()) sock.write(line)
         for (const line of buffer) sock.write(line)
@@ -262,6 +263,8 @@ export function runKeeper(dir: string): void {
             sock.write(`${JSON.stringify({ t: 'forwarded', probe: message.probe, atMs })}\n`)
           }
         }
+      } else if (message.t === 'proxy' && (typeof message.proxy === 'string' || message.proxy === null)) {
+        proxy = message.proxy
       } else if (message.t === 'kill') {
         log('kill')
         if (exit === undefined) {

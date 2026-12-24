@@ -189,6 +189,8 @@ export type HelperStart = (params: Parameters<HelperQuery>[0], running: (end: ()
 
 /** One Claude process under the check. */
 export interface RegionWatch {
+  /** The proxy of the settings when the watch began. It can hold a password. */
+  readonly proxy: string | undefined
   /** For a process taken back after a restart: the proxy it started with. */
   startedWith(proxy: string | undefined): void
   /** Call when the process has ended. */
@@ -210,11 +212,6 @@ export class RegionGate {
 
   constructor(options: RegionGateOptions) {
     this.#options = options
-  }
-
-  /** The proxy that a Claude started now uses. It can hold a password. */
-  proxy(): string | undefined {
-    return this.#options.proxy()
   }
 
   /** Returns when Claude may start or take a turn.
@@ -246,15 +243,17 @@ export class RegionGate {
    *  taken back after a restart) is asked about at once. */
   watch(stop: (error: ClaudeRegionBlockedError) => void): RegionWatch {
     const own = (error: ClaudeRegionBlockedError): void => { stop(error) }
-    let proxy: string | undefined
+    const begin = this.#options.proxy()
+    let proxy = begin
     const through = (value: string | undefined): void => {
       proxy = value
       this.#running.set(own, proxy)
       this.#schedule()
       if (this.#options.enabled() && (this.#kept === undefined || this.#kept.proxy !== proxy)) void this.#ask(proxy)
     }
-    through(this.#options.proxy())
+    through(begin)
     return {
+      proxy: begin,
       startedWith: value => { if (this.#running.has(own)) through(value) },
       release: () => {
         this.#running.delete(own)

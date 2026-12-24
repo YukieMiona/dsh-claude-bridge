@@ -992,7 +992,7 @@ export class ClaudeSupervisor {
    *  Claude (the earlier Host sent them; the kept Claude works on them). */
   readonly #legacyKept = new Map<string, number>()
   readonly #runtime: Pick<SubprocessRuntime, 'spawn' | 'resolveExecutable'>
-  readonly #regionGate: Pick<RegionGate, 'ensure' | 'proxy' | 'watch'> | undefined
+  readonly #regionGate: Pick<RegionGate, 'ensure' | 'watch'> | undefined
   readonly #approval: Pick<ApprovalService, 'request'>
   readonly #userQuestions: Pick<UserQuestionService, 'ask'>
   /** Lets the plan panel answer a plan's approval with revisions. */
@@ -1041,7 +1041,7 @@ export class ClaudeSupervisor {
     runtime: Pick<SubprocessRuntime, 'spawn' | 'resolveExecutable'>
     /** Asked before a turn sends anything; ends the processes on an
      *  unsupported region (region-gate.ts). */
-    regionGate?: Pick<RegionGate, 'ensure' | 'proxy' | 'watch'>
+    regionGate?: Pick<RegionGate, 'ensure' | 'watch'>
     approval: Pick<ApprovalService, 'request'>
     userQuestions: Pick<UserQuestionService, 'ask'>
     config: ClaudeSupervisorConfig
@@ -3066,7 +3066,7 @@ export class ClaudeSupervisor {
       abortController: lifetime,
       spawnClaudeCodeProcess: createManagedClaudeSpawner(this.#runtime, executablePath, process => {
         entry.process = process
-      }, undefined, extraEnv, keeperLaunch === undefined ? undefined : { ...keeperLaunch, sessionId: entry.sessionId, ...(this.#regionGate === undefined ? {} : { proxy: this.#regionGate.proxy() ?? null }) }),
+      }, undefined, extraEnv, keeperLaunch === undefined ? undefined : { ...keeperLaunch, sessionId: entry.sessionId }),
       ...(binding === undefined || startFresh ? {} : {
         resume: binding.claudeSessionId,
         ...(forkAt === undefined ? {} : { resumeSessionAt: forkAt }),
@@ -3093,8 +3093,9 @@ export class ClaudeSupervisor {
     const regionWatch = this.#regionGate?.watch(error => { this.#stopForRegion(entry, error) })
     if (regionWatch !== undefined) {
       entry.regionWatch = regionWatch
-      if (attachKeeper !== undefined && entry.process instanceof KeeperClaudeProcess) {
-        void entry.process.startProxy().then(proxy => { if (proxy !== undefined) regionWatch.startedWith(proxy ?? undefined) })
+      if (entry.process instanceof KeeperClaudeProcess) {
+        if (attachKeeper === undefined) entry.process.rememberProxy(regionWatch.proxy ?? null)
+        else void entry.process.startProxy().then(proxy => { if (proxy !== undefined) regionWatch.startedWith(proxy ?? undefined) })
       }
     }
     entry.pump = this.#runDetached(() => this.#pump(entry))

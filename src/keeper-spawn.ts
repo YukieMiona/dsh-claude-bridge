@@ -537,8 +537,12 @@ export class KeeperClaudeProcess extends EventEmitter implements ClaudeProcess {
     }
   }
 
-  /** The proxy Claude started with (KeeperHello), or undefined when no keeper
-   *  answers. */
+  /** Leave the proxy Claude started with, null for none, for a later Host. */
+  rememberProxy(proxy: string | null): void {
+    void this.#connection.then(connection => { connection.rememberProxy(proxy) }, () => {})
+  }
+
+  /** What an earlier Host left with {@link rememberProxy}, or undefined. */
   startProxy(): Promise<string | null | undefined> {
     return this.#connection.then(connection => connection.hello.proxy, () => undefined)
   }
