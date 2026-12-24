@@ -18,51 +18,62 @@ function isPageMessage(message: UserMessage): boolean {
   return message.source.kind === 'user' && 'rpcId' in message.source
 }
 
-/** The messages of a person that the last stop of DSH took out of the queue.
+/** The queues of an agent, in the order in which a turn takes them: input for
+ *  the next step (steered messages), then the prompts that wait for a turn. */
+const QUEUES = ['next-step', 'next-turn'] as const
+type Queue = typeof QUEUES[number]
+
+/** The messages of a person that the last stop of DSH took out of the queues.
  *
- *  A stop cancels each agent with `disposed`, which clears its queue and then
+ *  A stop cancels each agent with `disposed`, which clears its queues and then
  *  aborts the turn (dsh-agent-loop `cancel`). The clear writes one `canceled`
- *  splice of `next-turn`, always the last one of that turn, and the turn then
- *  ends as `aborted` by `disposed`. A delete by a person writes the same
- *  splice. Three things tell it apart:
- *  - a delete that leaves other messages is not the last splice, because the
- *    clear after it writes one more;
- *  - a delete that empties the queue has a delete record (`mountWaitingMessages`);
+ *  splice for each queue that holds messages, always the last one of that
+ *  queue and turn, and the turn then ends as `aborted` by `disposed`. A delete
+ *  by a person writes the same splice, and so does the steering bridge when it
+ *  takes a message to Claude. Three things tell them apart:
+ *  - a removal that leaves other messages is not the last one, because a turn
+ *    or the clear takes these after it;
+ *  - a removal that empties the queue has a record (`mountWaitingMessages`);
  *  - without that record, a splice further than `HOST_STOP_LIMIT_MS` from the
  *    end of the turn is not of the stop.
  *
  *  A message that the log queues again later is not lost any more. A turn
  *  after the stop, or a fork of the session, leaves nothing to give back. */
 export function messagesLostAtStop(events: readonly SessionEvent[]): UserMessage[] {
-  const queue: UserMessage[] = []
-  let removal: { readonly seq: number; readonly time: number; readonly messages: UserMessage[] } | undefined
+  const queues: Record<Queue, UserMessage[]> = { 'next-step': [], 'next-turn': [] }
+  const removals = new Map<Queue, { readonly seq: number; readonly time: number; readonly messages: UserMessage[] }>()
   let lost: UserMessage[] = []
   for (const event of events) {
     // Plugin records are outside the Host's event map.
     if ((event.type as string) === QUEUE_DELETE_RECORD_TYPE) {
-      if ((event.data as { splice?: unknown }).splice === removal?.seq) removal = undefined
+      const { splice } = event.data as { splice?: unknown }
+      for (const [target, { seq }] of removals) if (seq === splice) removals.delete(target)
       continue
     }
     switch (event.type) {
       case 'agent/inbox/spliced': {
         const { target, start, removedCount = 0, inserted, outcome } = event.data
         const queuedAgain = new Set(inserted.map(message => message.id))
-        lost = lost.filter(message => !queuedAgain.has(message.id))
-        if (removal !== undefined) removal = { ...removal, messages: removal.messages.filter(message => !queuedAgain.has(message.id)) }
-        if (target !== 'next-turn') break
-        const removed = queue.splice(start, removedCount, ...inserted)
-        if (outcome === 'canceled' && inserted.length === 0) removal = { seq: event.seq, time: event.time, messages: removed }
+        const stillOut = (messages: UserMessage[]): UserMessage[] => messages.filter(message => !queuedAgain.has(message.id))
+        lost = stillOut(lost)
+        for (const [queue, removal] of removals) removals.set(queue, { ...removal, messages: stillOut(removal.messages) })
+        const removed = queues[target].splice(start, removedCount, ...inserted)
+        if (outcome === 'canceled' && inserted.length === 0) removals.set(target, { seq: event.seq, time: event.time, messages: removed })
+        else if (removedCount > 0) removals.delete(target)
         break
       }
       case 'turn/start':
-        removal = undefined
+        removals.clear()
         lost = []
         break
       case 'turn/end': {
         const { reason } = event.data
         const stopped = reason.kind === 'aborted' && reason.reason.kind === 'disposed'
-        lost = stopped && removal !== undefined && event.time - removal.time <= HOST_STOP_LIMIT_MS ? removal.messages : []
-        removal = undefined
+        lost = QUEUES.flatMap(queue => {
+          const removal = removals.get(queue)
+          return stopped && removal !== undefined && event.time - removal.time <= HOST_STOP_LIMIT_MS ? removal.messages : []
+        })
+        removals.clear()
         break
       }
       case 'session/end-seed':
@@ -138,18 +149,20 @@ export function mountWaitingMessages(ctx: Context, host: WaitingMessagesHost): (
     })
   })
 
-  // A delete that empties the queue of a running turn looks like the clear of
-  // a stop in the log, so a record says which one it was.
+  // A removal that empties a queue of a running turn looks like the clear of a
+  // stop in the log, so a record says which one it was: a delete by the person,
+  // or a steered message on its way to Claude.
   const stopSpliced = ctx.on('session/event', (session, event) => {
     if (event.type !== 'agent/inbox/spliced') return
     const { target, outcome, inserted } = event.data
-    if (target !== 'next-turn' || outcome !== 'canceled' || inserted.length > 0 || host.hostStopping()) return
+    if (outcome !== 'canceled' || inserted.length > 0 || host.hostStopping()) return
     // The session refuses an append while it publishes another one.
     queueMicrotask(() => {
       const agent = ctx.agents.get(session.id)
       if (agent === undefined || agent.status !== 'running') return
       guarded(agent, 'a deleted message can come back after a restart', () => {
-        if (agent.inbox.nextTurn.length > 0 || !host.ownsSession(agent)) return
+        const left = target === 'next-turn' ? agent.inbox.nextTurn : agent.inbox.nextStep
+        if (left.length > 0 || !host.ownsSession(agent)) return
         host.recordWriter(session)?.(QUEUE_DELETE_RECORD_TYPE, { splice: event.seq })
       })
     })

@@ -126,15 +126,42 @@ describe('a message that waits when DSH stops', () => {
     expect(new HostProcess(first.log).open().waiting).toEqual([])
   })
 
-  it('does not come back when the person steered it into the turn before the stop', () => {
-    const first = working({ records: false })
+  it('does not come back when the person steered it into the turn before the stop', async () => {
+    const first = working()
     const beta = pageMessage('beta')
     first.agent.followup(beta)
     first.delete(beta)
     first.agent.inbox.append('next-step', beta)
     first.agent.inbox.remove(beta.id)
+    await settle()
     first.stop()
     expect(new HostProcess(first.log).open().waiting).toEqual([])
+  })
+
+  it('comes back when it was steered and Claude did not take it, before the messages that waited for a turn', async () => {
+    const first = working()
+    const beta = pageMessage('beta')
+    first.agent.followup(pageMessage('gamma'))
+    // The steering bridge takes it out, cannot deliver it, and puts it back.
+    first.agent.inbox.append('next-step', beta)
+    first.agent.inbox.remove(beta.id)
+    await settle()
+    first.agent.inbox.append('next-step', beta)
+    first.stop()
+    expect(new HostProcess(first.log).open().agent.inbox.nextTurn.map(textOf)).toEqual(['beta', 'gamma'])
+  })
+
+  it('does not come back when Claude took it while another steered one waited, which the next step then took', () => {
+    const [alpha, beta] = [pageMessage('alpha'), pageMessage('beta')]
+    const events = [
+      ['turn/start', { turn: 1 }],
+      ['agent/inbox/spliced', { target: 'next-step', start: 0, inserted: [alpha] }],
+      ['agent/inbox/spliced', { target: 'next-step', start: 1, inserted: [beta] }],
+      ['agent/inbox/spliced', { target: 'next-step', start: 0, removedCount: 1, inserted: [], outcome: 'canceled' }],
+      ['agent/inbox/spliced', { target: 'next-step', start: 0, removedCount: 1, inserted: [] }],
+      ['turn/end', { turn: 1, reason: { kind: 'aborted', reason: { kind: 'disposed' } } }],
+    ]
+    expect(messagesLostAtStop(events.map(([type, data], seq) => ({ type, data, seq, time: 1_000 + seq }) as unknown as SessionEvent))).toEqual([])
   })
 
   it('does not come back when a later turn ran or the session is a fork', () => {

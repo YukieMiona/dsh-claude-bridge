@@ -142,8 +142,8 @@ export const CALL_RECORD_TYPE = 'plugin:dsh-claude/call'
  *  Not a model message: DSH derives model history from surface messages only,
  *  so neither Claude nor a title or Timeline request reads it. */
 export const RECAP_RECORD_TYPE = 'plugin:dsh-claude/recap'
-/** The plugin record that says a person took the last waiting message out of
- *  the queue ({ splice }: the seq of that inbox event). See waiting-messages.ts. */
+/** The plugin record that says the last waiting message left a queue while DSH
+ *  went on ({ splice }: the seq of that inbox event). See waiting-messages.ts. */
 export const QUEUE_DELETE_RECORD_TYPE = 'plugin:dsh-claude/queue-delete'
 
 export type ClaudeRenderMode = 'plugin' | 'native'
