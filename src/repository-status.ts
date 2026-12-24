@@ -1,5 +1,5 @@
-import { lstat, readFile, stat } from 'node:fs/promises'
-import { isAbsolute, join, resolve, sep } from 'node:path'
+import { lstat, readFile, realpath, stat } from 'node:fs/promises'
+import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import type { SubprocessHandle, SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import { diffFuncnameArgs } from './diff-funcname.ts'
 import { toolPathEnv } from './spawn.ts'
@@ -449,11 +449,17 @@ async function originRefStamp(commonDir: string, branch: string): Promise<string
   ])).join('|')
 }
 
-/** `.git` is made once per checkout. Its own times change with each command, so
- *  only its identity and its birth count. */
-async function madeStamp(root: string): Promise<string> {
-  const entry = await stat(join(root, '.git'), { bigint: true }).catch(() => undefined)
-  return entry === undefined ? 'absent' : `${entry.ino}:${entry.birthtimeNs}`
+/** Changes whenever Git can find another checkout around `cwd`: it takes the
+ *  nearest folder with a `.git`. That entry is made once per checkout, and its
+ *  own times change with each command, so only its identity and birth count. */
+async function placeStamp(cwd: string): Promise<string> {
+  const folders = [await realpath(cwd).catch(() => cwd)]
+  for (let at = folders[0]!; dirname(at) !== at;) folders.push(at = dirname(at))
+  const made = await Promise.all(folders.map(async folder => {
+    const entry = await stat(join(folder, '.git'), { bigint: true }).catch(() => undefined)
+    return entry === undefined ? 'absent' : `${entry.ino}:${entry.birthtimeNs}`
+  }))
+  return [folders[0], ...made].join('|')
 }
 
 /** Where Git keeps one checkout. */
@@ -528,7 +534,7 @@ export class RepositoryStatusService {
   readonly #diffs = new Map<string, { expiresAt: number; root: string; key: string; value: RepositoryDiffStatus }>()
   /** Answers of Git that hold while the files in `key` do, by checkout and question. */
   readonly #facts = new Map<string, Map<string, { expiresAt: number; key: string; value: unknown }>>()
-  readonly #places = new Map<string, { expiresAt: number; made: string; value: CheckoutPlace }>()
+  readonly #places = new Map<string, { expiresAt: number; key: string; value: CheckoutPlace }>()
   #gitExecutable?: Promise<string>
   #ghExecutable?: Promise<string | undefined>
   readonly #roots = new Map<string, Promise<string | undefined>>()
@@ -693,8 +699,10 @@ export class RepositoryStatusService {
   /** Where Git keeps the checkout around `cwd`; undefined outside any. */
   async #place(cwd: string, git: string): Promise<CheckoutPlace | undefined> {
     const known = this.#places.get(cwd)
-    if (known !== undefined && known.expiresAt > Date.now() && known.made === await madeStamp(known.value.root)) return known.value
+    const key = await placeStamp(cwd)
+    if (known !== undefined && known.key === key && known.expiresAt > Date.now()) return known.value
     this.#places.delete(cwd)
+    const expiresAt = Date.now() + GIT_FACT_MS
     const paths = await answer(this.#runtime, git, [
       'rev-parse', '--path-format=absolute', '--show-toplevel', '--absolute-git-dir', '--git-common-dir',
     ], cwd, GIT_TIMEOUT_MS)
@@ -702,7 +710,7 @@ export class RepositoryStatusService {
     const [root = '', gitDir = '', commonDir = ''] = paths.stdout.split(/\r?\n/u).map(bounded)
     if (root.length === 0 || gitDir.length === 0 || commonDir.length === 0) throw new Error('git named no folder')
     const value = { root, gitDir, commonDir }
-    this.#places.set(cwd, { expiresAt: Date.now() + GIT_FACT_MS, made: await madeStamp(root), value })
+    this.#places.set(cwd, { expiresAt, key, value })
     return value
   }
 

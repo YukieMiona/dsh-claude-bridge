@@ -241,6 +241,18 @@ describe('answers of Git that are kept between sweeps', () => {
     expect(await service.inspect(path)).toEqual(await new RepositoryStatusService(repo.runtime, 0).inspect(path))
   })
 
+  it('are given up when a nearer repository appears', async () => {
+    const repo = await world(['one'])
+    const root = String(repo.checkouts.get('one'))
+    const inner = join(root, 'outer', 'inner')
+    await mkdir(inner, { recursive: true })
+    expect(await repo.service.inspect(inner)).toMatchObject({ status: 'ready', branch: 'one' })
+    for (const [folder, branch] of [[join(root, 'outer'), 'outer'], [inner, 'inner']] as const) {
+      repo.git(folder, 'init', '-q', '-b', branch)
+      expect(await repo.service.inspect(inner)).toMatchObject({ status: 'ready', branch })
+    }
+  })
+
   it.each([['with an open pull request', true], ['without a pull request', false]] as const)('are given up when they change, %s', async (_name, open) => {
     const repo = await world(['one'])
     const path = String(repo.checkouts.get('one'))
