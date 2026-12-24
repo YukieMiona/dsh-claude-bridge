@@ -4,7 +4,8 @@ import { access } from 'node:fs/promises'
 import { constants } from 'node:fs'
 import { delimiter, isAbsolute, join } from 'node:path'
 import { spawnSync } from 'node:child_process'
-import { CLAUDE_MISSING_HELP, CLAUDE_SIGN_IN_HELP, installedClaudePaths, parseClaudeVersion, preferNativeWindowsBinary, type HelpText } from './claude-setup.ts'
+import { installedClaudePaths, parseClaudeVersion, preferNativeWindowsBinary } from './claude-setup.ts'
+import { CLAUDE_MISSING_HELP, CLAUDE_SIGN_IN_HELP, type HelpText } from './setup-help.ts'
 
 // A person runs this command in a terminal, outside the Host. No
 // `@deepseek-ai` package resolves there: import one only inside the command

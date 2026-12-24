@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { installedClaudePaths, signInHelp } from '../src/claude-setup.ts'
+import { installedClaudePaths } from '../src/claude-setup.ts'
+import { signInHelp } from '../src/setup-help.ts'
 
 describe('where Claude Code installs itself', () => {
   it.each([

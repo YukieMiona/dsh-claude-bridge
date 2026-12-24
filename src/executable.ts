@@ -1,7 +1,8 @@
 import { isAbsolute, win32 } from 'node:path'
 import type { SubprocessHandle, SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
-import { CLAUDE_MISSING_HELP, claudePathHelp, helpLine, installedClaudePaths, parseClaudeVersion, preferNativeWindowsBinary } from './claude-setup.ts'
+import { installedClaudePaths, parseClaudeVersion, preferNativeWindowsBinary } from './claude-setup.ts'
 import { redactText } from './events.ts'
+import { CLAUDE_MISSING_HELP, claudePathHelp, helpLine } from './setup-help.ts'
 import { toolPathEnv } from './spawn.ts'
 
 const MAX_PROBE_STDOUT = 64 * 1024

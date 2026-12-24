@@ -1,3 +1,5 @@
+import { CLAUDE_MISSING_HELP, claudePathHelp } from '../setup-help.ts'
+
 export const zh = {
   nav: 'Claude Bridge',
   title: 'Claude Bridge',
@@ -91,6 +93,8 @@ export const zh = {
   checkFailed: '失败',
   checkNotRun: '未运行',
   checkMissing: '未找到',
+  claudeMissingHelp: CLAUDE_MISSING_HELP.zh,
+  claudePathHelp: claudePathHelp('{path}').zh,
   configReadOnly: '插件配置当前只读。',
   toolsSummary: '已开 {on} 个，共 {total} 个',
   toolsManage: '管理',
@@ -722,6 +726,8 @@ export const en = {
   checkFailed: 'Failed',
   checkNotRun: 'Not run',
   checkMissing: 'Not found',
+  claudeMissingHelp: CLAUDE_MISSING_HELP.en,
+  claudePathHelp: claudePathHelp('{path}').en,
   configReadOnly: 'Plugin configuration is read-only here.',
   toolsSummary: '{on} of {total} on',
   toolsManage: 'Manage',
