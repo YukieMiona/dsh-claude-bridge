@@ -113,7 +113,7 @@ Claude Link can send a notice to your phone when Claude finishes a turn, or wait
 
 For the ntfy app, use `https://ntfy.sh/<topic>?tpl=1&t={{.title}}&m={{.message}}`. This address form is not tested with ntfy itself. Anyone who knows the topic name can read it, so choose a long random name. A Home Assistant webhook address also works.
 
-A notice holds the session title, one fixed line, the tool name for a permission, and the address of your DSH page. DSH often makes the title from your first message. A new message or an answer during the wait drops the notice. A restart of DSH also drops it.
+A notice holds one fixed line, the tool name for a permission, and the address of your DSH page. It holds the session title only if you turn on **Include the session title**. DSH can use your first message as the title. A new message or an answer during the wait drops the notice. A restart of DSH also drops it.
 
 ## More
 

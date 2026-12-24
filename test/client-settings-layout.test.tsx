@@ -67,9 +67,9 @@ vi.mock('../src/client/jira-api.ts', () => ({
 }))
 
 vi.mock('../src/client/phone-notice-api.ts', () => ({
-  loadPhoneNotice: vi.fn(async () => ({ configured: false, delayMs: 60_000 })),
-  savePhoneNotice: vi.fn(async () => ({ configured: true, host: 'ntfy.example', delayMs: 60_000 })),
-  setPhoneNoticeDelay: vi.fn(),
+  loadPhoneNotice: vi.fn(async () => ({ configured: false, delayMs: 60_000, withTitle: false })),
+  savePhoneNotice: vi.fn(async () => ({ configured: true, host: 'ntfy.example', delayMs: 60_000, withTitle: false })),
+  setPhoneNotice: vi.fn(),
   deletePhoneNotice: vi.fn(),
   testPhoneNotice: vi.fn(async () => ({ ok: false, detail: 'HTTP 404' })),
 }))

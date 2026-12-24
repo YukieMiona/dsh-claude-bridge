@@ -96,6 +96,7 @@ export interface PhoneNoticeStatus {
   readonly configured: boolean
   readonly host?: string
   readonly delayMs: PhoneNoticeDelay
+  readonly withTitle: boolean
 }
 
 /** What the receiver answered to a test notice: `HTTP 404`, `timeout`, an error code. */

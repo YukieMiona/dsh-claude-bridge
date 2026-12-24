@@ -52,7 +52,7 @@ afterEach(async () => {
 })
 
 const config = (extra: Partial<PhoneNoticeConfig> = {}): PhoneNoticeConfig =>
-  ({ url: `${base}/${SECRET}`, origin: ORIGIN, language: 'en', delayMs: 0, ...extra })
+  ({ url: `${base}/${SECRET}`, origin: ORIGIN, language: 'en', delayMs: 0, withTitle: true, ...extra })
 
 function session(id: string, origin?: string) {
   return {
@@ -120,6 +120,16 @@ describe('phone notices', () => {
     expect(bySession['claude-ask']).toEqual({ ...common, session: 'claude-ask', event: 'question', message: 'Claude is waiting for your answer.' })
     expect(received[0]!.headers.click).toBe(ORIGIN)
     for (const item of received) for (const text of PRIVATE) expect(item.body).not.toContain(text)
+  })
+
+  it('leaves the session title out until the person asks for it', async () => {
+    const store = new PhoneNoticeStore(join(dir, 'n.json'))
+    const { withTitle: _absent, ...saved } = config()
+    await writeFile(join(dir, 'n.json'), JSON.stringify(saved))
+    const { end } = host(store)
+    end(session('claude-done'), 'completed')
+    await arrived(1)
+    expect(bodies()[0]).toMatchObject({ event: 'finished', title: 'Claude' })
   })
 
   it('calls a plan review a question and writes Chinese for a Chinese page', async () => {
@@ -282,19 +292,21 @@ describe('phone notice routes', () => {
     const file = join(dir, 'sub', 'phone-notices.json')
     const store = new PhoneNoticeStore(file)
     const { call, logged } = routes(store)
-    expect((await call('GET')).value).toEqual({ configured: false, delayMs: 60_000 })
+    expect((await call('GET')).value).toEqual({ configured: false, delayMs: 60_000, withTitle: false })
     const saved = await call('POST', { url: `${base}/${SECRET}`, origin: `${ORIGIN}/page?x=1`, language: 'zh' })
-    expect(saved.value).toEqual({ configured: true, host: '127.0.0.1', delayMs: 60_000 })
+    expect(saved.value).toEqual({ configured: true, host: '127.0.0.1', delayMs: 60_000, withTitle: false })
     expect((await stat(file)).mode & 0o777).toBe(0o600)
     expect(JSON.parse(await readFile(file, 'utf8'))).toMatchObject({ origin: ORIGIN, language: 'zh' })
     const patched = await call('PATCH', { delayMs: 30_000 })
     expect(patched.value).toMatchObject({ delayMs: 30_000 })
+    expect((await call('PATCH', { withTitle: true })).value).toMatchObject({ delayMs: 30_000, withTitle: true })
+    expect((await call('PATCH', { withTitle: 'yes' })).status).toBe(400)
     answer = res => { res.writeHead(404).end() }
     const tested = await call('POST', undefined, CLAUDE_PHONE_NOTICE_TEST_PATH)
     expect(tested.value).toEqual({ ok: false, detail: 'HTTP 404' })
     expect(bodies()[0]).toMatchObject({ event: 'test', url: ORIGIN })
     for (const reply of [saved, patched, tested, await call('GET')]) expect(reply.text).not.toContain(SECRET)
-    expect((await call('DELETE')).value).toEqual({ configured: false, delayMs: 60_000 })
+    expect((await call('DELETE')).value).toEqual({ configured: false, delayMs: 60_000, withTitle: false })
     await expect(store.read()).resolves.toBeUndefined()
     expect(logged.join()).not.toContain(SECRET)
   })

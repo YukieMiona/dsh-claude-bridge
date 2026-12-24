@@ -8,8 +8,9 @@
  * `src/notify-store.ts` (MIT, lcestou), without Web Push.
  *
  * The address is a secret. It stays in its own file and appears in no log, no
- * error text and no route answer. A notice carries the session title and one
- * fixed line: no prompt, answer, command, path or tool output.
+ * error text and no route answer. A notice carries one fixed line: no prompt,
+ * answer, command, path or tool output. The session title goes with it only
+ * when the person asks for it: DSH can use the first message as the title.
  */
 import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
@@ -37,6 +38,7 @@ export interface PhoneNoticeConfig {
   readonly origin: string
   readonly language: PhoneNoticeLanguage
   readonly delayMs: PhoneNoticeDelay
+  readonly withTitle: boolean
 }
 
 type NoticeEvent = SessionNoticeEvent | 'test'
@@ -102,6 +104,7 @@ function parseConfig(text: string): PhoneNoticeConfig | undefined {
     origin,
     language: saved.language === 'zh' ? 'zh' : 'en',
     delayMs: phoneNoticeDelay(saved.delayMs) ?? PHONE_NOTICE_DEFAULT_DELAY,
+    withTitle: saved.withTitle === true,
   }
 }
 
@@ -163,7 +166,7 @@ export async function sendPhoneNotice(
   timeoutMs = PHONE_NOTICE_TIMEOUT_MS,
 ): Promise<PhoneNoticeResult> {
   try {
-    const title = Array.from(notice.title()?.trim() || 'Claude').slice(0, TITLE_MAX).join('')
+    const title = Array.from((config.withTitle ? notice.title()?.trim() : undefined) || 'Claude').slice(0, TITLE_MAX).join('')
     const response = await fetch(config.url, {
       method: 'POST',
       // ntfy opens `Click` on a tap; other receivers ignore it.

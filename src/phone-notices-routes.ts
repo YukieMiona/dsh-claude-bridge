@@ -18,8 +18,8 @@ type Reply = { status: number; value: unknown }
 /** What the page may know: the host of the address, never the address. */
 function statusOf(config: PhoneNoticeConfig | undefined): PhoneNoticeStatus {
   return config === undefined
-    ? { configured: false, delayMs: PHONE_NOTICE_DEFAULT_DELAY }
-    : { configured: true, host: new URL(config.url).hostname, delayMs: config.delayMs }
+    ? { configured: false, delayMs: PHONE_NOTICE_DEFAULT_DELAY, withTitle: false }
+    : { configured: true, host: new URL(config.url).hostname, delayMs: config.delayMs, withTitle: config.withTitle }
 }
 
 const refused = (error: string): Reply => ({ status: 400, value: { error } })
@@ -46,7 +46,8 @@ function guarded(handler: (io: PluginRouteIo) => Promise<Reply>): (io: PluginRou
 }
 
 /** `GET` reads the state, `POST {url, origin, language}` saves the webhook,
- *  `PATCH {delayMs}` sets the wait, `DELETE` turns notices off. `POST
+ *  `PATCH {delayMs}` or `PATCH {withTitle}` changes one choice, `DELETE`
+ *  turns notices off. `POST
  *  <path>/test` sends one notice at once and answers what the receiver said. */
 export function registerClaudePhoneNoticeRoutes(ctx: Context, store: PhoneNoticeStore): void {
   registerPluginRoute(ctx, {
@@ -67,8 +68,11 @@ export function registerClaudePhoneNoticeRoutes(ctx: Context, store: PhoneNotice
       let next: PhoneNoticeConfig
       if (io.method === 'PATCH') {
         const delayMs = phoneNoticeDelay(input.delayMs)
-        if (delayMs === undefined || saved === undefined) return refused('invalid-request')
-        next = { ...saved, delayMs }
+        const { withTitle } = input
+        if (saved === undefined) return refused('invalid-request')
+        if (typeof withTitle === 'boolean') next = { ...saved, withTitle }
+        else if (delayMs !== undefined) next = { ...saved, delayMs }
+        else return refused('invalid-request')
       } else {
         const address = webhookUrl(input.url)
         if ('error' in address) return refused(address.error)
@@ -79,6 +83,7 @@ export function registerClaudePhoneNoticeRoutes(ctx: Context, store: PhoneNotice
           origin,
           language: input.language === 'zh' ? 'zh' : 'en',
           delayMs: saved?.delayMs ?? PHONE_NOTICE_DEFAULT_DELAY,
+          withTitle: saved?.withTitle ?? false,
         }
       }
       await store.write(next)

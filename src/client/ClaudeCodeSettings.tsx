@@ -1,7 +1,7 @@
 import { Fragment, useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { Button, Checkbox, IconChevronRightOutlineRegular, Input, Modal, RiskConfirmation } from '@deepseek-ai/dsh-client-ui-primitives'
 import { CLAUDE_DOCTOR_PATH, CLAUDE_GLOBAL_SETTINGS_PATH, CLAUDE_UPDATE_CHECK_PATH, CLAUDE_UPDATE_PATH, CLAUDE_USAGE_PATH, DEFAULT_BRIDGED_DSH_TOOLS, DEFAULT_CLAUDE_PROSE_MODE, PHONE_NOTICE_DEFAULT_DELAY, PHONE_NOTICE_DELAYS, RESTART_FIELDS, isClaudeProseMode, type ClaudeProseMode, type PhoneNoticeDelay, type PhoneNoticeResult, type PhoneNoticeStatus } from '../constants.ts'
-import { deletePhoneNotice, loadPhoneNotice, savePhoneNotice, setPhoneNoticeDelay, testPhoneNotice } from './phone-notice-api.ts'
+import { deletePhoneNotice, loadPhoneNotice, savePhoneNotice, setPhoneNotice, testPhoneNotice } from './phone-notice-api.ts'
 import type { PlanUsageReport, PlanUsageWindow } from '../plan-usage.ts'
 import { applyClaudeMarkdownTheme } from './markdown-theme.ts'
 import { applyLinkedRepositoriesMode, linkedRepositoriesModeOf } from './linked-repositories-mode.ts'
@@ -849,6 +849,12 @@ function PhoneNoticeGroup({ t }: { t: ClaudeCodeSettingsInjected['t'] }) {
         </>}
       />
       <CleanRow
+        rowKey="phone:title"
+        title={t('phoneWithTitle')}
+        disabled={!configured}
+        control={<CleanSwitch checked={status?.withTitle === true} label={t('phoneWithTitle')} disabled={busy || !configured} onChange={on => { void run(async () => { setStatus(await setPhoneNotice({ withTitle: on })) }) }} />}
+      />
+      <CleanRow
         rowKey="phone:delay"
         controlKind="segmented"
         title={t('phoneDelay')}
@@ -858,7 +864,7 @@ function PhoneNoticeGroup({ t }: { t: ClaudeCodeSettingsInjected['t'] }) {
           options={PHONE_NOTICE_DELAYS.map(delay => ({ value: String(delay), label: t(PHONE_DELAY_LABELS[delay]) }))}
           label={t('phoneDelay')}
           disabled={busy || !configured}
-          onChange={next => { void run(async () => { setStatus(await setPhoneNoticeDelay(Number(next) as PhoneNoticeDelay)) }) }}
+          onChange={next => { void run(async () => { setStatus(await setPhoneNotice({ delayMs: Number(next) as PhoneNoticeDelay })) }) }}
         />}
       />
       {result === undefined ? null : result.ok

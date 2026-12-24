@@ -15,8 +15,8 @@ export function savePhoneNotice(url: string, language: string): Promise<PhoneNot
   })
 }
 
-export function setPhoneNoticeDelay(delayMs: PhoneNoticeDelay): Promise<PhoneNoticeStatus> {
-  return pluginWrite<PhoneNoticeStatus>(CLAUDE_PHONE_NOTICE_PATH, 'fast', undefined, { method: 'PATCH', json: { delayMs } })
+export function setPhoneNotice(choice: { delayMs: PhoneNoticeDelay } | { withTitle: boolean }): Promise<PhoneNoticeStatus> {
+  return pluginWrite<PhoneNoticeStatus>(CLAUDE_PHONE_NOTICE_PATH, 'fast', undefined, { method: 'PATCH', json: choice })
 }
 
 export function deletePhoneNotice(): Promise<PhoneNoticeStatus> {
