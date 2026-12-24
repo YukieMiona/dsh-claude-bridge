@@ -14,13 +14,11 @@ The **Plugin updates** row in the settings of the plugin works only for an insta
 
 In DSH, open **Plugins**, select **Claude Bridge**, and click **Uninstall**. The Claude transcripts, the plugin data in `$DSH_HOME/plugins/dsh-claude`, and the Git worktrees that the plugin made stay on the disk.
 
-Plugin 0.1.57 and earlier also copied a preset to `$DSH_HOME/.agent-presets/claude`. Host 0.1.7 and later do not read it. To delete the copy, run this command before you remove the plugin:
+Plugin 0.1.57 and earlier also copied a preset to `$DSH_HOME/.agent-presets/claude`. Host 0.1.7 and later do not read it, so you can delete that folder. For a DSH that you start with a command, this line deletes it, but keeps a preset that you changed. Run it before you remove the plugin:
 
 ```sh
 dsh plugin --profile web exec dsh-claude remove-preset
 ```
-
-The command does not delete a preset that you changed.
 
 ## Start DSH without the desktop app
 
