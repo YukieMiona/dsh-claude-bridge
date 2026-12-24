@@ -17,6 +17,9 @@ export interface KeeperHello {
   /** Lines the keeper sends again on this attach. */
   readonly buffered: number
   readonly dropped: number
+  /** The proxy Claude started with, null for none. Undefined from a keeper of
+   *  an earlier version. It can hold a password. */
+  readonly proxy?: string | null
 }
 
 export interface KeeperConnection {
@@ -98,6 +101,7 @@ export function attachKeeper(sockPath: string, timeoutMs: number, dir?: string):
           claudePid: typeof message.claudePid === 'number' ? message.claudePid : undefined,
           buffered: Number(message.buffered ?? 0),
           dropped: Number(message.dropped ?? 0),
+          ...(typeof message.proxy === 'string' || message.proxy === null ? { proxy: message.proxy } : {}),
         })
         resolve(connection)
       })

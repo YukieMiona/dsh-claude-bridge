@@ -189,8 +189,8 @@ export type HelperStart = (params: Parameters<HelperQuery>[0], running: (end: ()
 
 /** One Claude process under the check. */
 export interface RegionWatch {
-  /** The proxy the process started with. It can hold a password. */
-  readonly proxy: string | undefined
+  /** For a process taken back after a restart: the proxy it started with. */
+  startedWith(proxy: string | undefined): void
   /** Call when the process has ended. */
   release(): void
   /** Whether the proxy changed since the process started. Claude Code then
@@ -210,6 +210,11 @@ export class RegionGate {
 
   constructor(options: RegionGateOptions) {
     this.#options = options
+  }
+
+  /** The proxy that a Claude started now uses. It can hold a password. */
+  proxy(): string | undefined {
+    return this.#options.proxy()
   }
 
   /** Returns when Claude may start or take a turn.
@@ -238,16 +243,19 @@ export class RegionGate {
   /** A Claude process runs until its watch is released. While one does, the region is asked again and again, and `stop` ends the process on
    *  an unsupported answer. No answer ends nothing: a short fault of the check
    *  must not end a turn. A process that no start asked about (a kept Claude
-   *  taken back after a restart) is asked about at once.
-   *  @param start - for such a process, the proxy it started with. */
-  watch(stop: (error: ClaudeRegionBlockedError) => void, start: { readonly proxy: string | undefined } = { proxy: this.#options.proxy() }): RegionWatch {
+   *  taken back after a restart) is asked about at once. */
+  watch(stop: (error: ClaudeRegionBlockedError) => void): RegionWatch {
     const own = (error: ClaudeRegionBlockedError): void => { stop(error) }
-    const { proxy } = start
-    this.#running.set(own, proxy)
-    this.#schedule()
-    if (this.#options.enabled() && (this.#kept === undefined || this.#kept.proxy !== proxy)) void this.#ask(proxy)
+    let proxy: string | undefined
+    const through = (value: string | undefined): void => {
+      proxy = value
+      this.#running.set(own, proxy)
+      this.#schedule()
+      if (this.#options.enabled() && (this.#kept === undefined || this.#kept.proxy !== proxy)) void this.#ask(proxy)
+    }
+    through(this.#options.proxy())
     return {
-      proxy,
+      startedWith: value => { if (this.#running.has(own)) through(value) },
       release: () => {
         this.#running.delete(own)
         this.#schedule()

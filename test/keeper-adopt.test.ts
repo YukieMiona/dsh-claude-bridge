@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -288,11 +288,11 @@ describe('Claude across a Host restart', { timeout: 20_000 }, () => {
 
   it('keeps the proxy a kept Claude started with: checks it after the restart, and takes the next turn on a new process', async () => {
     const trace = await traceServer({ ipv6: false })
-    const proxies = [await proxyServer(trace.port), await proxyServer(trace.port)]
+    const proxies = [await proxyServer(trace.port, 'user:proxy-password'), await proxyServer(trace.port)]
     const gate = (proxy: string) => new RegionGate({ enabled: () => true, proxy: () => proxy, endpoint: trace.endpoint, retryMs: 5, recheckMs: 60_000 })
     const root = fixtureRoot()
     try {
-      const first = harness(root, false, { regionGate: gate(proxies[0]!.address) })
+      const first = harness(root, false, { regionGate: gate(`http://user:proxy-password@${proxies[0]!.address}`) })
       const read = drain(await first.supervisor.runTurn({ agent: first.agent, prompt: 'work on it', model: 'default' }))
       await until(() => first.queries[0]!.sent.length === 1)
       first.queries[0]!.push(init)
@@ -302,6 +302,9 @@ describe('Claude across a Host restart', { timeout: 20_000 }, () => {
       await until(() => readKeeperInfo(kept.dir) !== undefined)
       await first.supervisor.dispose()
       const asked = proxies[0]!.targets.length
+      const files = readdirSync(kept.dir).filter(name => name !== 'keeper.sock')
+      expect(files).toContain('adopt.json')
+      expect(files.filter(name => readFileSync(join(kept.dir, name), 'utf8').includes('proxy-password'))).toEqual([])
 
       const second = harness(root, false, { regionGate: gate(proxies[1]!.address) })
       await second.supervisor.adoptKeepers(async () => second.agent, join(root, 'keepers'))

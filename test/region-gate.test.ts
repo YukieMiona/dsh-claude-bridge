@@ -269,11 +269,17 @@ describe('while a Claude process runs', () => {
     await gate.ensure()
     trace.answer = () => 'CN'
     const stop = vi.fn()
-    const watch = gate.watch(stop, { proxy: before.address })
+    const watch = gate.watch(stop)
     releases.push(watch.release)
+    expect(watch.rerouted()).toBe(false)
+    watch.startedWith(before.address)
     expect(watch.rerouted()).toBe(true)
     await vi.waitFor(() => { expect(stop).toHaveBeenCalledOnce() })
     expect([before.targets.length, now.targets.length]).toEqual([1, 1])
+    // Its keeper can answer after the process has ended.
+    watch.startedWith(before.address)
+    await pause(30)
+    expect(before.targets).toHaveLength(1)
   })
 
   it('counts the first new question from the kept answer, not from the start of the process', async () => {

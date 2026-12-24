@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -13,6 +13,7 @@ import {
 } from '@deepseek-ai/dsh-subprocess'
 import { MORE_SECRET_NAMES } from './claude-setup.ts'
 import { attachRunningKeeper, KeeperClaudeProcess, startKeeper, type KeeperLaunch } from './keeper-spawn.ts'
+import type { KeeperSpec } from './keeper.ts'
 
 export const CLAUDE_PROCESS_GRACE_MS = 2_000
 export const CLAUDE_STDERR_TAIL_BYTES = 32 * 1024
@@ -164,18 +165,44 @@ export class ManagedClaudeProcess extends EventEmitter implements ClaudeProcess 
   }
 }
 
-/** Starts the process of an SDK query as the SDK does, and hands out the child,
- *  so that its owner can end it at once. */
-export function spawnQueryProcess(options: SpawnOptions, running: (child: ChildProcess) => void): SpawnedProcess {
+const QUERY_STDERR_CHARS = 2_000
+/** The end of stderr can come after the exit. */
+const QUERY_STDERR_WAIT_MS = 250
+
+export interface QueryProcess {
+  readonly process: SpawnedProcess
+  /** Ends it at once. An abort of the query leaves it 2 s. */
+  end(): void
+  /** What it wrote to stderr last. */
+  stderr(): Promise<string>
+}
+
+/** Starts the process of an SDK query as the SDK does, for an owner that must
+ *  be able to end it at once. */
+export function spawnQueryProcess(options: SpawnOptions): QueryProcess {
   const child = spawn(options.command, options.args, {
     cwd: options.cwd,
     env: options.env,
     signal: options.signal,
-    stdio: ['pipe', 'pipe', 'ignore'],
+    stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
   })
-  running(child)
-  return child
+  let tail = ''
+  child.stderr.setEncoding('utf8')
+  child.stderr.on('data', (text: string) => { tail = `${tail}${text}`.slice(-QUERY_STDERR_CHARS) })
+  child.stderr.on('error', () => {})
+  const closed = new Promise<void>(done => {
+    child.once('close', () => { done() })
+    child.once('error', () => { done() })
+  })
+  return {
+    process: child,
+    end: () => { child.kill('SIGKILL') },
+    stderr: async () => {
+      await Promise.race([closed, new Promise(done => { setTimeout(done, QUERY_STDERR_WAIT_MS) })])
+      return tail.trim()
+    },
+  }
 }
 
 export type SpawnObserver = (process: ClaudeProcess, options: SpawnOptions) => void
@@ -193,7 +220,7 @@ export function createManagedClaudeSpawner(
    *  Undefined: the Host's subprocess runtime owns it, as before. */
   /** `attach`: the directory of a keeper that already runs this session's
    *  Claude (after a Host restart); the SDK's arguments are then not used. */
-  keeper?: KeeperLaunch & { readonly sessionId: string; readonly attach?: string },
+  keeper?: KeeperLaunch & Pick<KeeperSpec, 'sessionId' | 'proxy'> & { readonly attach?: string },
 ): (options: SpawnOptions) => SpawnedProcess {
   return options => {
     if (options.command !== executablePath) {
@@ -202,7 +229,7 @@ export function createManagedClaudeSpawner(
     const cwd = options.cwd ?? process.cwd()
     const env = claudeEnv(options, probe, trustedEnv)
     if (keeper !== undefined) {
-      const spec = { command: executablePath, args: [...options.args], cwd, env: definedEnv(env), sessionId: keeper.sessionId }
+      const spec = { command: executablePath, args: [...options.args], cwd, env: definedEnv(env), sessionId: keeper.sessionId, ...(keeper.proxy === undefined ? {} : { proxy: keeper.proxy }) }
       const kept = new KeeperClaudeProcess(keeper.attach === undefined ? startKeeper(spec, keeper) : attachRunningKeeper(keeper.attach), options.signal)
       observe?.(kept, options)
       return kept

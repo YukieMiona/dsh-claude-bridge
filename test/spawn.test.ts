@@ -1,4 +1,3 @@
-import type { ChildProcess } from 'node:child_process'
 import { PassThrough } from 'node:stream'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { SpawnOptions } from '@anthropic-ai/claude-agent-sdk'
@@ -233,17 +232,24 @@ describe('managed spawner', () => {
 
 describe('the process of an SDK query', () => {
   it('talks over its pipes, and its owner can end it at once', async () => {
-    const children: ChildProcess[] = []
     const script = "process.on('SIGTERM', () => {}); process.stdin.on('data', text => process.stdout.write('got ' + text)); setInterval(() => {}, 1000)"
-    const started = spawnQueryProcess(
+    const { process: started, end } = spawnQueryProcess(
       { command: process.execPath, args: ['-e', script], cwd: process.cwd(), env: { PATH: process.env.PATH }, signal: new AbortController().signal },
-      child => { children.push(child) },
     )
     const answer = new Promise<string>(done => { started.stdout.once('data', (text: Buffer) => { done(text.toString()) }) })
     started.stdin.write('hello')
     expect(await answer).toBe('got hello')
     const exit = new Promise(done => { started.once('exit', (code, signal) => { done([code, signal]) }) })
-    children[0]!.kill('SIGKILL')
+    end()
     expect(await exit).toEqual([null, 'SIGKILL'])
+  })
+
+  it('keeps the end of what it wrote to stderr', async () => {
+    const script = "process.stderr.write('x'.repeat(5000) + ' the reason'); process.exitCode = 1"
+    const { process: started, stderr } = spawnQueryProcess(
+      { command: process.execPath, args: ['-e', script], cwd: process.cwd(), env: { PATH: process.env.PATH }, signal: new AbortController().signal },
+    )
+    await new Promise(done => { started.once('exit', done) })
+    expect(await stderr()).toMatch(/^x{1989} the reason$/u)
   })
 })

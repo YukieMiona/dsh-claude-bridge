@@ -145,10 +145,6 @@ export interface KeeperAdoptRecord {
   readonly sessionId: string
   readonly model: string
   readonly thinkingMode?: string
-  /** The proxy Claude started with, null for none, for the region check
-   *  (region-gate.ts). It can hold a password: this file is the user's alone,
-   *  and nothing logs it. Absent in a record of an earlier version. */
-  readonly proxy?: string | null
   /** A turn was running or a prompt was unanswered at the unload. */
   readonly midTurn: boolean
   /** Prompt ids whose result the reattached turn may close on. */
@@ -190,7 +186,6 @@ function isAdoptRecord(value: unknown): value is KeeperAdoptRecord {
   return typeof record.sessionId === 'string' && typeof record.model === 'string' && typeof record.midTurn === 'boolean'
     && Array.isArray(record.promptUuids) && record.promptUuids.every(uuid => typeof uuid === 'string')
     && (record.thinkingMode === undefined || typeof record.thinkingMode === 'string')
-    && (record.proxy === undefined || record.proxy === null || typeof record.proxy === 'string')
     && (record.claudeSessionId === undefined || typeof record.claudeSessionId === 'string')
     && (record.messageIds === undefined || strings(record.messageIds))
     && (record.pendingIds === undefined || (Array.isArray(record.pendingIds) && record.pendingIds.every(pending => (
@@ -540,6 +535,12 @@ export class KeeperClaudeProcess extends EventEmitter implements ClaudeProcess {
       if (signal.aborted) this.kill('SIGTERM')
       else signal.addEventListener('abort', () => { this.kill('SIGTERM') }, { once: true })
     }
+  }
+
+  /** The proxy Claude started with (KeeperHello), or undefined when no keeper
+   *  answers. */
+  startProxy(): Promise<string | null | undefined> {
+    return this.#connection.then(connection => connection.hello.proxy, () => undefined)
   }
 
   /** Called by the supervisor after it handled one SDK message. */

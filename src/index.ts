@@ -29,7 +29,7 @@ import { nativeStepsEnabled, registerProxyTools } from './native-steps.ts'
 import { claudeBridgeDiagnostics, registerClaudeDoctorRoutes, type ClaudeBridgeDiagnostic } from './doctor-routes.ts'
 import { registerClaudeProjectionRoute } from './projection-routes.ts'
 import { RepositoryStatusService, type RepositoryStatus } from './repository-status.ts'
-import type { ClaudeActivityEvent } from './events.ts'
+import { redactText, type ClaudeActivityEvent } from './events.ts'
 import { comparablePath, RepositorySetupService } from './repository-setup.ts'
 import { summarizeBranchSlug } from './branch-name.ts'
 import { summarizeSessionTitle } from './session-title.ts'
@@ -55,7 +55,7 @@ import { mountPhoneNotices, PhoneNotifier, PhoneNoticeStore } from './phone-noti
 import { registerClaudePhoneNoticeRoutes } from './phone-notices-routes.ts'
 import { awaySummaryOn, awaySummaryRoute, regionGuardOn } from './live-settings.ts'
 import { claudeProxy, claudeProxyVariables, missingProxyVariables } from './claude-proxy.ts'
-import { spawnQueryProcess } from './spawn.ts'
+import { spawnQueryProcess, type QueryProcess } from './spawn.ts'
 import { RegionGate, withRegionWatch, type HelperQuery, type HelperStart } from './region-gate.ts'
 import { registerClaudeBackgroundTaskRoute } from './background-task-routes.ts'
 import { registerClaudePermissionModeRoute } from './permission-mode-routes.ts'
@@ -325,20 +325,32 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     { ...spec, env: { ...spec.env, ...missingProxyVariables({ ...process.env, ...spec.env }, proxyVariables()) } }
   ))
   // The `env` of an SDK query replaces the Host's environment.
-  const startHelper: HelperStart = ({ prompt, options }, running) => {
-    const env = options.env ?? process.env
-    return claudeQuery({
-      prompt,
-      options: {
-        ...options,
-        env: { ...env, ...missingProxyVariables(env, proxyVariables()) },
-        ...(regionGuardOn() ? { spawnClaudeCodeProcess: spec => spawnQueryProcess(spec, child => { running(() => { child.kill('SIGKILL') }) }) } : {}),
-      },
-    })
-  }
   const claudeHelper = async <T>(run: (executablePath: string, query: HelperQuery) => Promise<T>): Promise<T> => {
     const path = await locateClaude()
-    return regionGate.helper(query => run(path, query), startHelper)
+    let last: QueryProcess | undefined
+    const start: HelperStart = ({ prompt, options }, running) => {
+      const env = options.env ?? process.env
+      return claudeQuery({
+        prompt,
+        options: {
+          ...options,
+          env: { ...env, ...missingProxyVariables(env, proxyVariables()) },
+          spawnClaudeCodeProcess: spec => {
+            last = spawnQueryProcess(spec)
+            running(last.end)
+            return last.process
+          },
+        },
+      })
+    }
+    try {
+      return await regionGate.helper(query => run(path, query), start)
+    } catch (error) {
+      // As the SDK does for a process that it started itself.
+      const stderr = last?.process.exitCode ? await last.stderr() : ''
+      if (stderr !== '' && error instanceof Error) error.message += `. stderr: ${redactText(stderr)}`
+      throw error
+    }
   }
   const supervisorConfig = {
     nativeToolRows: () => nativeToolRowsSupport,

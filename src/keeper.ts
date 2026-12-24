@@ -9,7 +9,7 @@
  * only the acknowledging protocol. One JSON message per line:
  *   client to keeper: { t: 'hello' } | { t: 'in', line, probe? } | { t: 'ack', n } | { t: 'kill', atOnce? }
  *   optional timing reply: { t: 'forwarded', probe, atMs } on the requesting socket only
- *   keeper to client: { t: 'hello', pid, claudePid, buffered, dropped }
+ *   keeper to client: { t: 'hello', pid, claudePid, buffered, dropped, proxy? }
  *                   | { t: 'out', line, n } | { t: 'err', line } | { t: 'exit', code, signal }
  * Each stdout line is numbered and kept until the client acknowledges its
  * number: a Host that is shutting down still reads output that no turn used,
@@ -39,6 +39,10 @@ export interface KeeperSpec {
   readonly cwd: string
   readonly env: Readonly<Record<string, string>>
   readonly sessionId: string
+  /** The proxy Claude starts with, null for none, for the region check of a
+   *  later Host (region-gate.ts). It can hold a password: like `env` it is on
+   *  the disk only until the keeper starts, and then goes out in the hello. */
+  readonly proxy?: string | null
   /** End Claude after this long with nobody attached and no output. Absent: never. */
   readonly orphanMs?: number
   /** Socket path; absent means `<dir>/keeper.sock`. */
@@ -239,7 +243,7 @@ export function runKeeper(dir: string): void {
       }
       if (!isRecord(message)) return
       if (message.t === 'hello') {
-        sock.write(`${JSON.stringify({ t: 'hello', pid: process.pid, claudePid: child.pid, buffered: unacked.size + buffer.length, dropped })}\n`)
+        sock.write(`${JSON.stringify({ t: 'hello', pid: process.pid, claudePid: child.pid, buffered: unacked.size + buffer.length, dropped, ...(spec.proxy === undefined ? {} : { proxy: spec.proxy }) })}\n`)
         if (dropped > 0) sock.write(`${JSON.stringify({ t: 'err', line: `keeper: ${String(dropped)} output lines dropped while detached` })}\n`)
         for (const line of unacked.values()) sock.write(line)
         for (const line of buffer) sock.write(line)
