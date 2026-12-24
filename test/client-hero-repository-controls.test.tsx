@@ -30,9 +30,20 @@ import {
 } from '../src/client/ClaudeHeroRepositoryControls.tsx'
 import { retainsClaudeHeroPortal } from '../src/client/hero-dom-bridge.ts'
 import type { JiraTicket } from '../src/client/jira-api.ts'
+import { PluginRequestError } from '../src/client/plugin-transport.ts'
+import { hasNoRepository } from '../src/client/repository-setup-api.ts'
 import { en, type ClaudeCodeSettingsKey } from '../src/client/locales.ts'
 
 describe('Claude hero repository capsule', () => {
+  it('has nothing to show for a plain folder or a computer without Git', () => {
+    const failure = (code?: string) => new PluginRequestError('http', 'text', code === undefined ? 500 : 409, code)
+    expect(hasNoRepository(failure('not-repository'))).toBe(true)
+    expect(hasNoRepository(failure('git-missing'))).toBe(true)
+    expect(hasNoRepository(failure('repository-unavailable'))).toBe(false)
+    expect(hasNoRepository(failure())).toBe(false)
+    expect(hasNoRepository(new Error('offline'))).toBe(false)
+  })
+
   it('uses DSH menu and custom checkbox semantics without native form controls', () => {
     const markup = renderToStaticMarkup(<ClaudeHeroRepositoryCapsule
       branches={['main', 'feature/payments']}

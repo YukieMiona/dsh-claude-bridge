@@ -55,6 +55,15 @@ describe('repository setup service', () => {
     ]))
   })
 
+  it('tells a computer without Git from a failure, and finds Git once it is installed', async () => {
+    const { root, leasePath, worktreeRoot } = await roots()
+    const fake = runtime([{ stdout: '', exitCode: 128 }])
+    fake.resolveExecutable.mockRejectedValueOnce(new Error('missing'))
+    const service = new RepositorySetupService(fake, { leasePath, worktreeRoot })
+    await expect(service.listBranches(root)).rejects.toMatchObject({ code: 'git-missing' })
+    await expect(service.listBranches(root)).rejects.toMatchObject({ code: 'not-repository' })
+  })
+
   it('lists sorted local branches with current and dirty state', async () => {
     const { root, leasePath, worktreeRoot } = await roots()
     const fake = runtime([
