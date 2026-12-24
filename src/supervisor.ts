@@ -1658,7 +1658,7 @@ export class ClaudeSupervisor {
     const now = Date.now()
     for (const cron of loop.crons.values()) if (cron.expiresAt > now) return
     const resetAt = active.rateLimitResetAt
-    const limited = resetAt !== undefined && resetAt > now && (!result.success || result.terminalReason === 'rate_limit')
+    const limited = resetAt !== undefined && resetAt > now && (!result.success || result.terminalReason === 'blocking_limit')
     const prompt = limited ? resumePrompt(loop) : undefined
     if (resetAt === undefined || prompt === undefined) {
       // A finished loop's command must not restart some later loop.

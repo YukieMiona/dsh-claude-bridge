@@ -808,14 +808,17 @@ describe('Claude Code /loop under the supervisor', () => {
     await h.supervisor.dispose()
   })
 
-  it('restarts a loop cut short by a usage limit once the reported quota resets', async () => {
+  it.each([
+    ['an error', { is_error: true }],
+    ['the reason blocking_limit', { terminal_reason: 'blocking_limit' }],
+  ])('restarts a loop cut short by a usage limit with %s once the reported quota resets', async (_case, ending) => {
     const h = harness()
     const stream = await h.supervisor.runTurn({ agent: h.agent, prompt: '/loop check CI', model: 'default' })
     const query = h.queries[0]!
     const resetsAt = Math.floor(Date.now() / 1_000) + 3_600
     query.push(init())
     query.push(rejected(resetsAt))
-    query.push(result("You've hit your limit", { is_error: true, user_message_uuid: query.sent[0]?.uuid }))
+    query.push(result("You've hit your limit", { ...ending, user_message_uuid: query.sent[0]?.uuid }))
     await drain(stream).catch(() => undefined)
 
     await vi.advanceTimersByTimeAsync(3_600_000)

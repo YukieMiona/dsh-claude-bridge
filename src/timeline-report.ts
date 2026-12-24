@@ -110,8 +110,9 @@ export async function answerTimelineReport(
           options: {
             // Outside any project, with its own system prompt and no tools: project
             // hooks, CLAUDE.md rules and the coding-agent prompt would add findings
-            // to a report that must use only the record. User settings still load,
-            // for the same authentication sources as conversation turns.
+            // to a report that must use only the record. On the Claude route user
+            // settings still load, for the same authentication sources as conversation
+            // turns. The Go route has its own.
             cwd: tmpdir(),
             abortController: attempt.controller,
             model: route?.model ?? TIMELINE_REPORT_MODEL,
@@ -120,7 +121,7 @@ export async function answerTimelineReport(
             allowedTools: [],
             // A throwaway turn: no transcript of the 120 KB record on disk.
             persistSession: false,
-            settingSources: ['user', 'project', 'local'],
+            settingSources: route === undefined ? ['user', 'project', 'local'] : [],
             maxTurns: 1,
             // The record is already in memory: a capture of this turn would store it twice.
             env: route?.env ?? { ...process.env, OPENVIKING_MEMORY_ENABLED: '0' },
