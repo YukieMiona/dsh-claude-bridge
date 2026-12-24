@@ -121,6 +121,8 @@ declare const en: {
   readonly dshTool_send_message: "Message agents";
   readonly dshTool_timeline_tree: "Task tree";
   readonly dshTool_timeline_tasks: "Tasks in the task tree";
+  readonly dshTool_timeline_read: "Read the task tree";
+  readonly dshTool_timeline_pull: "Remaining tasks";
   readonly dshTool_sentinel_watch: "Background watch";
   readonly dshTool_sentinel_list: "List watches";
   readonly dshTool_sentinel_cancel: "Cancel watches";

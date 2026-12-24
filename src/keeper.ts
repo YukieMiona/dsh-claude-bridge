@@ -7,7 +7,8 @@
  *
  * Ported from dsh-oh-my-claude 1.7.2 `src/keeper.ts` (MIT, lcestou), with
  * only the acknowledging protocol. One JSON message per line:
- *   client to keeper: { t: 'hello' } | { t: 'in', line } | { t: 'ack', n } | { t: 'kill' }
+ *   client to keeper: { t: 'hello' } | { t: 'in', line, probe? } | { t: 'ack', n } | { t: 'kill' }
+ *   optional timing reply: { t: 'forwarded', probe, atMs } on the requesting socket only
  *   keeper to client: { t: 'hello', pid, claudePid, buffered, dropped }
  *                   | { t: 'out', line, n } | { t: 'err', line } | { t: 'exit', code, signal }
  * Each stdout line is numbered and kept until the client acknowledges its
@@ -249,7 +250,14 @@ export function runKeeper(dir: string): void {
         // Everything up to n is used: the client reads in order.
         if (client === sock) for (const n of [...unacked.keys()]) if (n <= message.n) unacked.delete(n)
       } else if (message.t === 'in' && typeof message.line === 'string') {
-        if (exit === undefined) child.stdin.write(message.line)
+        if (exit === undefined) {
+          child.stdin.write(message.line)
+          // A submission timestamp, not a receipt from the CLI. Never enqueue for replay.
+          if (typeof message.probe === 'number' && Number.isSafeInteger(message.probe) && !sock.destroyed) {
+            const atMs = Number(process.hrtime.bigint() / 1_000_000n)
+            sock.write(`${JSON.stringify({ t: 'forwarded', probe: message.probe, atMs })}\n`)
+          }
+        }
       } else if (message.t === 'kill') {
         log('kill')
         if (exit === undefined) {

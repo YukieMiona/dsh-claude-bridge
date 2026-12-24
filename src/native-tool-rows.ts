@@ -54,6 +54,7 @@ export const PLUGIN_DRAWN_TOOLS: ReadonlySet<string> = new Set(['Task', 'Agent',
  *  card can take the bare name (global setting `dshToolCards`). */
 export const DSH_CARD_TOOLS: ReadonlySet<string> = new Set([
   'subagent', 'wait_agent', 'list_agents', 'send_message', 'list_subagent_models', 'timeline_tasks', 'timeline_tree',
+  'timeline_read', 'timeline_pull',
 ])
 const DSH_BRIDGE_PREFIX = 'mcp__dsh__'
 

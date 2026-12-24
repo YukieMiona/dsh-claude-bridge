@@ -13,6 +13,7 @@ import {
   type SDKUserMessage,
   type Settings as ClaudeSettings,
   type SlashCommand,
+  USAGE_LIMIT_ERROR_PREFIXES,
 } from '@anthropic-ai/claude-agent-sdk'
 import type { SavedLoop } from './loop-store.ts'
 import { DSH_TOOL_BRIDGE_SERVER } from './dsh-tool-bridge.ts'
@@ -21,7 +22,8 @@ import type { ApprovalService } from '@deepseek-ai/dsh-user-approval'
 import type { UserQuestionService } from '@deepseek-ai/dsh-user-questions'
 import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import { AsyncQueue } from './async-queue.ts'
-import { API_RETRY_TITLE, CLAUDE_CODE_PROVIDER, DEFAULT_CLAUDE_RENDER_MODE, TASK_TOOL_NAMES, type ClaudeRenderMode } from './constants.ts'
+import { isGatewayModel } from './magpie.ts'
+import { isClaudeProvider, API_RETRY_TITLE, CLAUDE_CODE_PROVIDER, DEFAULT_CLAUDE_RENDER_MODE, TASK_TOOL_NAMES, type ClaudeRenderMode } from './constants.ts'
 import {
   currentClaudeActivityCursor,
   latestTurnStarted,
@@ -31,6 +33,7 @@ import {
   type ClaudeActivityInput,
   type ClaudeTaskInfo,
   type ClaudeUsage,
+  type HandoffTiming,
   MAX_WORKFLOW_RESULT_CHARS,
   isWorkflowAgentParent,
   workflowAgentParent,
@@ -75,6 +78,7 @@ import {
 // (before 0.2.1) must still load the plugin; its rows then draw themselves.
 import * as dshSession from '@deepseek-ai/dsh-session'
 import { createManagedClaudeSpawner, type ClaudeProcess } from './spawn.ts'
+import { readKeeperInfo } from './keeper-client.ts'
 import { detachedKeepers, endedKeeperRecords, hasAdoptRecord, keeperTrace, KeeperClaudeProcess, removeAdoptRecord, writeAdoptRecord, type KeeperAdoptRecord, type KeeperLaunch } from './keeper-spawn.ts'
 import { captureWorktreeTree } from './worktree-snapshot.ts'
 import { hostJobKind, hostJobProgress, type ClaudeHostJobs } from './host-jobs.ts'
@@ -107,7 +111,7 @@ export const MAX_STEERED_PROMPTS_PER_TURN = 64
 const MAX_STEERED_MESSAGE_IDS = 500
 
 /** What {@link ClaudeSupervisor.deliverSteering} did with one steered message. */
-export type ClaudeSteeringOutcome = 'delivered' | 'unavailable'
+export type ClaudeSteeringOutcome = 'delivered' | 'unavailable' | 'next-turn'
 
 /** The steering entry point this package publishes on the Cordis service named
  *  by `CLAUDE_STEERING_SERVICE`. */
@@ -176,7 +180,9 @@ export type ClaudeTurnStreamEvent =
    *  its thinking before the text starts; held for the final blocks, it
    *  pushed the streamed text out and drew it again below (2026-12-10). */
   | { type: 'live-reasoning'; text: string }
-  | { type: 'live-reset' }
+  /** `retracted`: a cut dropped this many characters from the end of the
+   *  turn's streamed prose (a retried or refused response). */
+  | { type: 'live-reset'; retracted?: number }
   /** The segment broke (a tool call) but kept its prose: a paragraph break. */
   | { type: 'live-break' }
   /** Claude started its first output of the turn (a thinking, text or tool
@@ -384,6 +390,7 @@ interface ActiveTurn {
   /** Whether this turn sent Claude a prompt of its own. False for a turn that
    *  only draws a scheduler-fired turn: that turn's result is then its answer. */
   promptSent?: boolean
+  handoff?: { timing: HandoffTiming; submitted: number }
   cursor: ClaudeActivityCursor
   /** Where each running task's progress line sits, by step and task id. */
   progressOrdinals: Map<string, number>
@@ -431,6 +438,7 @@ interface ActiveTurn {
    *  the process had open, and on 2026-12-10 that alone shut steering off,
    *  so a subagent's notice waited for a turn that a /goal kept from ending. */
   steeredCount: number
+  deferredForGateway?: Set<string>
   phase: 'primary' | 'waiting-tasks' | 'follow-up'
   sawActivity: boolean
   sawTextDelta: boolean
@@ -485,6 +493,16 @@ interface SupervisorEntry {
   disposeReason?: string
   cwd: string
   model: string
+  /** Higher for a process that started later (#processRank). */
+  processRank: number
+  /** The concrete model the newest system/init named. */
+  reportedModel: string | undefined
+  /** The model whose context window this process has reported. */
+  windowLearnedFor: string | undefined
+  /** The window is asked for now. */
+  windowAsked: boolean
+  /** Another turn ended meanwhile. */
+  windowWantedAgain: boolean
   thinkingMode: ClaudeThinkingMode | undefined
   permissionMode: PermissionMode
   state: ClaudeSupervisorState
@@ -588,7 +606,39 @@ function signalAborted(signal: AbortSignal | undefined): boolean {
   return signal?.aborted === true
 }
 
+// Observe late timer ticks only during one admission attempt. Include an overdue
+// final tick even when submission runs before the next timers phase.
+function sampleAdmissionLag() {
+  const admitted = performance.now()
+  const interval = 50
+  let last = admitted
+  let peak: number | undefined
+  let at = 0
+  function observe(now: number) {
+    const lag = now - last - interval
+    last = now
+    if (lag >= 0 && (peak === undefined || lag > peak)) {
+      peak = lag
+      at = now - admitted
+    }
+  }
+  const timer = setInterval(() => observe(performance.now()), interval)
+  timer.unref?.()
+  return {
+    admitted,
+    record(timing: HandoffTiming, submitted: number) {
+      observe(submitted)
+      if (peak === undefined) return
+      timing.loopLagMaxMs = peak
+      timing.loopLagAtMs = at
+    },
+    dispose() { clearInterval(timer) },
+  }
+}
+
 interface TurnAdmission {
+  readonly queued: number
+  readonly queuedAt: number
   request: ClaudeTurnRequest
   resolve: (output: AsyncIterable<ClaudeTurnStreamEvent>) => void
   reject: (error: unknown) => void
@@ -747,6 +797,17 @@ function usageSummary(usage: ClaudeUsage): string {
     ? ''
     : ` · $${usage.cumulativeCostUsd.toFixed(4)} cumulative`
   return `${input} input / ${output} output tokens${cost}`
+}
+
+/** Whether a usage limit ended a failed turn: the `blocking_limit` reason, or a
+ *  line that starts with one of the CLI's limit texts, such as `You've hit your
+ *  limit` or `You've reached your Fable limit for this week`. */
+function usageLimitReached(terminalReason: string | undefined, texts: readonly (string | undefined)[]): boolean {
+  if (terminalReason === 'blocking_limit') return true
+  return texts.some(text => text?.split('\n').some(line => {
+    const head = line.trim().replaceAll('’', "'")
+    return USAGE_LIMIT_ERROR_PREFIXES.some(prefix => head.startsWith(prefix))
+  }))
 }
 
 function errorSummary(error: unknown): string {
@@ -928,7 +989,8 @@ export class ClaudeSupervisor {
   readonly #processEnv: (model: string) => Promise<Record<string, string> | undefined>
   readonly #dshTools: (sessionId: string) => McpSdkServerConfigWithInstance | undefined
   readonly #dshToolCall: (sessionId: string) => DshToolCall | undefined
-  readonly #contextWindows = new Map<string, number>()
+  readonly #contextWindows = new Map<string, { readonly tokens: number; readonly processRank: number }>()
+  #startedProcesses = 0
   /** The last slash-command catalog read in each working folder, and the
    *  request in flight for a folder with no catalog yet. */
   readonly #commandCatalogs = new Map<string, readonly SlashCommand[]>()
@@ -1051,15 +1113,36 @@ export class ClaudeSupervisor {
   }
 
   /** Cache a window under both the selector id the caller asked for and the
-   *  concrete model the CLI reports, so either name resolves it later. */
-  #recordContextWindow(model: string, usage: SDKControlGetContextUsageResponse): void {
-    const contextWindow = usage.rawMaxTokens > 0 ? usage.rawMaxTokens : usage.maxTokens
-    if (contextWindow <= 0) return
-    this.#contextWindows.set(model, contextWindow)
-    this.#contextWindows.set(usage.model, contextWindow)
+   *  concrete model the CLI reports, so either name resolves it later.
+   *
+   *  A selector is an alias: a CLI update moves it to another model, and a
+   *  settings change gives the same model another window. A process reads both
+   *  once, when it starts, so the newest process holds the current answer and
+   *  an older one that is still running must not put its own back.
+   *
+   *  Returns false when the answer holds no window. */
+  #recordContextWindow(entry: SupervisorEntry, usage: SDKControlGetContextUsageResponse): boolean {
+    const tokens = usage.rawMaxTokens > 0 ? usage.rawMaxTokens : usage.maxTokens
+    if (!(tokens > 0)) return false
+    const { processRank } = entry
+    for (const name of [entry.model, usage.model]) {
+      const known = this.#contextWindows.get(name)
+      if (known === undefined || known.processRank <= processRank) this.#contextWindows.set(name, { tokens, processRank })
+    }
+    return true
   }
 
-  /** Learn a model's context window the first time a turn finishes on it.
+  /** Tells which of two processes started later. One that this Host starts
+   *  counts up. A kept one is from an earlier Host, so it ranks below all of
+   *  those whatever its clock said; two kept ones compare by their keeper's
+   *  start, and one without a readable start is the oldest. */
+  #processRank(attachKeeper: string | undefined): number {
+    if (attachKeeper === undefined) return ++this.#startedProcesses
+    return (readKeeperInfo(attachKeeper)?.startedAt ?? 0) - Number.MAX_SAFE_INTEGER
+  }
+
+  /** Learn the context window once for each Claude process and each model that
+   *  the process reports, when a turn finishes on it.
    *
    *  DSH hides its context meter entirely unless the route publishes a
    *  capacity, and these numbers move with Claude releases — so none are
@@ -1072,24 +1155,35 @@ export class ClaudeSupervisor {
    *  session once per entry. And nothing is lost by waiting: the meter needs a
    *  usage sample too, and no turn has reported one before the first turn ends.
    *
-   *  Best-effort — a failure leaves the window unknown (the meter stays hidden,
-   *  exactly as before) and the next completed turn tries again. */
+   *  Best-effort — a failure keeps what is known (with nothing known, the meter
+   *  stays hidden) and the next completed turn tries again. Not awaited by the
+   *  pump: the next turn's messages must not wait for the answer. A turn that
+   *  ends during a question has its own after the answer, if it still needs one. */
   async #learnContextWindow(entry: SupervisorEntry): Promise<void> {
-    if (this.#contextWindows.has(entry.model)) return
+    if (entry.windowAsked) {
+      entry.windowWantedAgain = true
+      return
+    }
+    const model = entry.reportedModel ?? entry.model
+    if (entry.windowLearnedFor === model) return
+    entry.windowAsked = true
+    entry.windowWantedAgain = false
     try {
       const usage = await withTimeout(
         entry.query.getContextUsage(),
         CLAUDE_METADATA_TIMEOUT_MS,
         'Claude context window probe',
       )
-      this.#recordContextWindow(entry.model, usage)
+      if (this.#recordContextWindow(entry, usage)) entry.windowLearnedFor = model
     } catch {
       // Intentionally silent: this is opportunistic chrome, never turn-critical.
     }
+    entry.windowAsked = false
+    if (entry.windowWantedAgain) await this.#learnContextWindow(entry)
   }
 
   contextWindow(model: string): number | undefined {
-    return this.#contextWindows.get(model)
+    return this.#contextWindows.get(model)?.tokens
   }
 
   /** Raw `/usage` payload, read over a session's existing process. Only the
@@ -1627,6 +1721,19 @@ export class ClaudeSupervisor {
     const entry = this.#entries.get(sessionId)
     const active = entry?.active
     if (entry === undefined || active === undefined || !this.canSteer(sessionId)) return 'unavailable'
+    // The owner picked a gateway model during this turn: keep the message in
+    // DSH for the next turn. A limit is known only when the turn ends, and the
+    // old CLI can discard unread input on a limit. After a limit the resume
+    // starts the kept message on the gateway model; after a success DSH starts
+    // it; after another error it waits in the queue, as DSH keeps any queued
+    // input after a failed turn.
+    const target = active.agent.model?.current()
+    if (messageIds.length && target && isClaudeProvider(target.provider) && isGatewayModel(target.model)
+      && !isGatewayModel(claudeModelValue(entry.model))) {
+      const deferred = active.deferredForGateway ??= new Set<string>()
+      for (const id of messageIds) deferred.add(id)
+      return 'next-turn'
+    }
     const uuid = randomUUID()
     if (messageIds.length > 0) entry.pendingIds.set(uuid, [...messageIds])
     const goal = goalCommand(promptText(prompt))
@@ -1762,6 +1869,8 @@ export class ClaudeSupervisor {
       let complete: (() => void) | undefined
       const completion = new Promise<void>(done => { complete = done })
       const admission: TurnAdmission = {
+        queued: performance.now(),
+        queuedAt: Date.now(),
         request,
         resolve,
         reject,
@@ -1806,12 +1915,9 @@ export class ClaudeSupervisor {
       }
       const attemptedRevision = this.#admissionRevision
       admission.admitting = true
+      const lag = sampleAdmissionLag()
       try {
-        const output = await this.#runTurnAdmitted(
-          admission.request,
-          admission.waitedForCapacity,
-          admission.cancellation.signal,
-        )
+        const output = await this.#runTurnAdmitted(admission, lag)
         this.#finishTurnAdmission(admission, { output })
       } catch (error) {
         if (
@@ -1829,6 +1935,8 @@ export class ClaudeSupervisor {
           continue
         }
         this.#finishTurnAdmission(admission, { error })
+      } finally {
+        lag.dispose()
       }
     }
   }
@@ -1870,11 +1978,11 @@ export class ClaudeSupervisor {
     void operation.then(finished, finished)
   }
 
-  async #runTurnAdmitted(
-    request: ClaudeTurnRequest,
-    abortDuringAdmission: boolean,
-    cancellationSignal: AbortSignal,
-  ): Promise<AsyncIterable<ClaudeTurnStreamEvent>> {
+  async #runTurnAdmitted(admission: TurnAdmission, lag: ReturnType<typeof sampleAdmissionLag>): Promise<AsyncIterable<ClaudeTurnStreamEvent>> {
+    const { admitted } = lag
+    const timing: HandoffTiming = { admissionMs: admitted - admission.queued }
+    const { request, waitedForCapacity: abortDuringAdmission } = admission
+    const cancellationSignal = admission.cancellation.signal
     if (this.#disposed) throw new Error('dsh-claude: supervisor is disposed')
     if (cancellationSignal.aborted) throw abortFailure()
     if (signalAborted(request.signal)) throw abortFailure()
@@ -1935,7 +2043,9 @@ export class ClaudeSupervisor {
       if (kept === undefined) {
         const launch = this.#config.keeper?.()
         if (launch !== undefined) this.#restoreEnded(launch.root, sessionId)
+        const reading = performance.now()
         const projection = await this.#sidecar.read(sessionId)
+        timing.initialReadMs = performance.now() - reading
         const conversation = projection.rewind?.pending === undefined ? projection.binding?.claudeSessionId : undefined
         const received = conversation === undefined ? undefined : this.#received.get(conversation)
         if (received !== undefined && parts.every(part => part.id !== undefined && (received.has(part.id) || this.#handledFollowups.has(part.id)))) {
@@ -1955,6 +2065,7 @@ export class ClaudeSupervisor {
           abortDuringAdmission ? request.signal : undefined,
           cancellationSignal,
           kept?.dir,
+          timing,
         )
         if (kept !== undefined) {
           for (const uuid of kept.record.promptUuids) entry.sentPrompts.add(uuid)
@@ -2033,9 +2144,18 @@ export class ClaudeSupervisor {
       return this.#closedTurn(sessionId, ALREADY_SENT_TO_CLAUDE)
     }
     if (fresh.length === 0 && !drawOnly && !(endsProcess && pendingOnly.length > 0)) return closeAsSent()
+    // A model switch can initialize two entries. Sum the waits but retain
+    // only the last entry's readiness offset and its own keeper exchange.
+    const ready = (started: number) => {
+      const end = performance.now()
+      timing.initWaitMs = (timing.initWaitMs ?? 0) + (end - started)
+      timing.initReadyMs = end - admitted
+    }
     try {
+      const started = performance.now()
       const initialization = withAbort(entry.sdkInitialization, cancellationSignal)
       await (abortDuringAdmission ? withAbort(initialization, request.signal) : initialization)
+      ready(started)
     } catch (error) {
       await throwIfUnavailable()
       throw error
@@ -2086,6 +2206,8 @@ export class ClaudeSupervisor {
           request.thinkingMode,
           abortDuringAdmission ? request.signal : undefined,
           cancellationSignal,
+          undefined,
+          timing,
         )
       } catch (error) {
         await throwIfUnavailable()
@@ -2095,16 +2217,25 @@ export class ClaudeSupervisor {
       await throwIfUnavailable()
       this.#entries.set(sessionId, entry)
       try {
+        const started = performance.now()
         const initialization = withAbort(entry.sdkInitialization, cancellationSignal)
         await (abortDuringAdmission ? withAbort(initialization, request.signal) : initialization)
+        ready(started)
       } catch (error) {
         await throwIfUnavailable()
         throw error
       }
     } else {
-      await this.#syncPermissionMode(entry)
+      await this.#syncPermissionMode(entry, timing)
     }
     await throwIfUnavailable()
+    if (entry === createdForRequest && entry.process instanceof KeeperClaudeProcess) {
+      const span = entry.process.initializeSpan
+      if (span) {
+        timing.initSentMs = span.sent - admitted
+        timing.initRoundTripMs = span.received - span.sent
+      }
+    }
 
     const promptUuid = randomUUID()
     const turnEvents = request.agent.session.snapshotEvents()
@@ -2112,7 +2243,11 @@ export class ClaudeSupervisor {
     // The Host's own turn start, so the working line agrees with the Host's
     // clock and the closing line; the CLI may take seconds to start first.
     const hostTurnStart = turnStartTime(turnEvents, cursor.turn)
+    const reading = performance.now()
     const projection = await this.#sidecar.read(sessionId)
+    if (hostTurnStart !== undefined) timing.hostLeadMs = admission.queuedAt - hostTurnStart
+    timing.prepareMs = reading - admitted
+    timing.readMs = performance.now() - reading
     await throwIfUnavailable()
     cursor.nextOrdinal = projection.activities.reduce((next, activity) => (
       activity.turn === cursor.turn && activity.step === cursor.step
@@ -2176,15 +2311,22 @@ export class ClaudeSupervisor {
     entry.state = 'running'
     entry.lastUsedAt = Date.now()
     // The guess was at this prompt; it has been answered.
-    await this.#sidecar.writePromptSuggestion(sessionId, undefined).catch(() => undefined)
+    const clearing = performance.now()
+    await this.#sidecar.writePromptSuggestion(sessionId, undefined, timing).catch(() => undefined)
+    const snapshot = performance.now()
+    timing.suggestionMs = snapshot - clearing
+    if (timing.historyVerifyMs !== undefined) timing.suggestionVerifyMs = timing.historyVerifyMs
+    if (timing.headPublishMs !== undefined) timing.suggestionPublishMs = timing.headPublishMs
     await this.#captureWorktree(entry, cursor.turn)
+    const status = performance.now()
+    timing.snapshotMs = status - snapshot
     try {
       await this.#appendActivity(active, {
         kind: 'status',
         phase: 'started',
         title: 'Claude Code turn started',
         at: hostTurnStart ?? active.startedAt,
-      })
+      }, timing)
     } catch (error) {
       active.output.fail(error)
       entry.active = undefined
@@ -2192,6 +2334,8 @@ export class ClaudeSupervisor {
       await this.#disposeEntry(entry, 'turn start failed')
       throw error
     }
+    const composing = performance.now()
+    timing.statusMs = composing - status
     // The Host's to-do projection empties at every turn/start; a list Claude is
     // still working through carries over rather than vanishing until its next
     // update.
@@ -2277,6 +2421,15 @@ export class ClaudeSupervisor {
     this.#receive(conversation, notSent)
     const sentIds = fresh.flatMap(part => (part.id === undefined ? [] : [part.id]))
     if (sentIds.length > 0) entry.pendingIds.set(promptUuid, sentIds)
+    // A draw-only turn has no prompt. Do not attribute replayed output to new input.
+    if (!tookOverMidTurn && adoption === undefined) {
+      const submitted = performance.now()
+      timing.composeMs = submitted - composing
+      timing.submitMs = submitted - admission.queued
+      lag.record(timing, submitted)
+      active.handoff = { timing, submitted }
+      if (entry.process instanceof KeeperClaudeProcess) entry.process.measurePrompt(promptUuid, timing, submitted)
+    }
     this.#writePrompt(entry, prompt, promptUuid)
     return active.output
   }
@@ -2430,11 +2583,19 @@ export class ClaudeSupervisor {
     return mode === 'auto' && claudeModelRow(model)?.supportsAutoMode === false ? 'default' : mode
   }
 
-  async #syncPermissionMode(entry: SupervisorEntry): Promise<void> {
+  async #syncPermissionMode(entry: SupervisorEntry, timing?: HandoffTiming): Promise<void> {
+    const reading = timing ? performance.now() : 0
     const projection = await this.#sidecar.read(entry.sessionId)
+    const resolving = timing ? performance.now() : 0
     const mode = await this.#permissionModeFor(entry.ownerAgent.session.snapshotEvents(), projection.permissionMode, entry.model)
+    const resolved = timing ? performance.now() : 0
+    if (timing) {
+      timing.permissionReadMs = resolving - reading
+      timing.permissionResolveMs = resolved - resolving
+    }
     if (mode === entry.permissionMode) return
     await this.#control(entry, entry.query.setPermissionMode(mode), 'Claude Code permission mode switch')
+    if (timing) timing.permissionSwitchMs = performance.now() - resolved
     entry.permissionMode = mode
   }
 
@@ -2593,12 +2754,15 @@ export class ClaudeSupervisor {
     cancellationSignal?: AbortSignal,
     /** The directory of a keeper that already runs this session's Claude. */
     attachKeeper?: string,
+    timing?: HandoffTiming,
   ): Promise<SupervisorEntry> {
     const sessionId = agent.id as string
     const cwd = agentCwd(agent)
     const input = new AsyncQueue<SDKUserMessage>()
     const lifetime = new AbortController()
+    const importing = timing ? performance.now() : 0
     const projection = await this.#sidecar.importLegacy(sessionId, agent.session.snapshotEvents())
+    if (timing) timing.legacyImportMs = (timing.legacyImportMs ?? 0) + (performance.now() - importing)
     if (signalAborted(signal) || signalAborted(cancellationSignal)) throw abortFailure()
     const binding = projection.binding
     // A rewound session resumes at the kept turn's chain anchor, or drops its
@@ -2608,12 +2772,19 @@ export class ClaudeSupervisor {
     const pendingRewind = projection.rewind?.pending
     const forkAt = pendingRewind !== undefined && 'resumeAt' in pendingRewind ? pendingRewind.resumeAt : undefined
     const startFresh = pendingRewind !== undefined && 'fresh' in pendingRewind
+    const selecting = timing ? performance.now() : 0
     const permissionMode = await this.#permissionModeFor(agent.session.snapshotEvents(), projection.permissionMode, model)
+    if (timing) timing.initialPermissionMs = (timing.initialPermissionMs ?? 0) + (performance.now() - selecting)
     const entry = {
       sessionId,
       ownerAgent: agent,
       cwd,
       model,
+      processRank: this.#processRank(attachKeeper),
+      reportedModel: undefined,
+      windowLearnedFor: undefined,
+      windowAsked: false,
+      windowWantedAgain: false,
       thinkingMode,
       permissionMode,
       state: 'starting' as ClaudeSupervisorState,
@@ -2671,7 +2842,9 @@ export class ClaudeSupervisor {
     const cliModel = claudeModelValue(model)
     // A model change restarts the process (see runTurn), so the environment
     // chosen here holds for every turn this process runs.
+    const resolvingEnv = timing ? performance.now() : 0
     const extraEnv = await this.#processEnv(cliModel)
+    if (timing) timing.processEnvMs = (timing.processEnvMs ?? 0) + (performance.now() - resolvingEnv)
     const configuredKeeper = this.#config.keeper?.()
     const keeperLaunch = attachKeeper === undefined ? configuredKeeper : { ...configuredKeeper, attach: attachKeeper }
     if (signalAborted(signal) || signalAborted(cancellationSignal)) throw abortFailure()
@@ -2736,7 +2909,9 @@ export class ClaudeSupervisor {
       // otherwise stay on at every effort.
       settings: { teammateMode: 'in-process', ...(thinkingMode === undefined ? {} : { ultracode: thinkingMode === 'ultracode' }) } satisfies ClaudeSettings,
     }
+    const creating = timing ? performance.now() : 0
     entry.query = this.#queryFactory({ prompt: input, options })
+    if (timing) timing.queryCreateMs = (timing.queryCreateMs ?? 0) + (performance.now() - creating)
     entry.pump = this.#runDetached(() => this.#pump(entry))
     entry.sdkInitialization = withTimeout(
       entry.query.initializationResult(),
@@ -2818,6 +2993,7 @@ export class ClaudeSupervisor {
       }
       entry.initialized = true
       entry.namesPrompts = message.namesPrompts
+      if (message.model !== undefined) entry.reportedModel = message.model
       entry.claudeSessionId = message.sessionId
       entry.state = entry.active === undefined ? 'idle' : 'running'
       // A CLI without prompt lifecycle frames sends system/init as each turn
@@ -2899,6 +3075,10 @@ export class ClaudeSupervisor {
     if (message.kind === 'stop-refused') {
       const goal = this.#goals.get(entry.sessionId)
       if (goal !== undefined) goal.rounds += 1
+      // Without a goal, feedback that asks for a rewrite rejects the reply
+      // Claude just gave; left in place, DSH drew the draft and its rewrite
+      // one after the other (2026-12-17, 7e3af452). Other feedback keeps it.
+      else if (message.rewrite && entry.active !== undefined) await this.#retractRefusedReply(entry.active)
       return
     }
     // Claude Code lets a turn end in success only once the goal's hook lets it
@@ -3081,6 +3261,7 @@ export class ClaudeSupervisor {
     switch (message.kind) {
       case 'text-delta':
         if (message.parentToolUseId !== undefined) return
+        this.#markFirstText(active, message.text)
         if (active.request !== undefined) active.request.streamed = true
         active.sawTextDelta = true
         active.text += message.text
@@ -3103,6 +3284,7 @@ export class ClaudeSupervisor {
         }
         if (active.request !== undefined) active.request.kept = true
         if (!active.sawTextDelta) {
+          this.#markFirstText(active, message.text)
           // Complete assistant text is the fallback when no partial text delta
           // streamed. Mark text-delta seen so that additional complete
           // assistant records sharing the same message.id (one per completed
@@ -3236,6 +3418,7 @@ export class ClaudeSupervisor {
         // counting them would double the clock against the main thread's tokens.
         if (message.parentToolUseId !== undefined) return
         if (message.phase === 'start') {
+          if (active.handoff) active.handoff.timing.firstFrameMs ??= performance.now() - active.handoff.submitted
           await this.#retractUnkeptProse(active)
           active.request = {
             segmentLength: active.segment.length,
@@ -3248,6 +3431,7 @@ export class ClaudeSupervisor {
           }
           active.requestOutputAt = undefined
         } else if (message.phase === 'token') {
+          if (active.handoff) active.handoff.timing.firstBlockMs ??= performance.now() - active.handoff.submitted
           active.requestOutputAt ??= Date.now()
           if (!active.outputStarted) {
             active.outputStarted = true
@@ -3342,6 +3526,13 @@ export class ClaudeSupervisor {
     }
   }
 
+  #markFirstText(active: ActiveTurn, text: string): void {
+    const sample = active.handoff
+    if (sample && sample.timing.firstTextMs === undefined && text.trim()) {
+      sample.timing.firstTextMs = performance.now() - sample.submitted
+    }
+  }
+
   /** The turn's accounting with its wall clock attached. The transcript draws
    *  this line itself under the plugin renderer: activities carry no
    *  timestamps, so a duration it did not measure is a duration nobody has. */
@@ -3349,6 +3540,7 @@ export class ClaudeSupervisor {
     const now = Date.now()
     return {
       ...usage,
+      ...(active.handoff ? { handoff: active.handoff.timing } : {}),
       durationMs: Math.max(0, now - active.startedAt),
       ...(active.firstOutputAt === undefined ? {} : { ttftMs: Math.max(0, active.firstOutputAt - active.startedAt) }),
       ...(active.decodeMs > 0 && active.decodeTokens > 0 ? { decodeMs: active.decodeMs, decodeTokens: active.decodeTokens } : {}),
@@ -3705,6 +3897,7 @@ export class ClaudeSupervisor {
     result: Extract<NormalizedSdkMessage, { kind: 'result' }>,
   ): Promise<void> {
     if (!active.sawTextDelta && active.text.length === 0 && result.text !== undefined) {
+      this.#markFirstText(active, result.text)
       active.text = result.text
       active.transcriptText = result.text
       await this.#upsertTranscriptText(active)
@@ -3812,6 +4005,45 @@ export class ClaudeSupervisor {
     return { total: 0, counter: undefined }
   }
 
+  /** A running CLI keeps its original credentials until the next turn. The
+   *  Host stops its driver on error, so wait for idle before waking it. */
+  async #resumeAfterLimit(entry: SupervisorEntry, active: ActiveTurn): Promise<void> {
+    const { agent, cursor } = active
+    if (active.loopTurn || !active.promptSent || !entry.claudeSessionId || isGatewayModel(claudeModelValue(entry.model))) return
+    const target = agent.model?.current()
+    if (!target || !isClaudeProvider(target.provider) || !isGatewayModel(target.model)) return
+    const events = agent.session.snapshotEvents()
+    const start = events.findLastIndex(event => event.type === 'turn/start')
+    const pick = events.findLastIndex(event => event.type === 'model/selection')
+    if (start < 0 || pick <= start || latestTurnStarted(events) !== cursor.turn) return
+    const selected = events[pick]!.data as { provider?: string; model?: string }
+    if (selected.provider !== target.provider || selected.model !== target.model) return
+    await agent.whenIdle()
+    if (this.#hostStopping() || active.aborted || active.signal?.aborted || this.#entries.get(entry.sessionId) !== entry || entry.state !== 'idle') return
+    const current = agent.model.current()
+    if (current?.provider !== target.provider || current.model !== target.model || agent.inbox.nextStep.length) return
+    const settled = agent.session.snapshotEvents()
+    const end = settled.findLast(event => event.type === 'turn/end')?.data as { turn?: number; reason?: { kind?: string } } | undefined
+    if (latestTurnStarted(settled) !== cursor.turn || end?.turn !== cursor.turn || end.reason?.kind !== 'error') return
+    // Queued input, kept here or queued by the owner, opens the resumed turn:
+    // DSH starts no queued input after a failed turn. Waking an idle driver
+    // needs a send. Requeue the tail to preserve order.
+    const tail = agent.inbox.nextTurn.at(-1)
+    if (tail) {
+      if (!agent.inbox.remove(tail.id)) return
+      try {
+        agent.followup(tail)
+      } catch (error) {
+        if (!agent.inbox.nextTurn.some(item => item.id === tail.id)) agent.inbox.append('next-turn', tail)
+        throw error
+      }
+      return
+    }
+    // A withdrawn message must not turn into an automatic continuation.
+    if (active.deferredForGateway) return
+    this.#followup(entry.sessionId, '前一模型已达限额。请按最后一条用户指令继续，避免重复操作。', 'continuing after a model switch', 'resume')
+  }
+
   async #completeTurn(
     entry: SupervisorEntry,
     active: ActiveTurn,
@@ -3871,9 +4103,15 @@ export class ClaudeSupervisor {
       this.#writeSegment(active)
       active.rows?.settle('Claude Code failed the turn')
       active.steps?.settle('Claude Code failed the turn')
+      if (usageLimitReached(result.terminalReason, [message, result.failureDetail])) {
+        void this.#resumeAfterLimit(entry, active).catch(error => {
+          this.#logger?.warn(`dsh-claude: cannot resume after a model switch: ${String(error)}`)
+        })
+      }
       active.output.fail(new Error(message))
     } else {
       if (!active.sawTextDelta && active.text.length === 0 && result.text !== undefined) {
+        this.#markFirstText(active, result.text)
         active.text = result.text
         active.transcriptText = result.text
         await this.#upsertTranscriptText(active)
@@ -3927,7 +4165,7 @@ export class ClaudeSupervisor {
     this.#armIdleTimer(entry)
     this.#notifyCapacityChange()
     this.#scheduleLimitReconciliation()
-    await this.#learnContextWindow(entry)
+    void this.#learnContextWindow(entry)
   }
 
   /** Tell every reader where this session's delta stream ended.
@@ -3975,7 +4213,9 @@ export class ClaudeSupervisor {
   }
 
   async #upsertTranscriptText(active: ActiveTurn): Promise<void> {
-    if (active.transcriptText.length === 0) return
+    // Empty text still clears a row already written: a retraction can cut
+    // the segment's whole prose.
+    if (active.transcriptText.length === 0 && active.transcriptTextOrdinal === undefined) return
     const ordinal = active.transcriptTextOrdinal ?? active.cursor.nextOrdinal++
     active.transcriptTextOrdinal = ordinal
     try {
@@ -3994,7 +4234,9 @@ export class ClaudeSupervisor {
   }
 
   async #flushTranscript(active: ActiveTurn): Promise<void> {
-    await this.#sidecar.flushTranscriptText(active.agent.id as string).catch(() => undefined)
+    await this.#sidecar.flushTranscriptText(active.agent.id as string).catch(() => {
+      this.#logger?.warn('dsh-claude: transcript flush failed. Pending text remains in memory.')
+    })
   }
 
   /** Hand the closing prose segment to the Host as the turn's answer.
@@ -4029,6 +4271,22 @@ export class ClaudeSupervisor {
     const request = active.request
     active.request = undefined
     if (request === undefined || !request.streamed || request.kept) return
+    await this.#retractRequestProse(active, request)
+  }
+
+  /** Drop the prose of the reply a Stop hook refused: Claude answers again
+   *  in the next request, so only that answer stays. The refused reply was
+   *  the response's whole output (a stop comes only after a response with no
+   *  tool call). Without request marks there is nothing to cut back to. */
+  async #retractRefusedReply(active: ActiveTurn): Promise<void> {
+    const request = active.request
+    active.request = undefined
+    if (request === undefined) return
+    await this.#retractRequestProse(active, request)
+  }
+
+  /** Cut the turn's prose back to where `request` started. */
+  async #retractRequestProse(active: ActiveTurn, request: RequestProse): Promise<void> {
     active.segment.length = Math.min(active.segment.length, request.segmentLength)
     if (request.lastText !== undefined && active.segment.length > 0) {
       const last = active.segment[active.segment.length - 1]!
@@ -4036,17 +4294,18 @@ export class ClaudeSupervisor {
       active.segment[active.segment.length - 1] = restored
       if (active.liveDrawn.delete(last)) active.liveDrawn.add(restored)
     }
+    const retracted = active.text.length - request.textLength
     active.text = active.text.slice(0, request.textLength)
     active.transcriptText = active.transcriptText.slice(0, request.transcriptTextLength)
     active.sawTextDelta = request.sawTextDelta
-    this.#liveReset(active)
+    this.#liveReset(active, retracted)
     await this.#upsertTranscriptText(active)
   }
 
   /** The live block ends empty: its prose is drawn elsewhere now. */
-  #liveReset(active: ActiveTurn): void {
+  #liveReset(active: ActiveTurn, retracted?: number): void {
     active.liveText.clear()
-    active.output.push({ type: 'live-reset' })
+    active.output.push(retracted === undefined ? { type: 'live-reset' } : { type: 'live-reset', retracted })
   }
 
   /** Send Claude's prose or thinking toward the Host. With native tool rows
@@ -4101,7 +4360,7 @@ export class ClaudeSupervisor {
     active.transcriptTextOrdinal = undefined
   }
 
-  async #appendActivity(active: ActiveTurn, input: ClaudeActivityInput): Promise<void> {
+  async #appendActivity(active: ActiveTurn, input: ClaudeActivityInput, timing?: HandoffTiming): Promise<void> {
     const activity = slimTaskActivity(input)
     // A task's progress line replaces its previous one. Kept as separate
     // records, a long subagent left hundreds of them, and a session's history
@@ -4144,7 +4403,7 @@ export class ClaudeSupervisor {
       turn: away?.turn ?? active.cursor.turn,
       step: away?.step ?? active.cursor.step,
       ordinal,
-    })
+    }, timing)
   }
 
   #callHomesFor(sessionId: string): CallHomes {

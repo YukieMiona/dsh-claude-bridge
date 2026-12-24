@@ -629,8 +629,12 @@ type ClaudeTurnStreamEvent = {
 {
   type: 'live-reasoning';
   text: string;
-} | {
+} |
+/** `retracted`: a cut dropped this many characters from the end of the
+ *  turn's streamed prose (a retried or refused response). */
+{
   type: 'live-reset';
+  retracted?: number;
 } |
 /** The segment broke (a tool call) but kept its prose: a paragraph break. */
 {

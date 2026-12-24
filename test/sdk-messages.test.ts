@@ -34,6 +34,12 @@ describe('Claude SDK message normalization', () => {
     }))).toEqual([{ kind: 'init', sessionId: 'session-1', cliVersion: '2.1.233', cwd: '/workspace', namesPrompts: false }])
   })
 
+  it('reads the concrete model that a turn runs on', () => {
+    const system = { type: 'system', subtype: 'init', session_id: 'session-1', claude_code_version: '2.1.354', cwd: '/workspace' }
+    expect(normalizeSdkMessage(sdk({ ...system, model: 'claude-test-2' }))[0]).toMatchObject({ kind: 'init', model: 'claude-test-2' })
+    expect(normalizeSdkMessage(sdk(system))[0]).not.toHaveProperty('model')
+  })
+
   it('reads whether the CLI names the prompt each result answers, and when a prompt has ended', () => {
     expect(normalizeSdkMessage(sdk({
       type: 'system',
@@ -411,5 +417,37 @@ describe('Claude SDK message normalization', () => {
       rate_limit_info: { status: 'blocked', rateLimitType: 'five_hour' },
     }))
     expect(blocked).toMatchObject([{ kind: 'status', title: 'Claude rate limit is blocking requests' }])
+  })
+})
+
+describe('Stop hook feedback', () => {
+  const refusal = (feedback: string) => normalizeSdkMessage({
+    type: 'user', message: { role: 'user', content: [{ type: 'text', text: `Stop hook feedback:\n${feedback}` }] },
+  } as unknown as SDKMessage)
+
+  // Only the hook's replace-reply mark replaces the refused reply; any other
+  // feedback adds to it (session 7e3af452, 2026-12-18: a supplement request
+  // lost the answer). The wording is never read: guesses failed both ways.
+  const MODAL = 'The final reply uses modal or degree words: 很. language-standard core rules 5 and 6: write 必须 / 建议 / 可以 (must / can / will), "预计" or "推断" for a guess, and a number in place of 很 / 非常 / 尽快 / very. Rewrite the same reply without them.'
+
+  it.each([
+    `${MODAL}\n[dsh-claude replace-reply]`,
+    'Rewrite the same reply in Chinese.\r\n[dsh-claude replace-reply]\r\n',
+    '  [dsh-claude replace-reply]  \nRewrite the reply.',
+  ])('replaces the reply on the mark: %j', feedback => {
+    expect(refusal(feedback)).toEqual([{ kind: 'stop-refused', rewrite: true }])
+  })
+
+  it.each([
+    MODAL,
+    'Rewrite the same reply in Chinese.',
+    'Progress notes were in English. Write any later notes in Chinese.',
+    '不重写回复，只补充一句。',
+    'Rewrite the failing test and run the suite again.',
+    'Do not print [dsh-claude replace-reply] in the reply.',
+    '[dsh-claude replace-reply] is not needed.',
+    '[all tests pass]: two still fail',
+  ])('keeps the reply without the mark: %j', feedback => {
+    expect(refusal(feedback)).toEqual([{ kind: 'stop-refused', rewrite: false }])
   })
 })

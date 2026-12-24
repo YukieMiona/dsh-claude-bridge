@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -435,6 +435,53 @@ describe('Claude across a Host restart', { timeout: 20_000 }, () => {
     expect(second.queries).toHaveLength(1)
     await new Promise(resolve => setTimeout(resolve, 200))
     expect(second.followups).toEqual([])
+  })
+
+  it.each([
+    ['a known start time', 0],
+    ['a start time ahead of the clock', 3_600_000],
+    ['no readable start time', undefined],
+  ])('keeps the window of a newer process when an adopted, older Claude with %s reports its own', async (_case, ahead) => {
+    const root = fixtureRoot()
+    const first = harness(root)
+    const turn = first.supervisor.runTurn({ agent: first.agent, prompt: 'hi', model: 'opus' })
+    await until(() => first.queries.length === 1)
+    first.queries[0]!.push(init)
+    await until(() => first.queries[0]!.sent.length === 1)
+    first.queries[0]!.push(result('hello', first.queries[0]!.sent[0]!.uuid!))
+    await drain(await turn)
+    await first.supervisor.dispose()
+
+    const second = harness(root)
+    const other = { ...second.agent, id: 'new-session' } as unknown as Agent
+    const fresh = second.supervisor.runTurn({ agent: other, prompt: 'new', model: 'opus' })
+    await until(() => second.queries.length === 1 && second.queries[0]!.sent.length === 1)
+    second.queries[0]!.getContextUsage.mockResolvedValue({ rawMaxTokens: 680_000, maxTokens: 680_000, model: 'claude-opus-b' })
+    second.queries[0]!.push({ ...init, session_id: 'claude-2' } as unknown as SDKMessage)
+    second.queries[0]!.push({ ...result('new', second.queries[0]!.sent[0]!.uuid!), session_id: 'claude-2' } as unknown as SDKMessage)
+    await drain(await fresh)
+    await until(() => second.supervisor.contextWindow('opus') === 680_000)
+
+    // The kept Claude started before the new one, although this Host attached to it later.
+    const { dir } = detachedKeepers(join(root, 'keepers'))[0]!
+    const info = join(dir, 'keeper.json')
+    if (ahead !== undefined) {
+      const known = readKeeperInfo(dir)!
+      writeFileSync(info, JSON.stringify({ ...known, startedAt: known.startedAt + ahead }))
+    }
+    await second.supervisor.adoptKeepers(async () => {
+      if (ahead === undefined) renameSync(info, `${info}.away`)
+      return second.agent
+    }, join(root, 'keepers'))
+    if (ahead === undefined) renameSync(`${info}.away`, info)
+    const kept = second.supervisor.runTurn({ agent: second.agent, prompt: 'again', model: 'opus' })
+    await until(() => second.queries.length === 2 && second.queries[1]!.sent.length === 1)
+    second.queries[1]!.getContextUsage.mockResolvedValue({ rawMaxTokens: 340_000, maxTokens: 340_000, model: 'claude-opus-a' })
+    second.queries[1]!.push(init)
+    second.queries[1]!.push(result('again', second.queries[1]!.sent[0]!.uuid!))
+    await drain(await kept)
+    await until(() => second.supervisor.contextWindow('claude-opus-a') === 340_000)
+    expect(second.supervisor.contextWindow('opus')).toBe(680_000)
   })
 
   it('adopts an idle Claude as idle although a steered prompt was folded into the last turn', async () => {

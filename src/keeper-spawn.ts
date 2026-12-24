@@ -10,6 +10,11 @@ import { attachKeeper, keeperSocketPath, readKeeperInfo, writeKeeperSpec, type K
 import type { KeeperSpec } from './keeper.ts'
 import type { ClaudeProcess } from './spawn.ts'
 
+interface PromptWriteTiming {
+  sdkWriteMs?: number
+  keeperWriteMs?: number
+}
+
 /**
  * Claude Code started through a keeper (keeper.ts) instead of as a child of
  * the Host. The process lives outside the Host's
@@ -282,7 +287,7 @@ const SDK_INTERNAL_TYPES = new Set(['control_response', 'control_request', 'cont
 /** What a stdout line means for acknowledging it: whether the SDK yields
  *  it as a message, the id of a control request it must answer, or the id
  *  of a request Claude cancelled. */
-function lineKind(line: string): { yields: boolean; awaits?: string; cancels?: string } {
+function lineKind(line: string): { yields: boolean; awaits?: string; cancels?: string; answers?: string } {
   let value: unknown
   try {
     value = JSON.parse(line)
@@ -292,6 +297,12 @@ function lineKind(line: string): { yields: boolean; awaits?: string; cancels?: s
   if (typeof value !== 'object' || value === null) return { yields: false }
   const record = value as { type?: unknown; request_id?: unknown }
   const id = typeof record.request_id === 'string' ? record.request_id : undefined
+  if (record.type === 'control_response' && 'response' in value) {
+    const response = value.response
+    if (response && typeof response === 'object' && 'request_id' in response && typeof response.request_id === 'string') {
+      return { yields: false, answers: response.request_id }
+    }
+  }
   if (record.type === 'control_request' && id !== undefined) return { yields: false, awaits: id }
   if (record.type === 'control_cancel_request' && id !== undefined) return { yields: false, cancels: id }
   return { yields: !SDK_INTERNAL_TYPES.has(String(record.type)) }
@@ -411,6 +422,56 @@ export class KeeperClaudeProcess extends EventEmitter implements ClaudeProcess {
   readonly #answered = new Set<string>()
   #ack: ((n: number) => void) | undefined
 
+  // Keep the correlation key until the reply. Never expose it to the supervisor.
+  #initialize: { id: string; sent: number } | { sent: number; received: number } | undefined
+
+  get initializeSpan(): { readonly sent: number; readonly received: number } | undefined {
+    const span = this.#initialize
+    return span && 'received' in span ? span : undefined
+  }
+
+  #initializeId(text: string): string | undefined {
+    if (this.#initialize || !text.includes('initialize')) return
+    for (const line of text.split('\n')) {
+      if (!line.includes('initialize')) continue
+      let value: unknown
+      try {
+        value = JSON.parse(line)
+      } catch {
+        // Forward incomplete frames without timing them.
+        continue
+      }
+      if (!value || typeof value !== 'object' || !('type' in value) || value.type !== 'control_request'
+        || !('request_id' in value) || typeof value.request_id !== 'string' || !('request' in value)) continue
+      const request = value.request
+      if (request && typeof request === 'object' && 'subtype' in request && request.subtype === 'initialize') return value.request_id
+    }
+  }
+
+  #prompt: { uuid: string; timing: PromptWriteTiming; submitted: number } | undefined
+
+  measurePrompt(uuid: string, timing: PromptWriteTiming, submitted: number): void {
+    this.#prompt = { uuid, timing, submitted }
+  }
+
+  #matchPrompt(text: string): { timing: PromptWriteTiming; submitted: number } | undefined {
+    const pending = this.#prompt
+    if (!pending || !text.includes(pending.uuid)) return
+    for (const line of text.split('\n')) {
+      if (!line.includes(pending.uuid)) continue
+      let frame: { type?: unknown; uuid?: unknown } | null
+      try {
+        frame = JSON.parse(line)
+      } catch {
+        // A partial SDK frame still goes through unchanged, without a timing sample.
+        continue
+      }
+      if (frame?.type !== 'user' || frame.uuid !== pending.uuid) continue
+      this.#prompt = undefined
+      return pending
+    }
+  }
+
   constructor(started: { readonly dir: string; readonly connection: Promise<KeeperConnection> }, signal?: AbortSignal) {
     super()
     this.dir = started.dir
@@ -420,10 +481,16 @@ export class KeeperClaudeProcess extends EventEmitter implements ClaudeProcess {
       write: (chunk: Buffer | string, _encoding, done) => {
         this.#connection.then(connection => {
           const text = chunk.toString()
-          if (!connection.write(text)) {
+          const sample = this.#matchPrompt(text)
+          const id = this.#initializeId(text)
+          const initializing = id === undefined ? undefined : { id, sent: performance.now() }
+          const elapsed = sample ? performance.now() - sample.submitted : undefined
+          if (!connection.write(text, sample ? ms => { sample.timing.keeperWriteMs = ms } : undefined)) {
             done(new Error('dsh-claude: the keeper connection is closed'))
             return
           }
+          if (initializing) this.#initialize = initializing
+          if (sample && elapsed !== undefined) sample.timing.sdkWriteMs = elapsed
           for (const id of answeredRequestIds(text)) this.#answered.add(id)
           this.#settle(false)
           done()
@@ -443,8 +510,13 @@ export class KeeperClaudeProcess extends EventEmitter implements ClaudeProcess {
       // A line is acknowledged only once the plugin has handled its message:
       // a Host that unloads before that leaves it for the next one to replay.
       connection.onOut((line, n) => {
+        const init = this.#initialize
+        const received = init && 'id' in init ? performance.now() : undefined
         this.stdout.write(`${line}\n`)
         const kind = lineKind(line)
+        if (received !== undefined && init && 'id' in init && kind.answers === init.id) {
+          this.#initialize = { sent: init.sent, received }
+        }
         if (kind.cancels !== undefined) this.#answered.add(kind.cancels)
         this.#unconsumed.push({ n, yields: kind.yields, ...(kind.awaits === undefined ? {} : { awaits: kind.awaits }) })
         this.#settle(false)

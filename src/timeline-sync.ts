@@ -10,7 +10,13 @@
  *  and its parent task in metadata.parent. Each Claude
  *  task list (one per Claude session id) owns its trees: the tree description
  *  carries the list key, because a new list numbers its tasks from 1 again
- *  and would otherwise overwrite the tasks of the last one. */
+ *  and would otherwise overwrite the tasks of the last one.
+ *
+ *  A tree made with timeline_tree has no list key and can hold the tasks of
+ *  its author and of several lists. When metadata.tree names one, the tasks go
+ *  there, and each task's id carries the key instead (sharedPrefix). Not in
+ *  the mode `tool`: Claude writes to its tasks by id there and does not know
+ *  the key, so they stay in a tree of the list. */
 import type { ClaudeTaskRecord } from './claude-tasks.ts'
 
 export const CLAUDE_TODO_TREE_TITLE = 'Claude 待办'
@@ -105,6 +111,10 @@ function treeOwner(tree: Pick<TreeSnapshot, 'title' | 'description'>): string | 
   return tree.title === CLAUDE_TODO_TREE_TITLE ? null : undefined
 }
 
+/** How the ids of a list's tasks start: in its own trees, and in a tree it shares. */
+const OWN_PREFIX = 'claude-'
+const sharedPrefix = (key: string): string => `${OWN_PREFIX}${key}-`
+
 /** The tree status a task should have: blocked while a task it waits for is unfinished. */
 function wantedStatus(record: ClaudeTaskRecord, byId: ReadonlyMap<string, ClaudeTaskRecord>, mode: TimelineProgressMode): TreeStatus {
   const status = TREE_STATUS[record.status]
@@ -127,7 +137,7 @@ function wantedDone(record: ClaudeTaskRecord, status: TreeStatus): readonly [num
 
 /** The tree parent of each record: its Claude parent when that one is in the
  *  same records and no cycle leads back to it, else null. */
-function parentsOf(records: readonly ClaudeTaskRecord[]): ReadonlyMap<string, string | null> {
+function parentsOf(records: readonly ClaudeTaskRecord[], prefix: string): ReadonlyMap<string, string | null> {
   const byId = new Map(records.map(record => [record.id, record]))
   const result = new Map<string, string | null>()
   for (const record of records) {
@@ -139,18 +149,32 @@ function parentsOf(records: readonly ClaudeTaskRecord[]): ReadonlyMap<string, st
       seen.add(at)
       if (!byId.has(at)) break
     }
-    result.set(record.id, parent === undefined ? null : `claude-${parent}`)
+    result.set(record.id, parent === undefined ? null : `${prefix}${parent}`)
   }
   return result
 }
 
+/** The tree parent of each record after a write. Status mode copies no
+ *  structure, so there it is the one in the tree: another record, or a live
+ *  task that someone else wrote. */
+function parentsAfter(records: readonly ClaudeTaskRecord[], tree: Pick<TreeSnapshot, 'tasks'> | undefined, mode: TimelineProgressMode, prefix: string): ReadonlyMap<string, string | null> {
+  if (mode !== 'status') return parentsOf(records, prefix)
+  const known = new Map((tree?.tasks ?? []).map(task => [task.id, task]))
+  const listed = new Set(records.map(record => `${prefix}${record.id}`))
+  const stays = (parent: string): boolean => listed.has(parent) || (!parent.startsWith(prefix) && known.get(parent)?.status !== 'retired')
+  return new Map(records.map(record => {
+    const parent = known.get(`${prefix}${record.id}`)?.parent ?? null
+    return [record.id, parent !== null && stays(parent) ? parent : null]
+  }))
+}
+
 /** Records in an order where each parent comes before its children. */
-function parentsFirst(records: readonly ClaudeTaskRecord[], parents: ReadonlyMap<string, string | null>): ClaudeTaskRecord[] {
-  const byTreeId = new Map(records.map(record => [`claude-${record.id}`, record]))
+function parentsFirst(records: readonly ClaudeTaskRecord[], parents: ReadonlyMap<string, string | null>, prefix: string): ClaudeTaskRecord[] {
+  const byTreeId = new Map(records.map(record => [`${prefix}${record.id}`, record]))
   const placed = new Set<string>()
   const ordered: ClaudeTaskRecord[] = []
   const place = (record: ClaudeTaskRecord): void => {
-    const id = `claude-${record.id}`
+    const id = `${prefix}${record.id}`
     if (placed.has(id)) return
     placed.add(id)
     const parent = parents.get(record.id)
@@ -164,11 +188,13 @@ function parentsFirst(records: readonly ClaudeTaskRecord[], parents: ReadonlyMap
 
 /** The timeline_tasks patches that bring one tree to the records that belong
  *  in it. A task that left the list is retired, unless it was done: a
- *  finished task stays in the tree as history. */
+ *  finished task stays in the tree as history. Only ids that start with
+ *  `prefix` are this list's. */
 export function treePatches(
   records: readonly ClaudeTaskRecord[],
   tree: Pick<TreeSnapshot, 'tasks'> | undefined,
   mode: TimelineProgressMode = 'status',
+  prefix = OWN_PREFIX,
 ): Record<string, unknown>[] {
   const known = new Map((tree?.tasks ?? []).map(task => [task.id, task]))
   const byId = new Map(records.map(record => [record.id, record]))
@@ -176,27 +202,28 @@ export function treePatches(
   const listed = new Set<string>()
   const rich = mode !== 'status'
   const withMetadata = mode === 'metadata'
-  // Structure is part of the richer modes; status mode stays a flat list.
-  const parents = rich ? parentsOf(records) : new Map<string, string | null>()
+  const parents = parentsAfter(records, tree, mode, prefix)
   // A task with children is a group: the Timeline derives its status and
   // progress and refuses the whole batch when a patch sets them.
   // The Timeline counts every live child in the tree, also finished ones that
   // left the list and ones the user added.
-  const listedIds = new Set(records.map(record => `claude-${record.id}`))
+  const listedIds = new Set(records.map(record => `${prefix}${record.id}`))
   const groups = new Set([
     ...[...parents.values()].filter((parent): parent is string => parent !== null),
     ...[...known.values()].filter(task => task.status !== 'retired' && !listedIds.has(task.id) && typeof task.parent === 'string').map(task => task.parent!),
   ])
-  for (const record of parentsFirst(records, parents)) {
-    const id = `claude-${record.id}`
+  for (const record of parentsFirst(records, parents, prefix)) {
+    const id = `${prefix}${record.id}`
     listed.add(id)
     const before = known.get(id)
     const group = groups.has(id)
     const parent = parents.get(record.id) ?? null
     const wanted = wantedStatus(record, byId, mode)
     // Units already in the tree (Claude wrote them with timeline_tasks) mean
-    // the work started; the Timeline refuses units on a pending task.
-    const status = wanted === 'pending' && (before?.done?.[0] ?? 0) > 0 ? before!.status : wanted
+    // the work started; the Timeline refuses units on a pending task. A task
+    // that comes back to this tree keeps its units too.
+    const started = before?.status === 'retired' ? 'active' : before?.status
+    const status = wanted === 'pending' && started !== undefined && (before?.done?.[0] ?? 0) > 0 ? started : wanted
     const title = clip(record.subject, TITLE_MAX)
     const description = rich ? clip(record.description ?? '', DESCRIPTION_MAX) : undefined
     const activeNote = rich && !group && status === 'active' && record.activeForm !== undefined ? clip(record.activeForm, NOTE_MAX) : undefined
@@ -222,7 +249,7 @@ export function treePatches(
     // a rename too costs nothing and keeps the atomic batch from a refusal.
     if (before.title !== title) { patch.title = title; notes.push('Claude Code: renamed') }
     if (description !== undefined && (before.description ?? '') !== description) patch.description = description
-    if (rich && (before.parent ?? null) !== parent) { patch.parent = parent; notes.push('Claude Code: moved') }
+    if ((before.parent ?? null) !== parent) { patch.parent = parent; notes.push('Claude Code: moved') }
     if (!group && before.status !== status) { patch.status = status; notes.push(STATUS_NOTE[status]) }
     if (done !== undefined && (before.done?.[0] !== done[0] || before.done?.[1] !== done[1])) {
       patch.done = done
@@ -244,7 +271,7 @@ export function treePatches(
     }
   }
   const retiring = new Set([...known.values()]
-    .filter(task => task.id.startsWith('claude-') && !listed.has(task.id) && task.status !== 'retired' && task.status !== 'done')
+    .filter(task => task.id.startsWith(prefix) && !listed.has(task.id) && task.status !== 'retired' && task.status !== 'done')
     .map(task => task.id))
   for (const id of retiring) {
     // The Timeline refuses a retired parent with live children. Unfinished
@@ -252,13 +279,21 @@ export function treePatches(
     // moves to the top level to stay as history. Others (the user's) go
     // with the subtree.
     const children = [...known.values()].filter(child => child.parent === id && child.status !== 'retired' && !listed.has(child.id) && !retiring.has(child.id))
-    for (const child of children.filter(child => child.id.startsWith('claude-') && child.status === 'done')) {
+    for (const child of children.filter(child => child.id.startsWith(prefix) && child.status === 'done')) {
       patches.push({ id: child.id, parent: null, note: 'Claude Code: moved' })
     }
-    const others = children.some(child => !child.id.startsWith('claude-') || child.status !== 'done')
+    const others = children.some(child => !child.id.startsWith(prefix) || child.status !== 'done')
     patches.push({ id, status: 'retired', note: STATUS_NOTE.retired, ...(others ? { subtree: true } : {}) })
   }
   return patches
+}
+
+/** Retired tasks of the tree that are the parent of a record. The Timeline
+ *  refuses a live task below a retired one, and a status for a task with live
+ *  children, so they come back in a write of their own, without children. */
+function retiredParents(records: readonly ClaudeTaskRecord[], tree: Pick<TreeSnapshot, 'tasks'>, mode: TimelineProgressMode, prefix: string): ReadonlySet<string> {
+  const parents = new Set(parentsAfter(records, tree, mode, prefix).values())
+  return new Set(tree.tasks.filter(task => task.status === 'retired' && parents.has(task.id)).map(task => task.id))
 }
 
 /** Bring the trees of one Claude task list to its records. Each record goes
@@ -305,14 +340,37 @@ export async function syncClaudeTree(
     if (owner === undefined) continue
     if (owner === key || (owner === null && (key === '' || sameList(tree)))) own.set(tree.title, tree)
   }
-  // Trees this list owns that no record names any more still get their
-  // unfinished tasks retired.
-  for (const title of own.keys()) if (!byTitle.has(title)) byTitle.set(title, [])
+  const shared = key === '' ? [] : trees.filter(tree => treeOwner(tree) === undefined)
+  const holdsTasks = (tree: TreeSnapshot): boolean => tree.tasks.some(task => task.id.startsWith(sharedPrefix(key)))
+  // A shared tree comes before an own one: a second tree of the same title
+  // would split one plan. A removed tree that held tasks of this list stays
+  // removed, and no other one is started in its place.
+  const treeFor = (title: string): (TreeSnapshot & { removed: boolean }) | undefined => {
+    const named = mode === 'tool' ? [] : shared.filter(tree => tree.title === title)
+    const live = named.filter(tree => !tree.removed)
+    return live.findLast(holdsTasks) ?? live.at(-1) ?? own.get(title) ?? named.findLast(holdsTasks)
+  }
+  const work = [...byTitle].map(([title, group]) => ({ title, group, target: treeFor(title) }))
+  // Trees with tasks of this list that no record names any more still get
+  // their unfinished tasks retired.
+  const targeted = new Set(work.map(({ target }) => target?.id))
+  for (const tree of [...own.values(), ...shared.filter(holdsTasks)]) if (!targeted.has(tree.id)) work.push({ title: tree.title, group: [], target: tree })
   const failures: string[] = []
-  for (const [title, group] of byTitle) {
-    let tree: Pick<TreeSnapshot, 'id' | 'tasks'> | undefined = own.get(title)
-    if (own.get(title)?.removed === true) continue
-    const patches = treePatches(group, tree, mode)
+  for (const { title, group, target } of work) {
+    if (target?.removed === true) continue
+    // The tasks of a tree that no record names moved to another one. If that
+    // write failed, this tree is the only one that shows them.
+    if (group.length === 0 && failures.length > 0) continue
+    const prefix = target !== undefined && treeOwner(target) === undefined ? sharedPrefix(key) : OWN_PREFIX
+    let tree: Pick<TreeSnapshot, 'id' | 'tasks'> | undefined = target
+    const back = target === undefined ? new Set<string>() : retiredParents(group, target, mode, prefix)
+    if (target !== undefined && back.size > 0) {
+      const alone = { parent: null, status: 'active' as const, note: STATUS_NOTE.active }
+      const restored = await call('timeline_tasks', { tree: target.id, tasks: [...back].map(id => ({ id, ...alone })) })
+      if (restored.isError) { failures.push(`timeline_tasks ${title}: ${restored.text}`); continue }
+      tree = { id: target.id, tasks: target.tasks.map(task => back.has(task.id) ? { ...task, ...alone } : task) }
+    }
+    const patches = treePatches(group, tree, mode, prefix)
     if (patches.length === 0) continue
     // One tree that fails does not hold the others back.
     if (tree === undefined) {

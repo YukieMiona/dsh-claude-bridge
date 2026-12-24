@@ -936,6 +936,37 @@ describe('DSH stream mapping under the native renderer', () => {
     ])
   })
 
+  it('drops retracted prose from the text buffer when no tool rows draw the turn', async () => {
+    const adapter = nativeAdapter([
+      { type: 'text-delta', text: 'Draft answer.' },
+      { type: 'live-reset', retracted: 13 },
+      { type: 'text-delta', text: 'Final answer.' },
+      { type: 'complete', text: 'Final answer.' },
+    ])
+    const chunks = []
+    for await (const chunk of adapter.stream(options())) chunks.push(chunk)
+    const settled = chunks.filter(chunk => chunk.type === 'block-end').map(chunk => (chunk as { block: { text: string } }).block.text)
+    expect(settled).toEqual(['', 'Final answer.'])
+  })
+
+  it('keeps the prose before a retracted tail in the text buffer and draws it again', async () => {
+    const adapter = nativeAdapter([
+      { type: 'text-delta', text: 'Let me check.' },
+      { type: 'text-delta', text: 'Draft answer.' },
+      { type: 'live-reset', retracted: 13 },
+      { type: 'text-delta', text: 'Final answer.' },
+      { type: 'complete', text: 'Final answer.' },
+    ])
+    const chunks = []
+    for await (const chunk of adapter.stream(options())) chunks.push(chunk)
+    const settled = chunks.filter(chunk => chunk.type === 'block-end').map(chunk => (chunk as { block: { text: string } }).block.text)
+    expect(settled).toEqual(['', 'Let me check.Final answer.'])
+    // The kept prose is drawn again in the new live block, ahead of the rewrite.
+    const deltas = chunks.filter(chunk => chunk.type === 'text-delta') as { index: number; text: string }[]
+    const last = deltas.at(-1)!.index
+    expect(deltas.filter(chunk => chunk.index === last).map(chunk => chunk.text).join('')).toBe('Let me check.Final answer.')
+  })
+
   it('puts a paragraph break in the live block after a call that kept its prose', async () => {
     const adapter = nativeAdapter([
       { type: 'live-text', text: 'Done.' },

@@ -89,7 +89,12 @@ export function mountClaudeSteering(
       // The same builder an ordinary send uses, so image limits and the wording
       // a file arrives with cannot drift between a steered message and a turn.
       const prompt = await resolveDirectUserPrompt([message], attachments as SteeringAttachments)
-      if (supervisor.deliverSteering(sessionId, prompt, [message.id as string]) === 'delivered') {
+      const outcome = supervisor.deliverSteering(sessionId, prompt, [message.id as string])
+      if (outcome === 'next-turn') {
+        agent.inbox.append('next-turn', message)
+        return
+      }
+      if (outcome === 'delivered') {
         await record(agent, message)
         return
       }

@@ -50,7 +50,7 @@ import { registerClaudeClientDiagnosticsRoute } from './client-diagnostics-route
 import { registerClaudeRewindRoute } from './rewind-routes.ts'
 import { registerClaudeRecapRoute } from './away-summary-routes.ts'
 import { summarizeAway } from './away-summary.ts'
-import { awaySummaryOn } from './live-settings.ts'
+import { awaySummaryOn, awaySummaryRoute } from './live-settings.ts'
 import { registerClaudeBackgroundTaskRoute } from './background-task-routes.ts'
 import { registerClaudePermissionModeRoute } from './permission-mode-routes.ts'
 import { claudePermissionMode, type ClaudePermissionModeView, type ClaudePermissionSelector } from './permission-mode.ts'
@@ -95,8 +95,8 @@ const GATEWAY_MODELS_REFRESH_MS = 10 * 60 * 1_000
 const GATEWAY_MODELS_RETRY_MS = 30_000
 const SCOPE_RETRY_MS = 500
 const MAX_CATALOG_RETRIES = 3
-// MAX_EXTRA_REPOSITORIES is bounded: each extra checkout costs a git chain and
-// a `gh pr view` per sweep. A fan-out over every backend service is the largest real case.
+// MAX_EXTRA_REPOSITORIES is bounded: each extra checkout costs a git chain per
+// sweep, and each extra repository a GitHub query. A fan-out over every backend service is the largest real case.
 const MAX_SCOPE_RETRIES = 24
 
 export function mountClaudeMetadata(
@@ -834,7 +834,10 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     const extraRepositoriesForClaudeSession = async (sessionId: string, activities: readonly ClaudeActivityEvent[]): Promise<readonly RepositoryStatus[]> => {
       const cwd = cwdForClaudeSession(sessionId)
       if (cwd === undefined) return []
-      const [own, ownStatus] = await Promise.all([repositoryStatus.rootOf(cwd), repositoryStatus.inspect(cwd)])
+      // Not awaited yet: the other checkouts are inspected alongside it, so
+      // those of one repository share a single GitHub query.
+      const inspected = repositoryStatus.inspect(cwd)
+      const own = await repositoryStatus.rootOf(cwd)
       const touched = await touchedRepositoryRoots(touchedFilePaths(activities), own ?? cwd, directory => repositoryStatus.rootOf(directory), MAX_EXTRA_REPOSITORIES)
       // The repository's other worktrees too: a teammate agent's edits are in
       // its own process, not in this session's tool calls, and a worktree
@@ -849,7 +852,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       // same repository the session went through, even one back on its base
       // branch, is still where gh can merge it or read its checks from.
       const covered = new Set(checkouts.map(status => `${status.remote?.toLowerCase()}#${status.pullRequest?.number}`))
-      const pullRequests = touchedPullRequests(activities, ownStatus.remote)
+      const pullRequests = touchedPullRequests(activities, (await inspected).remote)
         .filter(item => !covered.has(`${item.repository}#${item.number}`))
         .slice(0, Math.max(0, MAX_EXTRA_REPOSITORIES - checkouts.length))
       // Clones stand side by side: the session's own next to the user's other
@@ -929,7 +932,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         const agent = claudeAgent(sessionId)
         return agent === undefined ? undefined : pluginRecordWriter(agent.session)
       },
-      summarize: context => summarizeAway(supervisorConfig.executablePath, { context }),
+      summarize: context => summarizeAway(supervisorConfig.executablePath, { context, route: awaySummaryRoute() }),
     })
     registerPlanUsageRoute(webCtx, async fetchedAt => {
       const quotas = await readGatewayQuotas(fetchedAt)
