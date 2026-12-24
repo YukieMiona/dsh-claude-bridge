@@ -537,7 +537,7 @@ export class ClaudeCodeAdapter extends LlmAdapter {
           await resolveInputs(fresh, this.#attachments, options.signal),
           fresh.flatMap(message => typeof message.id === 'string' ? [message.id] : []),
         )
-      if (next !== undefined && steered !== 'unavailable') {
+      if (next !== undefined && (steered === 'none' || steered === 'delivered')) {
         this.#supervisor.continueTurn(agent, options.signal)
         yield* this.#drain(pending.events, true, options.signal, agent)
         return

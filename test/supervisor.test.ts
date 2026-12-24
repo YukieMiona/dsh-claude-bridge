@@ -227,12 +227,13 @@ class DeferredImportSidecar extends ClaudeSidecarRepository {
   }
 }
 
-const init = (sessionId = 'claude-session-1', cwd = '/workspace') => ({
+const init = (sessionId = 'claude-session-1', cwd = '/workspace', model?: string) => ({
   type: 'system',
   subtype: 'init',
   session_id: sessionId,
   claude_code_version: '2.1.233',
   cwd,
+  ...(model === undefined ? {} : { model }),
 }) as SDKMessage
 
 const delta = (text: string) => ({
@@ -734,6 +735,181 @@ describe('Claude supervisor', () => {
     await runtime.dispose()
   })
 
+  describe('when a selector moves to another model or window', () => {
+    const usage = (model: string, rawMaxTokens: number) => ({
+      categories: [], totalTokens: 0, maxTokens: rawMaxTokens, rawMaxTokens, percentage: 0, gridRows: [], model,
+      memoryFiles: [], mcpTools: [], agents: [], isAutoCompactEnabled: true, apiUsage: null,
+    })
+    const published = async (runtime: ClaudeSupervisor) => {
+      const { agent } = fakeAgent()
+      const adapter = new ClaudeCodeAdapter(runtime, { currentInitiator: () => agent, get: () => agent }, { open: async () => { throw new Error('unused') } } as never, () => 'claude')
+      return (await adapter.resolveModel('claude', 'opus')).context?.contextWindow
+    }
+    const nextMillisecond = () => new Promise(resolve => setTimeout(resolve, 5))
+
+    it('publishes the new window after a turn on the model the CLI now reports', async () => {
+      const transport = factory()
+      const owner = fakeAgent()
+      const runtime = supervisor(transport.create)
+      const first = await runtime.runTurn({ agent: owner.agent, prompt: 'one', model: 'opus' })
+      const query = transport.queries[0]!
+      query.getContextUsage.mockResolvedValue(usage('claude-opus-a', 340_000))
+      query.push(init('claude-session-1', '/workspace', 'claude-opus-a'))
+      query.push(result('one'))
+      await collect(first)
+      await vi.waitFor(async () => expect(await published(runtime)).toBe(340_000))
+
+      // The refresh fails once: the known window stays, and the next turn asks again.
+      const second = await runtime.runTurn({ agent: owner.agent, prompt: 'two', model: 'opus' })
+      query.getContextUsage.mockRejectedValueOnce(new Error('probe unavailable'))
+      query.push(init('claude-session-1', '/workspace', 'claude-opus-b'))
+      query.push(result('two'))
+      await collect(second)
+      await vi.waitFor(() => expect(query.getContextUsage).toHaveBeenCalledTimes(2))
+      expect(await published(runtime)).toBe(340_000)
+
+      const third = await runtime.runTurn({ agent: owner.agent, prompt: 'three', model: 'opus' })
+      query.getContextUsage.mockResolvedValue(usage('claude-opus-b', 680_000))
+      query.push(init('claude-session-1', '/workspace', 'claude-opus-b'))
+      query.push(result('three'))
+      await collect(third)
+      await vi.waitFor(async () => expect(await published(runtime)).toBe(680_000))
+      expect(runtime.contextWindow('claude-opus-a')).toBe(340_000)
+      expect(query.getContextUsage).toHaveBeenCalledTimes(3)
+      await runtime.dispose()
+    })
+
+    it('takes the window of a newer process, also when an older one reports later', async () => {
+      const transport = factory()
+      const runtime = supervisor(transport.create)
+      const older = await runtime.runTurn({ agent: fakeAgent('older').agent, prompt: 'one', model: 'opus' })
+      await nextMillisecond()
+      const newer = await runtime.runTurn({ agent: fakeAgent('newer').agent, prompt: 'two', model: 'opus' })
+      const [olderQuery, newerQuery] = [transport.queries[0]!, transport.queries[1]!]
+      olderQuery.getContextUsage.mockResolvedValue(usage('claude-opus-a', 340_000))
+      // The same model, another configured window.
+      newerQuery.getContextUsage.mockResolvedValue(usage('claude-opus-a', 420_000))
+
+      newerQuery.push(init('newer-session', '/workspace', 'claude-opus-a'))
+      newerQuery.push(result('two', 'newer-session'))
+      await collect(newer)
+      await vi.waitFor(async () => expect(await published(runtime)).toBe(420_000))
+
+      olderQuery.push(init('older-session', '/workspace', 'claude-opus-a'))
+      olderQuery.push(result('one', 'older-session'))
+      await collect(older)
+      await vi.waitFor(() => expect(olderQuery.getContextUsage).toHaveBeenCalledTimes(1))
+      await nextMillisecond()
+      expect(await published(runtime)).toBe(420_000)
+      expect(runtime.contextWindow('claude-opus-a')).toBe(420_000)
+
+      await nextMillisecond()
+      const newest = await runtime.runTurn({ agent: fakeAgent('newest').agent, prompt: 'three', model: 'opus' })
+      transport.queries[2]!.getContextUsage.mockResolvedValue(usage('claude-opus-b', 680_000))
+      transport.queries[2]!.push(init('newest-session', '/workspace', 'claude-opus-b'))
+      transport.queries[2]!.push(result('three', 'newest-session'))
+      await collect(newest)
+      await vi.waitFor(async () => expect(await published(runtime)).toBe(680_000))
+      await runtime.dispose()
+    })
+
+    it('takes the window of the later process when the clock was set back', async () => {
+      const transport = factory()
+      const runtime = supervisor(transport.create)
+      const real = Date.now
+      const older = await runtime.runTurn({ agent: fakeAgent('older').agent, prompt: 'one', model: 'opus' })
+      const clock = vi.spyOn(Date, 'now').mockImplementation(() => real() - 60_000)
+      try {
+        const newer = await runtime.runTurn({ agent: fakeAgent('newer').agent, prompt: 'two', model: 'opus' })
+        const [olderQuery, newerQuery] = [transport.queries[0]!, transport.queries[1]!]
+        olderQuery.getContextUsage.mockResolvedValue(usage('claude-opus-a', 340_000))
+        newerQuery.getContextUsage.mockResolvedValue(usage('claude-opus-a', 420_000))
+        newerQuery.push(init('newer-session', '/workspace', 'claude-opus-a'))
+        newerQuery.push(result('two', 'newer-session'))
+        await collect(newer)
+        await vi.waitFor(async () => expect(await published(runtime)).toBe(420_000))
+        olderQuery.push(init('older-session', '/workspace', 'claude-opus-a'))
+        olderQuery.push(result('one', 'older-session'))
+        await collect(older)
+        await vi.waitFor(() => expect(olderQuery.getContextUsage).toHaveBeenCalledTimes(1))
+        await nextMillisecond()
+        expect(await published(runtime)).toBe(420_000)
+      } finally {
+        clock.mockRestore()
+        await runtime.dispose()
+      }
+    })
+
+    it('asks again after an answer that holds no window', async () => {
+      const transport = factory()
+      const owner = fakeAgent()
+      const runtime = supervisor(transport.create)
+      const first = await runtime.runTurn({ agent: owner.agent, prompt: 'one', model: 'opus' })
+      const query = transport.queries[0]!
+      query.getContextUsage.mockResolvedValueOnce(usage('claude-opus-a', 0)).mockResolvedValue(usage('claude-opus-a', 340_000))
+      query.push(init('claude-session-1', '/workspace', 'claude-opus-a'))
+      query.push(result('one'))
+      await collect(first)
+      await vi.waitFor(() => expect(query.getContextUsage).toHaveBeenCalledTimes(1))
+      await nextMillisecond()
+      expect(await published(runtime)).toBeUndefined()
+      const second = await runtime.runTurn({ agent: owner.agent, prompt: 'two', model: 'opus' })
+      query.push(result('two'))
+      await collect(second)
+      await vi.waitFor(async () => expect(await published(runtime)).toBe(340_000))
+      await runtime.dispose()
+    })
+
+    it.each([
+      ['the same model', 'claude-opus-a', 340_000],
+      ['another model', 'claude-opus-b', 680_000],
+    ])('asks again when a question fails after another turn has ended on %s', async (_case, model, tokens) => {
+      const transport = factory()
+      const owner = fakeAgent()
+      const runtime = supervisor(transport.create)
+      const first = await runtime.runTurn({ agent: owner.agent, prompt: 'one', model: 'opus' })
+      const query = transport.queries[0]!
+      let fail = (_: Error): void => undefined
+      query.getContextUsage.mockImplementationOnce(() => new Promise((_resolve, reject) => { fail = reject }))
+      query.getContextUsage.mockResolvedValue(usage(model, tokens))
+      query.push(init('claude-session-1', '/workspace', 'claude-opus-a'))
+      query.push(result('one'))
+      await collect(first)
+      await vi.waitFor(() => expect(query.getContextUsage).toHaveBeenCalledTimes(1))
+      const second = await runtime.runTurn({ agent: owner.agent, prompt: 'two', model: 'opus' })
+      query.push(init('claude-session-1', '/workspace', model))
+      query.push(result('two'))
+      await collect(second)
+      await nextMillisecond()
+      fail(new Error('no answer'))
+      await vi.waitFor(async () => expect(await published(runtime)).toBe(tokens))
+      expect(query.getContextUsage).toHaveBeenCalledTimes(2)
+      await runtime.dispose()
+    })
+
+    it('does not hold the next turn back while it waits for the window', async () => {
+      const transport = factory()
+      const owner = fakeAgent()
+      const runtime = supervisor(transport.create)
+      const first = await runtime.runTurn({ agent: owner.agent, prompt: 'one', model: 'opus' })
+      const query = transport.queries[0]!
+      let answer = (_: ReturnType<typeof usage>): void => undefined
+      query.getContextUsage.mockImplementationOnce(() => new Promise(resolve => { answer = resolve as typeof answer }))
+      query.push(init('claude-session-1', '/workspace', 'claude-opus-a'))
+      query.push(result('one'))
+      await collect(first)
+      await vi.waitFor(() => expect(query.getContextUsage).toHaveBeenCalledTimes(1))
+      const second = await runtime.runTurn({ agent: owner.agent, prompt: 'two', model: 'opus' })
+      query.push(result('two'))
+      await expect(collect(second)).resolves.toContainEqual({ type: 'complete', text: 'two' })
+      // The turn that ended meanwhile did not ask a second time.
+      expect(query.getContextUsage).toHaveBeenCalledTimes(1)
+      answer(usage('claude-opus-a', 340_000))
+      await vi.waitFor(async () => expect(await published(runtime)).toBe(340_000))
+      await runtime.dispose()
+    })
+  })
+
   it('keeps a turn alive when the context window probe fails', async () => {
     const transport = factory()
     const owner = fakeAgent()
@@ -841,6 +1017,196 @@ describe('Claude supervisor', () => {
       }),
     }))
     await runtime.dispose()
+  })
+
+  it('separates cold handoff initialization from a later permission switch and stops sampling on exit', async () => {
+    const owner = fakeAgent()
+    let now = 0
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => now)
+    const intervals = vi.spyOn(globalThis, 'setInterval')
+    const cleared = vi.spyOn(globalThis, 'clearInterval')
+    const transport = factory()
+    let release = () => {}
+    const gate = new Promise<void>(resolve => { release = resolve })
+    const runtime = supervisor(args => {
+      const query = transport.create(args)
+      now += 12
+      const fake = transport.queries[0]!
+      const init = fake.initializationResult.getMockImplementation()!
+      fake.initializationResult.mockImplementationOnce(async () => { await gate; return init() })
+      fake.setPermissionMode.mockImplementation(async () => { now += 87; return undefined })
+      return query
+    })
+    try {
+      const cold = runtime.runTurn({ agent: owner.agent, prompt: 'cold' })
+      await vi.waitFor(() => expect(transport.queries[0]?.initializationResult).toHaveBeenCalledOnce())
+      now += 125
+      release()
+      const output = await cold
+      const query = transport.queries[0]!
+      query.push(init()); query.push(result('first'))
+      await collect(output)
+      const first = (await projection(runtime)).activities.find(row => row.kind === 'usage')?.usage?.handoff
+      expect(first).toMatchObject({ queryCreateMs: 12, initWaitMs: 125, initReadyMs: 137, prepareMs: 137,
+        initialReadMs: 0, legacyImportMs: 0, initialPermissionMs: 0, processEnvMs: 0, permissionReadMs: 0, permissionResolveMs: 0 })
+      expect(first).not.toHaveProperty('permissionSwitchMs')
+      expect(first).not.toHaveProperty('initRoundTripMs')
+      owner.events.push({ type: 'sandbox/mode', data: { mode: 'danger-full-access' }, seq: 2, time: Date.now() },
+        { type: 'turn/start', data: { turn: 2 }, seq: 3, time: Date.now() },
+        { type: 'step/start', data: { turn: 2, step: 1 }, seq: 4, time: Date.now() })
+      const warm = await runtime.runTurn({ agent: owner.agent, prompt: 'warm' })
+      query.push(result('second'))
+      await collect(warm)
+      expect(query.setPermissionMode).toHaveBeenCalledOnce()
+      const second = (await projection(runtime)).activities.find(row => row.turn === 2 && row.kind === 'usage')?.usage?.handoff
+      expect(second).toMatchObject({ initWaitMs: 0, permissionSwitchMs: 87, prepareMs: 87, loopLagMaxMs: 37 })
+      expect(second).not.toHaveProperty('queryCreateMs')
+      expect(second).not.toHaveProperty('initSentMs')
+      expect(second).not.toHaveProperty('initialPermissionMs')
+      await runtime.dispose()
+      await expect(runtime.runTurn({ agent: owner.agent, prompt: 'disposed' })).rejects.toThrow()
+      const probes = intervals.mock.calls.flatMap((args, i) => args[1] === 50 ? [intervals.mock.results[i]!.value] : [])
+      expect(probes.length).toBeGreaterThanOrEqual(2)
+      for (const probe of probes) expect(cleared).toHaveBeenCalledWith(probe)
+    } finally {
+      release()
+      cleared.mockRestore(); intervals.mockRestore(); clock.mockRestore()
+      await runtime.dispose()
+    }
+  })
+
+  it('attributes handoff waits once, only to the prompt that was submitted', async () => {
+    const transport = factory()
+    const owner = fakeAgent()
+    let now = 0
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => now)
+    const root = join(tmpdir(), `dsh-claude-supervisor-${randomUUID()}`)
+    sidecarRoots.push(root)
+    const store = new HookedSidecar(root, row => {
+      if (row.kind === 'status' && row.phase === 'started') now += 35
+    })
+    const clear = store.writePromptSuggestion.bind(store)
+    vi.spyOn(store, 'writePromptSuggestion').mockImplementation((id, value) => {
+      now += 15
+      return clear(id, value)
+    })
+    const runtime = supervisor(transport.create, 4, 60_000, store)
+    try {
+      const output = await runtime.runTurn({ agent: owner.agent, prompt: 'sample' })
+      const query = transport.queries[0]!
+      query.push(init())
+      query.push({ ...delta('child'), parent_tool_use_id: 'child' } as SDKMessage)
+      query.push(delta('  '))
+      query.push(delta('first'))
+      query.push(delta('second'))
+      query.push(result('firstsecond'))
+      await collect(output)
+      const history = await new ClaudeSidecarRepository({ root }).read('dsh-session-1')
+      const records = history.activities.filter(row => row.kind === 'usage')
+      expect(records).toHaveLength(1)
+      expect(records[0]?.usage?.handoff).toMatchObject({
+        admissionMs: 0, prepareMs: 0, readMs: 0, suggestionMs: 15, snapshotMs: 0, statusMs: 35, composeMs: 0,
+        submitMs: 50, firstTextMs: 0,
+      })
+      expect(records[0]?.usage?.handoff).not.toHaveProperty('keeperWriteMs')
+    } finally {
+      clock.mockRestore()
+      await runtime.dispose()
+    }
+  })
+
+  it('keeps the first main handoff milestones across later requests and ignores child and blank text', async () => {
+    const transport = factory()
+    const { agent } = fakeAgent()
+    const runtime = supervisor(transport.create)
+    let now = 0
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => now)
+    const original = AsyncQueue.prototype.next
+    const stamps = new WeakMap<object, number>()
+    const reader = vi.spyOn(AsyncQueue.prototype, 'next').mockImplementation(async function (this: AsyncQueue<unknown>) {
+      const r = await original.call(this)
+      if (!r.done && r.value && typeof r.value === 'object') now = stamps.get(r.value) ?? now
+      return r
+    })
+    try {
+      const output = await runtime.runTurn({ agent, prompt: 'sample' })
+      const query = transport.queries[0]!
+      const frame = (ms: number, event: Record<string, unknown>, parent: string | null = null) => {
+        const m = { type: 'stream_event', event, parent_tool_use_id: parent } as SDKMessage
+        stamps.set(m, ms)
+        query.push(m)
+      }
+      const start = { type: 'message_start', message: {} }
+      const prose = (text: string) => ({ type: 'content_block_delta', delta: { type: 'text_delta', text } })
+      query.push(init())
+      frame(2, start, 'child')
+      frame(3, prose('child prose'), 'child')
+      frame(7, start)
+      frame(9, { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } })
+      frame(12, prose('  '))
+      frame(26, prose('main'))
+      frame(38, start)
+      frame(41, prose('more'))
+      query.push(result('more'))
+      await collect(output)
+      const usage = (await projection(runtime)).activities.find(row => row.kind === 'usage')?.usage
+      expect(usage?.handoff).toMatchObject({ firstFrameMs: 7, firstBlockMs: 9, firstTextMs: 26 })
+    } finally {
+      reader.mockRestore()
+      clock.mockRestore()
+      await runtime.dispose()
+    }
+  })
+
+  it('records the first text time of a reply that only the result carries', async () => {
+    const transport = factory()
+    const { agent } = fakeAgent()
+    const runtime = supervisor(transport.create)
+    try {
+      const output = await runtime.runTurn({ agent, prompt: 'sample' })
+      const query = transport.queries[0]!
+      query.push(init())
+      query.push(result('only from the result'))
+      await collect(output)
+      const usage = (await projection(runtime)).activities.find(row => row.kind === 'usage')?.usage
+      expect(usage?.handoff?.firstTextMs).toEqual(expect.any(Number))
+    } finally {
+      await runtime.dispose()
+    }
+  })
+
+  it('times the first text at a result that arrives while the turn goes on', async () => {
+    const transport = factory()
+    const { agent } = fakeAgent()
+    const runtime = supervisor(transport.create)
+    let now = 0
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => now)
+    const original = AsyncQueue.prototype.next
+    const stamps = new WeakMap<object, number>()
+    const reader = vi.spyOn(AsyncQueue.prototype, 'next').mockImplementation(async function (this: AsyncQueue<unknown>) {
+      const r = await original.call(this)
+      if (!r.done && r.value && typeof r.value === 'object') now = stamps.get(r.value) ?? now
+      return r
+    })
+    try {
+      const output = await runtime.runTurn({ agent, prompt: 'sample' })
+      const query = transport.queries[0]!
+      query.push(init())
+      for (const [ms, message] of [
+        [50, { ...result('so far'), queued_turn_count: 1 } as unknown as SDKMessage],
+        [100, result('the end')],
+      ] as const) {
+        stamps.set(message, ms)
+        query.push(message)
+      }
+      await collect(output)
+      const usage = (await projection(runtime)).activities.find(row => row.kind === 'usage')?.usage
+      expect(usage?.handoff?.firstTextMs).toBe(50)
+    } finally {
+      reader.mockRestore()
+      clock.mockRestore()
+      await runtime.dispose()
+    }
   })
 
   it("times the main conversation's own output, leaving out tool runs and subagents", async () => {
@@ -1169,6 +1535,87 @@ describe('Claude supervisor', () => {
         }] },
       })
     })
+    await runtime.dispose()
+  })
+
+  const RESUME_PROMPT = '前一模型已达限额。请按最后一条用户指令继续，避免重复操作。'
+  const LIMIT_FAILURES: Record<string, readonly [text: string, terminalReason: string]> = {
+    'other error': ['API Error: 500', 'api_error'],
+    'deferred, then other error': ['API Error: 500', 'api_error'],
+    // The CLI's own wordings (2.1.353): the reason alone, and texts other than the 5-hour line.
+    'blocking_limit reason': ['Usage limit reached', 'blocking_limit'],
+    'usage limit text': ["You've hit your usage limit", 'api_error'],
+    'typographic apostrophe': ['You’ve reached your Fable limit for this week', 'api_error'],
+  }
+
+  it.each([
+    'switch', 'deferred', 'withdrawn', 'unchanged', 'cancelled', 'busy', 'new turn', 'gateway', 'other error',
+    'changed again', 'deferred and queued', 'deferred, then other error', 'blocking_limit reason', 'usage limit text',
+    'typographic apostrophe',
+  ])('handles a subscription limit after a model selection: %s', async scenario => {
+    const transport = factory()
+    const { agent } = fakeAgent()
+    const runtime = supervisor(transport.create)
+    const followup = vi.fn()
+    const selection = { provider: 'claude:auto', model: 'auto/gpt-6.3-astra' }
+    let current = selection
+    const pending = { id: 'new-input', content: [{ type: 'text', text: 'report progress' }] }
+    const queued = { id: 'queued-1', content: [{ type: 'text', text: 'queued message' }] }
+    const nextTurn: Array<{ id: string }> = scenario === 'busy' ? [queued] : []
+    let release!: () => void
+    const idle = new Promise<void>(resolve => { release = resolve })
+    Object.assign(agent, {
+      followup, whenIdle: () => idle, model: { current: () => current },
+      inbox: {
+        nextStep: [], nextTurn,
+        remove: (id: string) => {
+          const index = nextTurn.findIndex(item => item.id === id)
+          if (index >= 0) nextTurn.splice(index, 1)
+          return index >= 0
+        },
+      },
+    })
+    const output = await runtime.runTurn({ agent, prompt: 'original request', model: scenario === 'gateway' ? 'auto/other' : 'opus' })
+    if (scenario !== 'unchanged') agent.session.append('model/selection', selection)
+    const query = transport.queries[0]!
+    query.push(init())
+    if (['deferred', 'withdrawn', 'deferred and queued', 'deferred, then other error'].includes(scenario)) {
+      await vi.waitFor(() => expect(runtime.canSteer(agent.id)).toBe(true))
+      expect(runtime.deliverSteering(agent.id, 'report progress', [pending.id])).toBe('next-turn')
+      if (scenario !== 'withdrawn') nextTurn.push(pending)
+      // The owner queued another message behind the kept one.
+      if (scenario === 'deferred and queued') nextTurn.push(queued)
+    }
+    const [error, terminalReason] = LIMIT_FAILURES[scenario] ?? ["You've hit your 5-hour limit · resets 7:10am", 'api_error']
+    query.push({ ...result(error), is_error: true, terminal_reason: terminalReason } as SDKMessage)
+    await expect(collect(output)).rejects.toThrow(error)
+    expect(followup).not.toHaveBeenCalled()
+    agent.session.append('turn/end', { turn: 1, reason: { kind: scenario === 'cancelled' ? 'aborted' : 'error' } } as never)
+    if (scenario === 'new turn') agent.session.append('turn/start', { turn: 2 })
+    if (scenario === 'changed again') current = { provider: 'claude', model: 'opus' }
+    release()
+    await new Promise(resolve => setImmediate(resolve))
+    // Queued input opens the resumed turn; the tail is sent again to wake the driver in order.
+    const sent = scenario === 'deferred' ? pending
+      : scenario === 'busy' || scenario === 'deferred and queued' ? queued
+        : ['switch', 'blocking_limit reason', 'usage limit text', 'typographic apostrophe'].includes(scenario) ? RESUME_PROMPT
+          : undefined
+    expect(followup).toHaveBeenCalledTimes(sent === undefined ? 0 : 1)
+    if (typeof sent === 'string') expect(followup.mock.calls[0]![0].content[0].text).toBe(sent)
+    else if (sent !== undefined) expect(followup).toHaveBeenCalledWith(sent)
+    // A kept message waits in the queue after another error, as DSH keeps queued input after a failed turn.
+    if (scenario === 'deferred and queued' || scenario === 'deferred, then other error') expect(nextTurn).toEqual([pending])
+    if (sent !== undefined) {
+      expect(JSON.stringify(followup.mock.calls)).not.toContain('original request')
+      agent.session.append('turn/start', { turn: 2 })
+      agent.session.append('step/start', { turn: 2, step: 1 })
+      const next = await runtime.runTurn({ agent, prompt: followup.mock.calls[0]![0].content[0].text, model: selection.model })
+      expect(transport.queries).toHaveLength(2)
+      expect(transport.queries[1]!.options).toMatchObject({ resume: 'claude-session-1', model: selection.model })
+      transport.queries[1]!.push(init())
+      transport.queries[1]!.push(result('continued'))
+      await collect(next)
+    }
     await runtime.dispose()
   })
 

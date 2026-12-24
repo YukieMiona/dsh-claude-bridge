@@ -37,7 +37,7 @@ function fakeAgent(pending: UserMessage[]) {
 }
 
 function mount(
-  supervisor: { canSteer: () => boolean; deliverSteering: () => 'delivered' | 'unavailable' },
+  supervisor: { canSteer: () => boolean; deliverSteering: () => 'delivered' | 'unavailable' | 'next-turn' },
   native = false,
 ) {
   let listener: InboxListener | undefined
@@ -69,6 +69,16 @@ function mount(
 const settle = () => new Promise(resolve => { setTimeout(resolve, 0) })
 
 describe('steering bridge', () => {
+  it('keeps the original message for the selected gateway process', async () => {
+    const message = userMessage('report progress')
+    const agent = fakeAgent([message])
+    const { insert } = mount({ canSteer: () => true, deliverSteering: () => 'next-turn' }, true)
+    insert({ agent, message })
+    await settle()
+    expect(agent.inbox.append).toHaveBeenCalledExactlyOnceWith('next-turn', message)
+    expect(agent.session.append).not.toHaveBeenCalled()
+  })
+
   it('takes a steered message out of the inbox and hands it to the running turn', async () => {
     // Nothing else would: one DSH step is one whole Claude turn, so a message
     // left in the inbox waits for the turn it was meant to change.

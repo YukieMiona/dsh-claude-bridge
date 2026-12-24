@@ -34,6 +34,12 @@ describe('Claude SDK message normalization', () => {
     }))).toEqual([{ kind: 'init', sessionId: 'session-1', cliVersion: '2.1.233', cwd: '/workspace', namesPrompts: false }])
   })
 
+  it('reads the concrete model that a turn runs on', () => {
+    const system = { type: 'system', subtype: 'init', session_id: 'session-1', claude_code_version: '2.1.354', cwd: '/workspace' }
+    expect(normalizeSdkMessage(sdk({ ...system, model: 'claude-test-2' }))[0]).toMatchObject({ kind: 'init', model: 'claude-test-2' })
+    expect(normalizeSdkMessage(sdk(system))[0]).not.toHaveProperty('model')
+  })
+
   it('reads whether the CLI names the prompt each result answers, and when a prompt has ended', () => {
     expect(normalizeSdkMessage(sdk({
       type: 'system',

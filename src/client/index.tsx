@@ -19,17 +19,12 @@ import { claudeActivityStepDefinition, claudeCallDefinition, claudeProseDefiniti
 import { ClaudeActivityTail, type ClaudeActivityTailInjected } from './ClaudeActivityTail.tsx'
 import { ClaudeActivityNode, ClaudeCallNode, ClaudeProseNode, type ClaudeActivityNodeInjected } from './ClaudeActivityNode.tsx'
 import { ClaudeRecapNode } from './ClaudeRecapNode.tsx'
-import { setAwayRecapSetting, watchAwayRecap } from './away-recap.ts'
+import { watchAwayRecap } from './away-recap.ts'
 import { backgroundToolCall } from './background-task-api.ts'
 import { cachedExists, sessionFileAddress, type FileMentionSource } from './file-mentions.ts'
-import { ClaudeCodeSettings, isGlobalSettingsView, proseModeOf, type ClaudeCodeSettingsInjected, type PluginConfigForm } from './ClaudeCodeSettings.tsx'
-import { applyClaudeMarkdownTheme } from './markdown-theme.ts'
-import { applyLinkedRepositoriesMode, linkedRepositoriesModeOf } from './linked-repositories-mode.ts'
-import { applyDisplaySwitches } from './display-switches.ts'
-import { setQuotaAlertSettings } from './quota-alert.ts'
+import { ClaudeCodeSettings, startClientSettings, type ClaudeCodeSettingsInjected, type PluginConfigForm } from './ClaudeCodeSettings.tsx'
 import { ClaudeQuotaAlert, type ClaudeQuotaAlertInjected } from './ClaudeQuotaAlert.tsx'
-import { pluginRead, hostCallSignal } from './plugin-transport.ts'
-import { CLAUDE_GLOBAL_SETTINGS_PATH } from '../constants.ts'
+import { hostCallSignal } from './plugin-transport.ts'
 import { ClaudePlanHeaderAction, type ClaudePlanHeaderActionInjected } from './ClaudePlanHeaderAction.tsx'
 import { ClaudeRepositoryLine, ClaudeRepositoryStatus, type ClaudeRepositoryStatusInjected } from './ClaudeRepositoryStatus.tsx'
 import { ClaudeWorkingDock, type ClaudeWorkingDockInjected } from './ClaudeWorkingDock.tsx'
@@ -162,20 +157,6 @@ export function apply(ctx: Context): void {
   ctx.effect(() => ctx.locale.register(namespace, { zh, en }), 'dsh-claude: client copy')
   const t = ctx.locale.bind(namespace) as ClaudeCodeSettingsInjected['t']
   ctx.effect(() => restyleHostChrome(() => t('presetClaudeDescription')), 'dsh-claude: Host chrome restyling')
-  // The prose palette is a Client-side setting the Settings panel may never be
-  // opened to deliver, so read it once at boot. Deliberately unawaited and
-  // silently swallowed: a Host that cannot answer leaves the sheet on its
-  // default rather than blocking the rest of `apply`.
-  void pluginRead(CLAUDE_GLOBAL_SETTINGS_PATH, 'fast')
-    .then(payload => {
-      if (!isGlobalSettingsView(payload)) return
-      applyClaudeMarkdownTheme(proseModeOf(payload.settings))
-      applyLinkedRepositoriesMode(linkedRepositoriesModeOf(payload.settings))
-      applyDisplaySwitches(payload.settings)
-      setQuotaAlertSettings(payload.settings)
-      setAwayRecapSetting(payload.settings)
-    })
-    .catch(() => {})
   // A carrier that loses a line leaves the projection quietly behind the
   // server; the store resyncs itself, and says so here rather than letting a
   // finished tool group pulse forever with a clean log.
@@ -187,6 +168,7 @@ export function apply(ctx: Context): void {
   // needs a reload to relabel it; subscribe to the locale if anyone minds.
   ctx.effect(() => ctx.inputTriggers.registerSource(createClaudePromptSource(t('promptSource'))), 'dsh-claude: Claude prompt source')
   const sessions = ctx.get('sessions') as ISessions | undefined
+  ctx.effect(() => startClientSettings(sessions?.list), 'dsh-claude: client settings at boot')
   const workspaces = ctx.get('workspaces') as IWorkspaces | undefined
   // Desktop 0.1.2 split the Workspace runtime in two: the `workspaces`
   // controller kept create/delete/list, while `connectWorkspace` moved to a
