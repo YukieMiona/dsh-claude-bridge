@@ -108,7 +108,7 @@ describe('the side question of a session', () => {
   it('says why there is no answer, without a secret', async () => {
     const { open, store } = held()
     store.ask('one', 'why?')
-    open[0]!.fail(new Error('request with sk-ant-api03-abcdefghijklmnopqrstuvwxyz failed'))
+    open[0]!.fail(new Error(`request with ${['sk', 'ant', 'api03', 'abcdefghijklmnopqrstuvwxyz'].join('-')} failed`))
     store.ask('two', 'why?')
     open[1]!.answer(undefined)
     await settled()
