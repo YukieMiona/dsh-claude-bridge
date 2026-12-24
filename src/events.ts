@@ -146,8 +146,8 @@ const MAX_TRANSCRIPT_TEXT_CHARS = 64_000
 const MAX_DEPTH = 6
 const MAX_ARRAY_ITEMS = 40
 const MAX_OBJECT_KEYS = 60
-const REDACTED = '[REDACTED]'
-const TRUNCATED = '…[truncated]'
+export const REDACTED = '[REDACTED]'
+export const TRUNCATED = '…[truncated]'
 const SECRET_ASSIGNMENT = /((?:password|passwd|secret|token|api[_-]?key|authorization|credential|private[_-]?key|session[_-]?key)\s*(?:=|:)\s*)(?:"[^"]*"|'[^']*'|[^\s,;&]+)/giu
 const BEARER_TOKEN = /(\bbearer\s+)[A-Za-z0-9._~+/=-]+/giu
 const PREFIXED_TOKEN = /\b(?:sk-(?:ant-|proj-)?|xox[baprs]-|ghp_|github_pat_)[A-Za-z0-9_-]{8,}/giu

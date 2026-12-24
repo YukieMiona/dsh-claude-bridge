@@ -4,9 +4,10 @@ import type { RepositoryStatus } from '../repository-status.ts'
 import type { ClaudeCodeSettingsKey } from './locales.ts'
 import type { ClaudeClientProjection } from './projection.ts'
 import type { TurnTailOwnerProps } from '@deepseek-ai/dsh-client-ui-chat/client'
-import { ClaudeTurnUsage, ensureActivityCss } from './ClaudeActivityNode.tsx'
+import { ClaudeTranscriptFlow, ClaudeTurnUsage, ensureActivityCss } from './ClaudeActivityNode.tsx'
 import { panelRepositories } from './ClaudeDiffPanel.tsx'
 import { latestTurnUsage, selectClaudeTurn, turnChangesKey, type ClaudeTurnChanges } from './conversation-sidecar.ts'
+import { cutTurnProse, undrawnProse } from './undrawn-prose.ts'
 import { closingLine, closingReason } from './working-line.ts'
 
 export interface ClaudeActivityTailInjected {
@@ -19,22 +20,46 @@ export interface ClaudeActivityTailProps extends ClaudeActivityTailInjected, Pic
   useClaudeProjection: SnapshotSelectorHook<ClaudeClientProjection>
 }
 
+/** The foot of a Claude turn: the prose DSH had not drawn when it cut the turn
+ *  short, then what the turn changed and what it cost. */
+export function ClaudeActivityTail(props: ClaudeActivityTailProps) {
+  const marker = selectClaudeTurn(props)
+  if (marker === null) return null
+  return (
+    <>
+      {marker.drawn === undefined ? null : <UndrawnProse turn={marker.turn} drawn={marker.drawn} useClaudeProjection={props.useClaudeProjection} t={props.t} />}
+      {marker.proseOnly === true ? null : <TurnSummary {...props} turnNumber={marker.turn} />}
+    </>
+  )
+}
+
+function UndrawnProse({ turn, drawn, useClaudeProjection, t }: Pick<ClaudeActivityTailProps, 'useClaudeProjection' | 't'> & { turn: number; drawn: readonly string[] }) {
+  // The rows keep their identity while other turns stream, so the match runs
+  // only when this turn's prose changes.
+  const rows = useClaudeProjection(
+    value => cutTurnProse(value.activities, turn),
+    (left, right) => left.length === right.length && left.every((row, index) => row === right[index]),
+  )
+  const items = useMemo(
+    () => undrawnProse(rows, drawn).map(({ text }, ordinal) => ({ kind: 'text' as const, ordinal, text })),
+    [rows, drawn],
+  )
+  return items.length === 0 ? null : <ClaudeTranscriptFlow items={items} t={t} />
+}
+
 /** What the finished turn changed and what it cost. Background work is the
  *  Host's own session-header job list (see host-jobs.ts), not a launcher here. */
-export function ClaudeActivityTail({ turn, useClaudeProjection, t, openDiff }: ClaudeActivityTailProps) {
-  const matched = selectClaudeTurn({ turn })
-  const usage = useClaudeProjection(value => matched === null ? undefined : latestTurnUsage(value.activities, matched.turn))
+function TurnSummary({ turn, turnNumber, useClaudeProjection, t, openDiff }: ClaudeActivityTailProps & { turnNumber: number }) {
+  const usage = useClaudeProjection(value => latestTurnUsage(value.activities, turnNumber))
   // A string, so the tail re-renders only when this turn's changes do.
-  const changesKey = useClaudeProjection(value => matched === null || turn.end === undefined ? '' : turnChangesKey(value.activities, matched.turn))
+  const changesKey = useClaudeProjection(value => turn.end === undefined ? '' : turnChangesKey(value.activities, turnNumber))
   const repository = useClaudeProjection(value => value.repository)
   const repositories = useClaudeProjection(value => value.repositories)
   const finished = turn.end !== undefined
-  const turnNumber = matched?.turn
   const changes = useMemo(
-    () => turnNumber === undefined || !finished || changesKey === '' ? undefined : JSON.parse(changesKey) as ClaudeTurnChanges,
-    [changesKey, finished, turnNumber],
+    () => !finished || changesKey === '' ? undefined : JSON.parse(changesKey) as ClaudeTurnChanges,
+    [changesKey, finished],
   )
-  if (matched === null) return null
   const closing = turnClosing(turn, t)
   if (closing === undefined && usage === undefined && changes === undefined) return null
   ensureActivityCss()
