@@ -1,5 +1,5 @@
-import { lstat, readFile, stat } from 'node:fs/promises'
-import { isAbsolute, join, resolve, sep } from 'node:path'
+import { lstat, readFile, realpath, stat } from 'node:fs/promises'
+import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import type { SubprocessHandle, SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import { diffFuncnameArgs } from './diff-funcname.ts'
 import { toolPathEnv } from './spawn.ts'
@@ -30,6 +30,12 @@ const MAX_BRANCHES_PER_QUERY = 50
 /** How long an unchanged checkout keeps its diff. Bounds what the key cannot
  *  see: a git setting, or an edit made and undone while the diff was read. */
 const DIFF_REUSE_MS = 60_000
+/** How long an answer that only the files under `.git` can change is kept while
+ *  those files are the same. Bounds what their stamps cannot show, such as an
+ *  edit of the person's own Git configuration. Each Git process costs more
+ *  than its own work: the start blocks the Host, and longer the more memory
+ *  the Host holds. */
+const GIT_FACT_MS = 60_000
 
 /** The paths out of `git worktree list --porcelain`; bare and prunable entries have no checkout to show. */
 export function parseWorktreeList(output: string): readonly string[] {
@@ -125,6 +131,14 @@ async function collect(handle: SubprocessHandle): Promise<CommandResult> {
     stdout: stdout?.text ?? '',
     lossy: stdout?.lossy === true,
   }
+}
+
+/** Like `run`, for an answer that is kept: a process that was stopped, for
+ *  example by the clock, has given none. */
+async function answer(...args: Parameters<typeof run>): Promise<CommandResult> {
+  const result = await run(...args)
+  if (result.exitCode === null) throw new Error('git was stopped')
+  return result
 }
 
 async function run(
@@ -415,6 +429,46 @@ function branchPullRequest(connection: unknown, isDefaultBranch: boolean): Repos
 /** By the kind of a `git status --porcelain=v2` entry: changed, renamed, unmerged, untracked. */
 const FIELDS_BEFORE_PATH: Readonly<Record<string, number>> = { 1: 8, 2: 9, u: 10, '?': 1 }
 
+/** Tells one version of a file from the next. */
+async function stamp(path: string, read: typeof stat = stat): Promise<string> {
+  const file = await read(path, { bigint: true }).catch(() => undefined)
+  return file === undefined ? 'absent' : `${file.ino}:${file.size}:${file.mtimeNs}:${file.ctimeNs}`
+}
+
+/** Changes whenever `refs/remotes/origin/<branch>` can have moved: its own
+ *  file, the file it points to, and the two places where Git packs refs. */
+async function originRefStamp(commonDir: string, branch: string): Promise<string> {
+  const file = join(commonDir, 'refs/remotes/origin', branch)
+  const target = /^ref: (refs\/[^\0\r\n]+)/u.exec(await readFile(file, 'utf8').catch(() => ''))?.[1]
+  return (await Promise.all([
+    stamp(file),
+    ...(target === undefined || target.split('/').includes('..') ? [] : [stamp(join(commonDir, target))]),
+    stamp(join(commonDir, 'packed-refs')),
+    stamp(join(commonDir, 'reftable/tables.list')),
+    stamp(join(commonDir, 'shallow')),
+  ])).join('|')
+}
+
+/** Changes whenever Git can find another checkout around `cwd`: it takes the
+ *  nearest folder with a `.git`. That entry is made once per checkout, and its
+ *  own times change with each command, so only its identity and birth count. */
+async function placeStamp(cwd: string): Promise<string> {
+  const folders = [await realpath(cwd).catch(() => cwd)]
+  for (let at = folders[0]!; dirname(at) !== at;) folders.push(at = dirname(at))
+  const made = await Promise.all(folders.map(async folder => {
+    const entry = await stat(join(folder, '.git'), { bigint: true }).catch(() => undefined)
+    return entry === undefined ? 'absent' : `${entry.ino}:${entry.birthtimeNs}`
+  }))
+  return [folders[0], ...made].join('|')
+}
+
+/** Where Git keeps one checkout. */
+interface CheckoutPlace {
+  readonly root: string
+  readonly gitDir: string
+  readonly commonDir: string
+}
+
 /** Everything a checkout's diff against `base` depends on, or undefined when
  *  that cannot be told cheaply. The status names HEAD, the index entries and
  *  the changed paths, but not what the changed files hold: each one's inode
@@ -432,8 +486,7 @@ async function diffKey(root: string, base: string, status: CommandResult): Promi
     // A rename lists the new path, a tab, then the old one.
     const path = fields.slice(fieldsBeforePath).join(' ').split('\t')[0] ?? ''
     if (path.length === 0 || path.startsWith('"') || path.endsWith('/')) return undefined
-    const file = await lstat(join(root, path), { bigint: true }).catch(() => undefined)
-    parts.push(file === undefined ? 'absent' : `${file.ino}:${file.size}:${file.mtimeNs}:${file.ctimeNs}`)
+    parts.push(await stamp(join(root, path), lstat as typeof stat))
   }
   return parts.join('\n')
 }
@@ -479,6 +532,9 @@ export class RepositoryStatusService {
   /** By repository, so that its checkouts share one query. */
   readonly #pullRequests = new Map<string, PullRequestLookup>()
   readonly #diffs = new Map<string, { expiresAt: number; root: string; key: string; value: RepositoryDiffStatus }>()
+  /** Answers of Git that hold while the files in `key` do, by checkout and question. */
+  readonly #facts = new Map<string, Map<string, { expiresAt: number; key: string; value: unknown }>>()
+  readonly #places = new Map<string, { expiresAt: number; key: string; value: CheckoutPlace }>()
   #gitExecutable?: Promise<string>
   #ghExecutable?: Promise<string | undefined>
   readonly #roots = new Map<string, Promise<string | undefined>>()
@@ -570,6 +626,8 @@ export class RepositoryStatusService {
     this.#cache.delete(cwd)
     this.#lastReady.delete(cwd)
     this.#settled.delete(cwd)
+    this.#facts.clear()
+    this.#places.clear()
     // An action names the root of the checkout; a session can sit in a folder below it.
     for (const [key, diff] of this.#diffs) if (key === cwd || diff.root === cwd) this.#diffs.delete(key)
     // A query sent before the action must not answer for the state after it.
@@ -620,6 +678,40 @@ export class RepositoryStatusService {
     this.#worktrees.clear()
     this.#pullRequests.clear()
     this.#diffs.clear()
+    this.#facts.clear()
+    this.#places.clear()
+  }
+
+  /** The kept answer of Git to `question`, or a new one from `ask`. A refusal
+   *  is an answer too, and comes back as undefined; a probe that could not
+   *  run throws, and is asked again. */
+  async #fact<T>(cwd: string, question: string, key: string, ask: () => Promise<T | undefined>): Promise<T | undefined> {
+    let facts = this.#facts.get(cwd)
+    if (facts === undefined) this.#facts.set(cwd, facts = new Map())
+    const known = facts.get(question)
+    if (known !== undefined && known.key === key && known.expiresAt > Date.now()) return known.value as T | undefined
+    const expiresAt = Date.now() + GIT_FACT_MS
+    const value = await ask()
+    facts.set(question, { expiresAt, key, value })
+    return value
+  }
+
+  /** Where Git keeps the checkout around `cwd`; undefined outside any. */
+  async #place(cwd: string, git: string): Promise<CheckoutPlace | undefined> {
+    const known = this.#places.get(cwd)
+    const key = await placeStamp(cwd)
+    if (known !== undefined && known.key === key && known.expiresAt > Date.now()) return known.value
+    this.#places.delete(cwd)
+    const expiresAt = Date.now() + GIT_FACT_MS
+    const paths = await answer(this.#runtime, git, [
+      'rev-parse', '--path-format=absolute', '--show-toplevel', '--absolute-git-dir', '--git-common-dir',
+    ], cwd, GIT_TIMEOUT_MS)
+    if (paths.exitCode !== 0) return undefined
+    const [root = '', gitDir = '', commonDir = ''] = paths.stdout.split(/\r?\n/u).map(bounded)
+    if (root.length === 0 || gitDir.length === 0 || commonDir.length === 0) throw new Error('git named no folder')
+    const value = { root, gitDir, commonDir }
+    this.#places.set(cwd, { expiresAt, key, value })
+    return value
   }
 
   #stabilize(cwd: string, next: RepositoryStatus): RepositoryStatus {
@@ -682,15 +774,9 @@ export class RepositoryStatusService {
       return { status: 'unavailable', cwd: safeCwd }
     }
     try {
-      const paths = await run(this.#runtime, git, [
-        'rev-parse', '--path-format=absolute', '--show-toplevel', '--absolute-git-dir', '--git-common-dir',
-      ], cwd, GIT_TIMEOUT_MS)
-      if (paths.exitCode !== 0) return { status: 'not-repository', cwd: safeCwd }
-      const [rootValue, gitDirValue, commonDirValue] = paths.stdout.split(/\r?\n/u)
-      const root = bounded(rootValue ?? '')
-      const gitDir = bounded(gitDirValue ?? '')
-      const commonDir = bounded(commonDirValue ?? '')
-      if (root.length === 0 || gitDir.length === 0 || commonDir.length === 0) return { status: 'unavailable', cwd: safeCwd }
+      const place = await this.#place(cwd, git)
+      if (place === undefined) return { status: 'not-repository', cwd: safeCwd }
+      const { root, gitDir, commonDir } = place
       // From the root: git names the paths relative to the folder it runs in, and diffKey reads those files.
       const statusResult = await run(this.#runtime, git, ['status', '--porcelain=v2', '--branch', '--untracked-files=normal'], root, GIT_TIMEOUT_MS)
       if (statusResult.exitCode !== 0) return { status: 'unavailable', cwd: safeCwd }
@@ -707,8 +793,11 @@ export class RepositoryStatusService {
       // its pull request and every control keyed on them for as long as the
       // conflict lasts -- exactly when the user needs them most.
       const branch = operation?.branch ?? status.branch
-      const remoteResult = await run(this.#runtime, git, ['remote', 'get-url', 'origin'], cwd, GIT_TIMEOUT_MS)
-      const remote = remoteResult.exitCode === 0 ? parseGitHubRemote(remoteResult.stdout) : undefined
+      const configured = await Promise.all([stamp(join(commonDir, 'config')), stamp(join(gitDir, 'config.worktree'))])
+      const remote = await this.#fact(cwd, 'remote', configured.join('|'), async () => {
+        const result = await answer(this.#runtime, git, ['remote', 'get-url', 'origin'], cwd, GIT_TIMEOUT_MS)
+        return result.exitCode === 0 ? parseGitHubRemote(result.stdout) : undefined
+      }).catch(() => undefined)
       const pullRequest = branch === undefined || remote === undefined
         ? undefined
         : await this.#pullRequest(cwd, remote, branch, startedAt)
@@ -716,12 +805,15 @@ export class RepositoryStatusService {
       // default branch (refs/remotes/origin/HEAD), so committed work stays
       // visible before it is pushed; a checkout without that ref falls back
       // to the working tree alone.
-      const diffBase = await this.#mergeBase(cwd, git, pullRequest?.baseBranch ?? 'HEAD') ?? 'HEAD'
+      const head = /^# branch\.oid (\S+)$/mu.exec(statusResult.stdout)?.[1] ?? ''
+      const against = async <T>(question: string, base: string, ask: (base: string) => Promise<T | undefined>): Promise<T | undefined> =>
+        await this.#fact(cwd, `${question} ${base}`, `${head}|${await originRefStamp(commonDir, base)}`, () => ask(base)).catch(() => undefined)
+      const diffBase = await against('merge-base', pullRequest?.baseBranch ?? 'HEAD', base => this.#mergeBase(cwd, git, base)) ?? 'HEAD'
       const diff = status.dirty || diffBase !== 'HEAD'
         ? await this.#reusedDiff(cwd, git, root, diffBase, statusResult, signal)
         : { additions: 0, deletions: 0, files: 0, truncated: false }
       const baseBehind = pullRequest?.state === 'open' && pullRequest.baseBranch !== undefined
-        ? await this.#baseBehind(cwd, git, pullRequest.baseBranch)
+        ? await against('behind', pullRequest.baseBranch, base => this.#baseBehind(cwd, git, base))
         : undefined
       return {
         status: 'ready',
@@ -742,25 +834,17 @@ export class RepositoryStatusService {
   }
 
   async #baseBehind(cwd: string, git: string, baseBranch: string): Promise<number | undefined> {
-    try {
-      const result = await run(this.#runtime, git, ['rev-list', '--count', `HEAD..refs/remotes/origin/${baseBranch}`, '--'], cwd, GIT_TIMEOUT_MS)
-      if (result.exitCode !== 0 || result.lossy) return undefined
-      const count = Number(bounded(result.stdout))
-      return Number.isSafeInteger(count) && count >= 0 ? count : undefined
-    } catch {
-      return undefined
-    }
+    const result = await answer(this.#runtime, git, ['rev-list', '--count', `HEAD..refs/remotes/origin/${baseBranch}`, '--'], cwd, GIT_TIMEOUT_MS)
+    if (result.exitCode !== 0 || result.lossy) return undefined
+    const count = Number(bounded(result.stdout))
+    return Number.isSafeInteger(count) && count >= 0 ? count : undefined
   }
 
   async #mergeBase(cwd: string, git: string, baseBranch: string): Promise<string | undefined> {
-    try {
-      const result = await run(this.#runtime, git, ['merge-base', 'HEAD', `refs/remotes/origin/${baseBranch}`], cwd, GIT_TIMEOUT_MS)
-      if (result.exitCode !== 0 || result.lossy) return undefined
-      const oid = bounded(result.stdout)
-      return /^[0-9a-f]{40}$/iu.test(oid) ? oid : undefined
-    } catch {
-      return undefined
-    }
+    const result = await answer(this.#runtime, git, ['merge-base', 'HEAD', `refs/remotes/origin/${baseBranch}`], cwd, GIT_TIMEOUT_MS)
+    if (result.exitCode !== 0 || result.lossy) return undefined
+    const oid = bounded(result.stdout)
+    return /^[0-9a-f]{40}$/iu.test(oid) ? oid : undefined
   }
 
   /** The diff of the last inspection while the checkout has not changed. It

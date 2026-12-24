@@ -167,6 +167,106 @@ describe('processes of a repository status sweep', () => {
     expect(second.get('feature/1')?.diff).toMatchObject({ additions: 1, files: 1, patch: expect.stringContaining('+feature/1') })
     expect(diff).toBe(0)
   })
+
+  it('starts one Git process for each checkout that did not change', async () => {
+    const repo = await world(BRANCHES)
+    for (const [index, branch] of BRANCHES.entries()) repo.pulls.set(branch, [{ number: index + 1, state: 'OPEN' }])
+    const first = await repo.sweep()
+    let second: ReadonlyMap<string, RepositoryStatus> = new Map()
+    const { git } = await repo.count(async () => { second = await repo.sweep() })
+    expect(second).toEqual(first)
+    expect(git).toBe(BRANCHES.length)
+  })
+})
+
+describe('answers of Git that are kept between sweeps', () => {
+  type Git = (cwd: string, ...args: readonly string[]) => string
+  const base = `refs/remotes/origin/${DEFAULT_BRANCH}`
+  /** Each step changes something that a kept answer depends on. `path` is a worktree of `root`. */
+  const steps: readonly (readonly [string, (path: string, root: string, git: Git) => unknown])[] = [
+    ['a commit', async (path, _root, git) => {
+      await appendFile(join(path, 'b.txt'), 'fifth\n')
+      git(path, 'commit', '-qam', 'more')
+    }],
+    ['a base that a fetch moved', (path, root, git) => {
+      git(root, 'commit', '-q', '--allow-empty', '-m', 'upstream')
+      git(root, 'update-ref', base, 'HEAD')
+    }],
+    ['packed refs', (_path, root, git) => git(root, 'pack-refs', '--all')],
+    ['a base that moved after the packing', (_path, root, git) => {
+      git(root, 'commit', '-q', '--allow-empty', '-m', 'upstream again')
+      git(root, 'update-ref', base, 'HEAD')
+    }],
+    ['a base that moved to the commit of the checkout', (path, _root, git) => git(path, 'update-ref', base, 'HEAD')],
+    ['a branch that went back one commit', (path, _root, git) => git(path, 'reset', '-q', '--hard', 'HEAD~1')],
+    ['a default branch of the remote', (_path, root, git) => git(root, 'symbolic-ref', 'refs/remotes/origin/HEAD', base)],
+    ['another default branch of the remote', (_path, root, git) => {
+      git(root, 'update-ref', 'refs/remotes/origin/next', `${DEFAULT_BRANCH}~1`)
+      git(root, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/next')
+    }],
+    ['that default branch moved', (_path, root, git) => git(root, 'update-ref', 'refs/remotes/origin/next', `${DEFAULT_BRANCH}~2`)],
+    ['no default branch of the remote', (_path, root, git) => git(root, 'symbolic-ref', '--delete', 'refs/remotes/origin/HEAD')],
+    ['another address of the remote', (_path, root, git) => git(root, 'remote', 'set-url', 'origin', 'https://github.com/owner/moved.git')],
+    ['an address for this worktree only', (path, root, git) => {
+      git(root, 'config', 'extensions.worktreeConfig', 'true')
+      git(path, 'config', '--worktree', 'remote.origin.url', 'https://github.com/owner/own.git')
+    }],
+    ['another branch', (path, _root, git) => git(path, 'checkout', '-qb', 'second')],
+    ['a detached commit', (path, _root, git) => git(path, 'checkout', '-q', '--detach', 'HEAD~1')],
+    ['another repository in the same folder', async (path, root, git) => {
+      git(root, 'worktree', 'remove', '--force', path)
+      await mkdir(path)
+      git(path, 'init', '-q', '-b', 'fresh')
+      await writeFile(join(path, 'only.txt'), 'x\n')
+      git(path, 'add', '.')
+      git(path, 'commit', '-qm', 'fresh')
+    }],
+    ['no repository', path => rm(join(path, '.git'), { recursive: true })],
+    ['no folder', path => rm(path, { recursive: true })],
+  ]
+
+  it('are not made of a process that was stopped', async () => {
+    const repo = await world(['one'])
+    const path = String(repo.checkouts.get('one'))
+    repo.pulls.set('one', [{ number: 1, state: 'OPEN' }])
+    let stopping = true
+    const spawn = (spec: SubprocessSpawnSpec): SubprocessHandle => {
+      const process = repo.runtime.spawn(spec)
+      if (!stopping || !['remote', 'merge-base', 'rev-list'].includes(String(spec.argv[1]))) return process
+      return { ...process, done: process.done.then(() => ({ exitCode: null, signal: 'SIGTERM' as const })) }
+    }
+    const service = new RepositoryStatusService({ ...repo.runtime, spawn }, 0)
+    expect(await service.inspect(path)).toMatchObject({ status: 'ready', branch: 'one' })
+    stopping = false
+    expect(await service.inspect(path)).toEqual(await new RepositoryStatusService(repo.runtime, 0).inspect(path))
+  })
+
+  it('are given up when a nearer repository appears', async () => {
+    const repo = await world(['one'])
+    const root = String(repo.checkouts.get('one'))
+    const inner = join(root, 'outer', 'inner')
+    await mkdir(inner, { recursive: true })
+    expect(await repo.service.inspect(inner)).toMatchObject({ status: 'ready', branch: 'one' })
+    for (const [folder, branch] of [[join(root, 'outer'), 'outer'], [inner, 'inner']] as const) {
+      repo.git(folder, 'init', '-q', '-b', branch)
+      expect(await repo.service.inspect(inner)).toMatchObject({ status: 'ready', branch })
+    }
+  })
+
+  it.each([['with an open pull request', true], ['without a pull request', false]] as const)('are given up when they change, %s', async (_name, open) => {
+    const repo = await world(['one'])
+    const path = String(repo.checkouts.get('one'))
+    if (open) for (const branch of ['one', 'second']) repo.pulls.set(branch, [{ number: 1, state: 'OPEN' }])
+    const kept = repo.service
+    await kept.inspect(path)
+    for (const [step, change] of steps) {
+      await change(path, repo.root, repo.git)
+      const [status, fresh] = [await kept.inspect(path), await new RepositoryStatusService(repo.runtime, 0).inspect(path)]
+      // A checkout that is gone keeps showing its last state: that memory is not what this test is about.
+      if (fresh.status === 'ready') expect({ step, ...status }).toEqual({ step, ...fresh })
+      else expect(await repo.count(() => kept.inspect(path)), step).toMatchObject({ git: 1 })
+    }
+  })
 })
 
 describe('pull requests of a sweep', () => {
