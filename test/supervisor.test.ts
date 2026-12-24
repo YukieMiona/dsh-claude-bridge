@@ -1654,6 +1654,30 @@ describe('Claude supervisor', () => {
     await runtime.dispose()
   })
 
+  it.each([
+    ['at once', []],
+    ['after some text', [delta('Let me look.')]],
+    ['after some text and a tool call', [delta('Let me look.'), toolCallMessage, toolResultMessage]],
+  ])('says a failure %s one time, although Claude Code says it as its answer too', async (_, before) => {
+    const transport = factory()
+    const owner = fakeAgent()
+    const runtime = supervisor(transport.create)
+    const failure = 'Not logged in · Please run /login'
+    const output = await runtime.runTurn({ agent: owner.agent, prompt: 'hello' })
+    const messages = [
+      init(),
+      ...before,
+      { type: 'assistant', error: 'authentication_failed', message: { role: 'assistant', content: [{ type: 'text', text: failure }] } } as unknown as SDKMessage,
+      { ...result(failure), is_error: true, terminal_reason: 'api_error' } as SDKMessage,
+    ]
+    for (const message of messages) transport.queries[0]!.push(message)
+    await collect(output).catch(() => undefined)
+    const { activities } = await projection(runtime)
+    expect(activities.filter(activity => activity.kind === 'text' && activity.text !== '').map(activity => activity.text)).toEqual(before.length === 0 ? [] : ['Let me look.'])
+    expect(activities.filter(activity => activity.kind === 'error').map(activity => activity.summary)).toEqual([expect.stringContaining('(Not logged in)')])
+    await runtime.dispose()
+  })
+
   it('looks Claude Code up at each process start, so a new install needs no restart', async () => {
     const transport = factory()
     const owner = fakeAgent()

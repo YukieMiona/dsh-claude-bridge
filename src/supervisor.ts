@@ -4280,6 +4280,9 @@ export class ClaudeSupervisor {
         await this.#upsertTranscriptText(active)
         this.#emitProse(active, 'text', result.text)
       }
+      // Claude Code says a failure as its answer too. The row of the failure
+      // below says it already, and with what to do about it.
+      if (!active.native && active.transcriptText.trim() === result.failureDetail?.trim()) active.transcriptText = ''
       await this.#upsertTranscriptText(active)
       await this.#flushTranscript(active)
       const collected = result.errors?.filter(entry => entry.trim().length > 0).join('\n')
