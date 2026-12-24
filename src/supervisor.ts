@@ -92,6 +92,8 @@ import { ClaudeTaskBoard, carriedTodos, todosFromTodoWrite, type TodoItem } from
  *  fails turns that would have worked a moment later. */
 export const CLAUDE_INITIALIZATION_TIMEOUT_MS = 90_000
 export const CLAUDE_INTERRUPT_TIMEOUT_MS = 5_000
+/** How long an unload waits for the sidecar rows that are still on their way. */
+const SIDECAR_DRAIN_TIMEOUT_MS = 5_000
 /** Control requests must settle; a wedged one must not clog the metadata chain. */
 export const CLAUDE_METADATA_TIMEOUT_MS = 15_000
 /** A blocking Bash call that runs this long is moved to the background on its
@@ -2755,6 +2757,14 @@ export class ClaudeSupervisor {
       ...pendingMetadata,
       ...entries.map(entry => this.#disposeEntry(entry, PLUGIN_UNLOADED)),
     ])
+    // Rows are written without waiting for them, and a pump still writes for
+    // the message it had. A reload starts the next supervisor in this process
+    // at once, and its first write failed while one of these was under way; a
+    // Host that exits would lose them.
+    const settled = Promise.allSettled(entries.map(entry => entry.pump)).then(() => this.#sidecar.drain())
+    await withTimeout(settled, SIDECAR_DRAIN_TIMEOUT_MS, 'Claude sidecar drain').catch((error: unknown) => {
+      this.#logger?.warn(`dsh-claude: rows can be missing after this unload: ${error instanceof Error ? error.message : String(error)}`)
+    })
   }
 
   async #makeRoom(): Promise<void> {

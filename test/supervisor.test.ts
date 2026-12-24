@@ -1655,6 +1655,7 @@ describe('Claude supervisor', () => {
         progress: () => undefined,
         settled: () => undefined,
         noteOutput: () => undefined,
+        abandon: () => undefined,
       },
     } as never)
     const output = await runtime.runTurn({ agent: owner.agent, prompt: 'hello' })
@@ -1704,6 +1705,7 @@ describe('Claude supervisor', () => {
         settleSoon: (_s: string, _t: string, status: string) => { calls.push(`soon ${status}`) },
         settled: (_s: string, _t: string, status: string, _summary?: string, file?: string) => { calls.push(`settled ${status} ${file === undefined ? '' : 'file'}`) },
         noteOutput: () => undefined,
+        abandon: () => undefined,
       },
     } as never)
     const output = await runtime.runTurn({ agent: owner.agent, prompt: 'hello' })
@@ -2335,6 +2337,25 @@ describe('Claude supervisor', () => {
     expect(transport.queries).toHaveLength(0)
     expect(runtime.snapshots()).toHaveLength(0)
     await runtime.dispose()
+  })
+
+  it('has every row on disk when an unload returns, so the next supervisor can write at once', async () => {
+    const transport = factory()
+    const owner = fakeAgent()
+    const runtime = supervisor(transport.create)
+    const output = await runtime.runTurn({ agent: owner.agent, prompt: 'long task' })
+    transport.queries[0]!.push(init())
+    for (let index = 0; index < MAX_STEERED_PROMPTS_PER_TURN; index += 1) {
+      expect(runtime.deliverSteering('dsh-session-1', `notice ${index}`)).toBe('delivered')
+    }
+    await runtime.dispose()
+    await collect(output).catch(() => undefined)
+
+    const next = new ClaudeSidecarRepository({ root: sidecarRoots.at(-1)! })
+    await next.appendActivity('dsh-session-1', { kind: 'status', phase: 'completed', title: 'first row after the reload', turn: 2, step: 1, ordinal: 0 })
+    const { activities } = await next.read('dsh-session-1')
+    expect(activities.filter(row => row.kind === 'steering')).toHaveLength(MAX_STEERED_PROMPTS_PER_TURN)
+    expect(activities.at(-1)?.title).toBe('first row after the reload')
   })
 
   it('awaits and cancels an admission still importing sidecar state during plugin disposal', async () => {

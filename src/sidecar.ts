@@ -623,6 +623,13 @@ export class ClaudeSidecarRepository {
     return this.#flushLive(sessionId)
   }
 
+  /** Settles when every row handed over so far is on disk or was refused.
+   *  Whoever writes these files next must not meet a write of this one. */
+  async drain(): Promise<void> {
+    await Promise.allSettled([...this.#live.keys()].map(sessionId => this.flushTranscriptText(sessionId)))
+    while (this.#pending.size > 0) await Promise.allSettled([...this.#pending.values()])
+  }
+
   /** How many notifications this session has published. */
   sequence(sessionId: string): number {
     return this.#seq.get(sessionId) ?? 0
