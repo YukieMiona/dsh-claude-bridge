@@ -972,6 +972,28 @@ describe('Claude Code /loop under the supervisor', () => {
     await h.supervisor.dispose()
   })
 
+  it.each(['during', 'after'])('restarts a refused loop when the answer comes %s the reaction to a background task', async when => {
+    // The reaction is a turn of its own. With the answer behind it, it ended
+    // the loop, and the restart was lost.
+    const h = await refusedLoop()
+    h.query.push({ type: 'system', subtype: 'task_notification', task_id: 'b1', status: 'completed', summary: 'done', session_id: 'claude-1' } as unknown as SDKMessage)
+    h.query.push(init())
+    await vi.waitFor(() => { expect(h.followups).toHaveLength(1) })
+    const reaction = await h.supervisor.runTurn({ agent: h.agent, prompt: h.followups[0]!.text, messageId: h.followups[0]!.id, model: 'default' })
+    if (when === 'during') {
+      h.answer(Date.now() + 3_600_000)
+      await vi.advanceTimersByTimeAsync(1_000)
+    }
+    h.query.push(assistant('The background task finished.'))
+    h.query.push(result('The background task finished.'))
+    await drain(reaction)
+    await vi.waitFor(() => { expect(h.supervisor.isBusy('loop-session')).toBe(false) })
+    if (when === 'after') h.answer(Date.now() + 3_600_000)
+    await vi.advanceTimersByTimeAsync(3_700_000)
+    expect(h.followups.slice(1).map(followup => followup.text)).toEqual(['/loop check CI'])
+    await h.supervisor.dispose()
+  })
+
   it('starts nothing when the session was reset before the gateway answered', async () => {
     const h = await refusedLoop()
     await h.supervisor.disposeSession('loop-session')

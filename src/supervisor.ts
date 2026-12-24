@@ -1663,6 +1663,10 @@ export class ClaudeSupervisor {
     if (!active.loopTurn) return
     const loop = this.#loops.get(entry.sessionId)
     if (loop === undefined || loop.wakeup !== undefined) return
+    // The refused turn still waits for its reset time. A turn that leaves it
+    // there, such as the reaction to a background task, is none of the loop
+    // and must not end it.
+    if (loop.refused !== undefined) return
     const now = Date.now()
     for (const cron of loop.crons.values()) if (cron.expiresAt > now) return
     const resetAt = active.rateLimitResetAt
