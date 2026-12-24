@@ -255,6 +255,48 @@ describe('Claude client sidecar projection', () => {
     store.dispose()
   })
 
+  it.each([
+    ['a change', { type: 'activity', activity: { turn: 1, step: 1, ordinal: 3, kind: 'status' }, seq: 9 }],
+    ['an append to prose it never got', { type: 'text', turn: 1, step: 2, ordinal: 0, append: 'tail', seq: 9 }],
+    ['a checkpoint', { type: 'checkpoint', seq: 9 }],
+  ])('waits for the snapshot when %s outruns it on a new carrier', async (_name, early) => {
+    // The Host subscribes first and reads the snapshot after, so a session that
+    // is writing sends changes first. The changes between the two carriers are
+    // missing then, and the snapshot on its way holds them. Taking that for a
+    // loss reopened the carrier before the snapshot arrived, again and again.
+    vi.useFakeTimers()
+    const first = carrier()
+    const second = carrier()
+    const third = carrier()
+    const { store, opened, reported } = projectionStore([first, second, third])
+    const source = store.source('session/a')
+    const stop = [source.subscribe(() => {})]
+    await flush()
+    first.push('session/a', { ...valid, type: 'snapshot', seq: 4 })
+    await flush()
+    stop.push(store.source('session/b').subscribe(() => {}))
+    await flush()
+    expect(opened).toHaveLength(2)
+    second.push('session/a', early)
+    await flush()
+    await vi.advanceTimersByTimeAsync(FRAME_MS)
+    expect(reported).toEqual([])
+    expect(opened).toHaveLength(2)
+
+    second.push('session/a', { ...valid, type: 'snapshot', revision: 7, seq: 9 })
+    await flush()
+    await vi.advanceTimersByTimeAsync(FRAME_MS)
+    expect(source.getSnapshot().activities).toEqual(valid.activities)
+    // From here on a hole is a loss again.
+    second.push('session/a', { type: 'activity', activity: { turn: 1, step: 1, ordinal: 4, kind: 'status' }, seq: 11 })
+    await flush()
+    expect(reported.join(' ')).toContain('projection-gap: session/a: expected 10, received 11')
+    expect(opened).toHaveLength(3)
+    for (const unsubscribe of stop) unsubscribe()
+    for (const stream of [first, second, third]) stream.close()
+    store.dispose()
+  })
+
   it('advances past a line kind this bundle does not know', async () => {
     // A newer Host can publish a kind this bundle predates. Ignoring the payload
     // must not freeze the count: the next line would look like a hole and drop a

@@ -292,6 +292,9 @@ export interface ClaudeProjectionSource extends HostObservable<ClaudeClientProje
    *  changed it since. The carrier offers it so the Host can answer with a
    *  `resume` line rather than the same snapshot again. */
   resumeToken?(): string | undefined
+  /** A new carrier is open. Its first lines can come before the snapshot or
+   *  `resume` line that states where this session stands. */
+  carrierOpened(): void
 }
 
 /** The part of `document` the carrier reads. */
@@ -349,6 +352,10 @@ export function createClaudeProjectionSource(
   /** Last carrier line this reducer applied, by the server's count. Undefined
    *  until a snapshot states where the stream stands. */
   let seq: number | undefined
+  /** Whether the open carrier has stated this session's count yet, with a
+   *  snapshot or a `resume` line. The Host subscribes before it reads the
+   *  snapshot, so a session that is writing sends changes first. */
+  let restated = false
   /** The Host's revision and count as of the last snapshot; see `resumeToken`. */
   let snapshotRevision: number | undefined
   let snapshotSeq: number | undefined
@@ -551,8 +558,12 @@ export function createClaudeProjectionSource(
    *
    *  Numbering stops until that snapshot arrives and states it again; every
    *  line in between would only be measured against a count already known to
-   *  be wrong. */
+   *  be wrong.
+   *
+   *  Before the open carrier has restated this session, that snapshot is on its
+   *  way. Asking for another one would drop the carrier that brings it. */
   const desync = (kind: string, detail: string): void => {
+    if (!restated) return
     seq = undefined
     onDesync(kind, `${sessionId}: ${detail}`)
   }
@@ -568,6 +579,7 @@ export function createClaudeProjectionSource(
     }
     const event = record(value)
     if (event === undefined || typeof event.type !== 'string') return
+    if (event.type === 'resume' || event.type === 'snapshot') restated = true
     // A checkpoint carries no change: it only restates where the stream ended,
     // which is the sole way a turn's LAST lost delta ever becomes visible.
     // The Host still stands where this reducer's snapshot left it, so the
@@ -701,6 +713,7 @@ export function createClaudeProjectionSource(
   return {
     getSnapshot: () => snapshot,
     feed: applyLine,
+    carrierOpened: () => { restated = false },
     resumeToken: () => seq !== undefined && seq === snapshotSeq && snapshotRevision !== undefined
       ? `${snapshotRevision}:${seq}`
       : undefined,
@@ -939,6 +952,7 @@ export class ClaudeProjectionStore {
             controller.signal,
           )
           this.#carrierFailing = false
+          for (const sessionId of lanes) this.#sources.get(sessionId)?.carrierOpened()
           // A reopen has to interrupt the read, not wait for the next byte:
           // the carrier can sit silent for a long time between turns, and a
           // resync that lands after the next delta is no resync at all.
