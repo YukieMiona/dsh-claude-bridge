@@ -2,7 +2,6 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm'
 import { callArguments, hostToolName, resultText } from './native-tool-rows.ts'
 import { ClaudeOnlyToolRegistry } from './claude-only-tools.ts'
-import { isPromptMessage } from './prompt-sources.ts'
 
 /**
  * Native steps (on by default since 2026-12-10; `DSH_CLAUDE_NATIVE_STEPS=0` turns them off): Claude's Bash, Read and Edit
@@ -72,18 +71,16 @@ export function proxiedClaudeTools(tools: GenerateOptions['tools']): ReadonlySet
   return new Set([...NATIVE_STEP_TOOLS].filter(name => declared.has(hostToolName(name))))
 }
 
-/** Whether this request continues a turn whose step ended on `callIds`: the
- *  history holds the assistant message with those calls and a tool result for
- *  each, and no new direct user message after them. */
-/** The next step of a turn whose last step ended on proxied calls: every call
- *  has its result. The messages a person sent after those results came in at
- *  the step boundary (DSH claims a steered message there); they go to Claude
- *  as steering, and the turn goes on. Undefined: not a continuation. */
-export function stepContinuation(
+/** Whether this request is the next step of a turn whose last step ended on
+ *  proxied calls: the history holds the assistant message with `callIds` and
+ *  a result for each. Input DSH claimed for the step may follow the results;
+ *  it was steered into the turn before the step began (steering.ts
+ *  `mountLateStepInputs`). */
+export function continuesStep(
   messages: GenerateOptions['messages'],
   callIds: readonly string[],
-): { readonly steered: GenerateOptions['messages'] } | undefined {
-  if (callIds.length === 0) return undefined
+): boolean {
+  if (callIds.length === 0) return false
   const wanted = new Set(callIds)
   let callsAt = -1
   for (let index = messages.length - 1; index >= 0; index -= 1) {
@@ -94,18 +91,14 @@ export function stepContinuation(
       break
     }
   }
-  if (callsAt < 0) return undefined
+  if (callsAt < 0) return false
   const answered = new Set<string>()
-  const steered: GenerateOptions['messages'][number][] = []
   for (const message of messages.slice(callsAt + 1)) {
-    if (message.role === 'tool') {
-      const callId = (message.source as { callId?: unknown } | undefined)?.callId
-      if (typeof callId === 'string') answered.add(callId)
-      continue
-    }
-    if (isPromptMessage(message)) steered.push(message)
+    if (message.role !== 'tool') continue
+    const callId = (message.source as { callId?: unknown } | undefined)?.callId
+    if (typeof callId === 'string') answered.add(callId)
   }
-  return callIds.every(id => answered.has(id)) ? { steered } : undefined
+  return callIds.every(id => answered.has(id))
 }
 
 /** The model-facing text of Claude's result, redacted and capped as the

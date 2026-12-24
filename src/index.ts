@@ -22,7 +22,7 @@ import { keeperSupported, keeperTrace, pruneKeeperDirs } from './keeper-spawn.ts
 import { resolveClaudeExecutable } from './executable.ts'
 import { probeNativeToolRows, type NativeRowsSupport } from './native-tool-rows.ts'
 import { CLAUDE_FOREGROUND_BASH_BACKGROUND_MS, ClaudeMetadataDeferredError, ClaudeProcessLimitError, ClaudeSupervisor, ClaudeTurnBusyError, pluginRecordWriter, type ClaudeSteeringOutcome, type ClaudeSteeringService } from './supervisor.ts'
-import { mountClaudeSteering } from './steering.ts'
+import { mountClaudeSteering, mountLateStepInputs } from './steering.ts'
 import { createClaudeCodeAdapter } from './adapter.ts'
 import { nativeStepsEnabled, registerProxyTools } from './native-steps.ts'
 import { claudeBridgeDiagnostics, registerClaudeDoctorRoutes, type ClaudeBootFailure, type ClaudeBridgeDiagnostic } from './doctor-routes.ts'
@@ -461,6 +461,21 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       async () => (await readRenderMode()) === 'native',
       message => { ctx.logger.warn(message) },
     ), 'dsh-claude: steering bridge')
+    // Input DSH claims between two steps of one Claude turn: steered into the
+    // turn, or left for the next DSH turn.
+    ctx.effect(() => mountLateStepInputs(
+      ctx,
+      {
+        isBusy: sessionId => supervisor.isBusy(sessionId),
+        canSteer: sessionId => supervisor.canSteer(sessionId),
+        deliverSteering: (sessionId, prompt, messageIds) => supervisor.deliverSteering(sessionId, prompt, messageIds),
+        wasSteered: (sessionId, messageId) => supervisor.wasSteered(sessionId, messageId),
+        holdsSteps: agent => adapter.holdsSteps(agent),
+        dropSteps: agent => { adapter.dropSteps(agent) },
+      },
+      ctx.attachments,
+      message => { ctx.logger.warn(message) },
+    ), 'dsh-claude: input between Claude steps')
     ctx.effect(() => {
       const mounted = new Map<Agent, () => Promise<void>>()
       const pending = new Set<Agent>()

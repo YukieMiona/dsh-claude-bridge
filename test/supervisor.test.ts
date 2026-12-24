@@ -3339,6 +3339,7 @@ describe('Claude supervisor', () => {
     const owner = fakeAgent()
     const runtime = supervisor(transport.create)
     expect(runtime.canSteer('dsh-session-1')).toBe(false)
+    expect(runtime.isBusy('dsh-session-1')).toBe(false)
     expect(runtime.deliverSteering('dsh-session-1', 'anyone there')).toBe('unavailable')
     const output = await runtime.runTurn({ agent: owner.agent, prompt: 'long task' })
     const query = transport.queries[0]!
@@ -3352,9 +3353,13 @@ describe('Claude supervisor', () => {
     // The ownership set is bounded: past the cap the caller keeps its message.
     expect(runtime.canSteer('dsh-session-1')).toBe(false)
     expect(runtime.deliverSteering('dsh-session-1', 'one too many')).toBe('unavailable')
+    // At its bound the turn still holds the session: a new turn is refused
+    // (Codex on PR #10, 2026-12-17).
+    expect(runtime.isBusy('dsh-session-1')).toBe(true)
     query.push(result('done'))
     await collect(output)
     expect(runtime.deliverSteering('dsh-session-1', 'turn is over')).toBe('unavailable')
+    expect(runtime.isBusy('dsh-session-1')).toBe(false)
     await runtime.dispose()
   })
 
@@ -3463,6 +3468,9 @@ describe('Claude supervisor', () => {
     )
     await new Promise(resolve => setImmediate(resolve))
     expect(secondState).toBe('pending')
+    // It waits and is not refused, so the step hook must not keep the stopped
+    // turn's steps for it (steering.ts `mountLateStepInputs`).
+    expect(runtime.isBusy('dsh-session-1')).toBe(false)
 
     finishInterrupt()
     const second = await secondPromise
@@ -4907,7 +4915,7 @@ describe('Claude native steps', () => {
         value => `resolved:${String(value)}`,
         (error: unknown) => `rejected:${error instanceof Error ? error.message : String(error)}`,
       )
-      expect(observed, `observed ${observed} (hasRunningTurn=${String(runtime.hasRunningTurn(agent.id))})`)
+      expect(observed, `observed ${observed} (isBusy=${String(runtime.isBusy(agent.id))})`)
         .toBe('resolved:second answer')
       // The call of the closed DSH turn stays refused.
       await expect(execute('a')).rejects.toThrow('no Claude Code call has this id')
@@ -4927,7 +4935,7 @@ describe('Claude native steps', () => {
       expect((await second).at(-1)).toEqual({ type: 'finish', reason: { kind: 'tool-calls' } })
       expect(runtime.continueTurn(agent)).toBe(true)
       later.abort()
-      expect(runtime.hasRunningTurn(agent.id)).toBe(true)
+      expect(runtime.canSteer(agent.id)).toBe(true)
       expect(query.interrupt).not.toHaveBeenCalled()
     } finally {
       await runtime.dispose()
@@ -4941,9 +4949,9 @@ describe('Claude native steps', () => {
       // The closed DSH turn no longer owns the Claude turn.
       stop.abort()
       expect(query.interrupt).not.toHaveBeenCalled()
-      expect(runtime.hasRunningTurn(agent.id)).toBe(true)
+      expect(runtime.canSteer(agent.id)).toBe(true)
       later.abort()
-      expect(runtime.hasRunningTurn(agent.id)).toBe(false)
+      expect(runtime.canSteer(agent.id)).toBe(false)
       await vi.waitFor(() => expect(query.interrupt).toHaveBeenCalledOnce())
       await expect(execute('c')).rejects.toThrow('no Claude Code turn is running for this call')
     } finally {

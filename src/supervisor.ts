@@ -931,7 +931,13 @@ export const SCHEDULED_TURN_ALREADY_SHOWN = '_This scheduled run is shown in the
 
 /** A session's scheduler bookkeeping. It outlives any one process: the
  *  fallback must still fire after the process that held the schedule is gone. */
-type LoopState = LoopSchedule & { fallback?: ReturnType<typeof setTimeout> }
+type LoopState = LoopSchedule & {
+  fallback?: ReturnType<typeof setTimeout>
+  /** The turn a usage limit refused, while the gateway is asked when its
+   *  window starts again. A newer turn of the loop clears it: from then on
+   *  the loop goes by that turn, and the answer is out of date. */
+  refused?: ActiveTurn
+}
 
 export class ClaudeSupervisor {
   readonly #entries = new Map<string, SupervisorEntry>()
@@ -1219,10 +1225,11 @@ export class ClaudeSupervisor {
     this.#logger?.warn(`dsh-claude: DSH ended turn ${turn} of ${sessionId} while Claude Code still runs it; no more rows go into that turn`)
   }
 
-  /** Whether a Claude turn is still running for the session, steerable or not. */
-  hasRunningTurn(sessionId: string): boolean {
-    const entry = this.#entries.get(sessionId)
-    return entry?.active !== undefined && entry.state === 'running' && !entry.active.aborted
+  /** Whether `runTurn` would refuse a new turn now: a Claude turn runs,
+   *  steerable or not. A stop on its way is no such case, because `runTurn`
+   *  waits for it. */
+  isBusy(sessionId: string): boolean {
+    return this.#entries.get(sessionId)?.active !== undefined && !this.#interruptions.has(sessionId)
   }
 
   canSteer(sessionId: string): boolean {
@@ -1491,6 +1498,7 @@ export class ClaudeSupervisor {
 
   #applySchedule(entry: SupervisorEntry, active: ActiveTurn | undefined, call: { toolName: string; input: unknown }, output: unknown): void {
     const loop = this.#loop(entry.sessionId)
+    delete loop.refused
     if (active !== undefined) active.loopTurn = true
     if (call.toolName === 'ScheduleWakeup') {
       const wakeup = scheduledWakeup(call.input, output)
@@ -1575,6 +1583,7 @@ export class ClaudeSupervisor {
     const loop = this.#loops.get(entry.sessionId)
     let wakeup: PendingWakeup | undefined
     let onlyCronPrompt: string | undefined
+    if (message.source === 'loop_wakeup' || message.source === 'schedule_wakeup') delete loop?.refused
     if (loop !== undefined && message.source === 'loop_wakeup') {
       wakeup = loop.wakeup
       if (wakeup !== undefined) {
@@ -1657,6 +1666,10 @@ export class ClaudeSupervisor {
     if (!active.loopTurn) return
     const loop = this.#loops.get(entry.sessionId)
     if (loop === undefined || loop.wakeup !== undefined) return
+    // The refused turn still waits for its reset time. A turn that leaves it
+    // there, such as the reaction to a background task, is none of the loop
+    // and must not end it.
+    if (loop.refused !== undefined) return
     const now = Date.now()
     for (const cron of loop.crons.values()) if (cron.expiresAt > now) return
     const resetAt = active.rateLimitResetAt
@@ -1672,6 +1685,27 @@ export class ClaudeSupervisor {
     this.#persistLoop(entry.sessionId)
     this.#armLoopFallback(entry.sessionId, resetAt + 60_000)
     this.#logger?.warn(`dsh-claude: /loop in ${entry.sessionId} hit a usage limit; restarting it after ${new Date(resetAt).toISOString()}`)
+  }
+
+  /** Behind a gateway a used-up subscription arrives as a failed request
+   *  (HTTP 429), with no rate-limit event to carry the reset time. Ask the
+   *  gateway when the window starts again, so the loop restarts then. The turn
+   *  is over by now, and DSH or the owner can open the next one meanwhile. So
+   *  the answer counts only while this turn is the last one of its loop. */
+  async #afterRefusedLoopTurn(
+    entry: SupervisorEntry,
+    active: ActiveTurn,
+    result: Extract<NormalizedSdkMessage, { kind: 'result' }>,
+    limitResetAt: () => Promise<number | undefined>,
+  ): Promise<void> {
+    const loop = this.#loops.get(entry.sessionId)
+    if (loop === undefined) return
+    loop.refused = active
+    const resetAt = await limitResetAt().catch(() => undefined)
+    if (this.#loops.get(entry.sessionId) !== loop || loop.refused !== active) return
+    delete loop.refused
+    if (resetAt !== undefined) active.rateLimitResetAt = resetAt
+    this.#afterLoopTurn(entry, active, result)
   }
 
   /** Ask the session's agent for a follow-up turn. Returns the DSH message id
@@ -2458,7 +2492,16 @@ export class ClaudeSupervisor {
     const prompt = request.inputs === undefined ? fresh[0]!.prompt : request.inputs.compose(fresh)
     const text = promptText(prompt).trim()
     if (isLoopCommand(text)) {
-      this.#loop(sessionId).command = text
+      const loop = this.#loop(sessionId)
+      loop.command = text
+      // This turn takes the place of one that a usage limit refused, and of
+      // the restart planned for it. Left there, the restart ran this command
+      // again after its loop had ended.
+      delete loop.refused
+      if (loop.wakeup?.synthetic === true) {
+        delete loop.wakeup
+        this.#armLoopFallback(sessionId, undefined)
+      }
       active.loopTurn = true
       this.#persistLoop(sessionId)
     }
@@ -4217,15 +4260,14 @@ export class ClaudeSupervisor {
       active.output.push({ type: 'complete', text: active.text })
       active.output.close()
     }
-    // Behind a gateway a used-up subscription arrives as a failed request
-    // (HTTP 429), with no rate-limit event to carry the reset time. Ask the
-    // gateway when the window starts again, so the loop restarts then.
     if (active.loopTurn && !result.success && active.rateLimitResetAt === undefined && this.#limitResetAt !== undefined
       && /\b429\b|rate.?limit|hit your .{0,40}limit/iu.test([...(result.errors ?? []), result.failureDetail ?? ''].join(' '))) {
-      const resetAt = await this.#limitResetAt().catch(() => undefined)
-      if (resetAt !== undefined) active.rateLimitResetAt = resetAt
+      void this.#afterRefusedLoopTurn(entry, active, result, this.#limitResetAt).catch((error: unknown) => {
+        this.#logger?.warn(`dsh-claude: cannot plan the restart of the /loop in ${entry.sessionId}: ${errorSummary(error)}`)
+      })
+    } else {
+      this.#afterLoopTurn(entry, active, result)
     }
-    this.#afterLoopTurn(entry, active, result)
     if (active.signal !== undefined && active.abortListener !== undefined) {
       active.signal.removeEventListener('abort', active.abortListener)
     }

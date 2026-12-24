@@ -7,7 +7,7 @@ import { ClaudeCodeAdapter } from '../src/adapter.ts'
 import {
   NativeSteps,
   PROXY_TOOL_DESCRIPTION,
-  stepContinuation,
+  continuesStep,
   nativeStepsEnabled,
   proxiedClaudeTools,
   proxyToolDefinitions,
@@ -115,10 +115,10 @@ describe('native steps: grouping', () => {
 })
 
 describe('native steps: continuation', () => {
-  const isContinuation = (messages: Message[], callIds: string[]) => stepContinuation(messages as never, callIds) !== undefined
+  const isContinuation = (messages: Message[], callIds: string[]) => continuesStep(messages as never, callIds)
 
   it('reads tool results for every pending call as a continuation', () => {
-    expect(stepContinuation([user('go'), assistantCalls('t1', 't2'), toolResult('t1'), toolResult('t2')] as never, ['t1', 't2'])).toEqual({ steered: [] })
+    expect(isContinuation([user('go'), assistantCalls('t1', 't2'), toolResult('t1'), toolResult('t2')], ['t1', 't2'])).toBe(true)
   })
 
   it('needs a result for each call', () => {
@@ -127,10 +127,9 @@ describe('native steps: continuation', () => {
 
   // 2026-12-10: DSH claims a message sent during the turn at the step
   // boundary; sent as a new prompt it failed with "already has an active or
-  // interrupting turn".
-  it('reads a message sent after the results as steering for the same turn', () => {
-    const late = user('something else')
-    expect(stepContinuation([user('go'), assistantCalls('t1'), toolResult('t1'), late] as never, ['t1'])).toEqual({ steered: [late] })
+  // interrupting turn". It reaches the step only once steered into the turn.
+  it('reads a message after the results as part of the same turn', () => {
+    expect(isContinuation([user('go'), assistantCalls('t1'), toolResult('t1'), user('something else')], ['t1'])).toBe(true)
   })
 
   it('reads history without the calls as a new turn', () => {
@@ -159,7 +158,7 @@ describe('native steps: adapter', () => {
   } as unknown as Pick<AttachmentStore, 'imageLimits' | 'readImage' | 'fileHostPath'>
   const request = (messages: Message[]): GenerateOptions => ({ provider: 'claude', model: 'default', messages, sessionId: 'session-1' as never, tools: proxySchemas })
 
-  function harness(enabled: boolean, steering: 'delivered' | 'unavailable' = 'delivered', bridged: readonly string[] = [], running = false) {
+  function harness(enabled: boolean) {
     const queue = new AsyncQueue<ClaudeTurnStreamEvent>()
     const turns: { proxiedTools?: ReadonlySet<string> }[] = []
     const steered: unknown[] = []
@@ -167,10 +166,9 @@ describe('native steps: adapter', () => {
     const supervisor = {
       deliverSteering: (_id: string, prompt: unknown) => {
         steered.push(prompt)
-        return steering
+        return 'delivered'
       },
-      wasSteered: (_id: string, messageId: string) => bridged.includes(messageId),
-      hasRunningTurn: () => running,
+      wasSteered: () => false,
       contextWindow: () => undefined,
       runTurn: async (turn: { proxiedTools?: ReadonlySet<string> }) => {
         turns.push(turn)
@@ -228,35 +226,40 @@ describe('native steps: adapter', () => {
     expect(second.at(-1)).toEqual({ type: 'finish', reason: { kind: 'stop' } })
   })
 
-  it('steers a message sent during the turn into it and goes on', async () => {
+  it('draws the next events of the turn for a step with steered input, and sends no prompt', async () => {
+    // The step hook (steering.ts) steered the message into the running turn
+    // before the step began; DSH drew it after the results.
     const { adapter, queue, turns, continued, steered } = harness(true)
     queue.push({ type: 'tool-calls', calls: [{ id: 't1', name: 'bash', arguments: '{}' }] })
     await collect(adapter.stream(request([user('look')])))
+    expect(adapter.holdsSteps(agent)).toBe(true)
     queue.push({ type: 'complete', text: 'ok' })
     queue.close()
     await collect(adapter.stream(request([user('look'), assistantCalls('t1'), toolResult('t1'), user('also check X')])))
+    expect(adapter.holdsSteps(agent)).toBe(false)
     expect(turns).toHaveLength(1)
     expect(continued()).toBe(1)
-    expect(JSON.stringify(steered)).toContain('also check X')
+    expect(steered).toEqual([])
   })
 
-  it('does not steer again a message the steering bridge already delivered', async () => {
-    // 2026-12-10: the bridge put two notices on DSH's surface after handing
-    // them to Claude, and the next step steered them a second time.
-    const early = { ...user('notice already delivered'), id: 'm-early' }
-    const { adapter, queue, continued, steered } = harness(true, 'delivered', ['m-early'])
+  it('starts a Claude turn for the next prompt once the held steps are dropped', async () => {
+    // DSH stopped the turn between two steps; the step hook dropped the held
+    // steps before the next turn's first step (steering.ts).
+    const { adapter, queue, turns, continued } = harness(true)
     queue.push({ type: 'tool-calls', calls: [{ id: 't1', name: 'bash', arguments: '{}' }] })
     await collect(adapter.stream(request([user('look')])))
-    queue.push({ type: 'complete', text: 'ok' })
+    adapter.dropSteps(agent)
+    expect(adapter.holdsSteps(agent)).toBe(false)
+    queue.push({ type: 'complete', text: 'answer' })
     queue.close()
-    await collect(adapter.stream(request([user('look'), assistantCalls('t1'), toolResult('t1'), early, user('new one')] as never)))
-    expect(continued()).toBe(1)
-    expect(steered).toEqual(['new one'])
+    await collect(adapter.stream(request([user('look'), assistantCalls('t1'), toolResult('t1'), user('new question')])))
+    expect(turns).toHaveLength(2)
+    expect(continued()).toBe(0)
   })
 
   it('hands a steered message to the next turn with its id, so the supervisor does not send it again', async () => {
     // The turn ended just after the steer: the message sits after its last answer.
-    const { adapter, queue, turns } = harness(true, 'unavailable', ['m-read'])
+    const { adapter, queue, turns } = harness(true)
     queue.push({ type: 'complete', text: 'ok' })
     queue.close()
     const read = { ...user('read already'), id: 'm-read' }
@@ -267,34 +270,24 @@ describe('native steps: adapter', () => {
     expect(inputs.parts[0]!.id).toBe('m-read')
   })
 
-  it('goes on with a running turn that refuses a steer, and keeps the message for the next turn', async () => {
-    // 2026-12-10: the refusal was read as "the turn ended", the step asked for
-    // a new turn, and the whole DSH turn failed with "already has an active turn".
-    const appended: unknown[] = []
-    ;(agent as unknown as { inbox: unknown }).inbox = { append: (target: string, message: unknown) => { appended.push([target, message]) } }
-    const { adapter, queue, turns, continued } = harness(true, 'unavailable', [], true)
+  it('draws the rest of a Claude turn that ended before DSH started the next step', async () => {
+    // 2026-12-15, a Work session: DSH ran 1868 s behind Claude. Claude had
+    // ended its turn with a 1200-character answer; a subagent notice reached
+    // the step boundary, the step started a new Claude turn, and the queued
+    // answer never reached DSH. The step hook now leaves such input for the
+    // next DSH turn, and this step draws the answer.
+    const { adapter, queue, turns, continued } = harness(true)
     queue.push({ type: 'tool-calls', calls: [{ id: 't1', name: 'bash', arguments: '{}' }] })
     await collect(adapter.stream(request([user('look')])))
-    queue.push({ type: 'complete', text: 'ok' })
+    queue.push({ type: 'blocks', blocks: [{ type: 'text', text: 'Final answer.' }] })
+    queue.push({ type: 'complete', text: 'Final answer.' })
     queue.close()
-    const notice = { ...user('subagent finished'), id: 'n-9' }
-    const chunks = await collect(adapter.stream(request([user('look'), assistantCalls('t1'), toolResult('t1'), notice] as never)))
+    const chunks = await collect(adapter.stream(request([user('look'), assistantCalls('t1'), toolResult('t1')])))
+    const blocks = chunks.filter(chunk => chunk.type === 'block-end').map(chunk => (chunk as { block: unknown }).block)
+    expect(blocks).toEqual([{ type: 'text', text: 'Final answer.' }])
+    expect(chunks.at(-1)).toEqual({ type: 'finish', reason: { kind: 'stop' } })
     expect(turns).toHaveLength(1)
     expect(continued()).toBe(1)
-    expect(appended).toEqual([['next-turn', notice]])
-    expect(chunks.at(-1)).toEqual({ type: 'finish', reason: { kind: 'stop' } })
-    delete (agent as unknown as { inbox?: unknown }).inbox
-  })
-
-  it('starts a new turn when the Claude turn ended before the message', async () => {
-    const { adapter, queue, turns, continued } = harness(true, 'unavailable')
-    queue.push({ type: 'tool-calls', calls: [{ id: 't1', name: 'bash', arguments: '{}' }] })
-    await collect(adapter.stream(request([user('look')])))
-    queue.push({ type: 'complete', text: 'ok' })
-    queue.close()
-    await collect(adapter.stream(request([user('look'), assistantCalls('t1'), toolResult('t1'), user('new prompt')])))
-    expect(turns).toHaveLength(2)
-    expect(continued()).toBe(0)
   })
 
   it('starts a new turn when the next request is not a continuation', async () => {

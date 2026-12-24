@@ -17,7 +17,7 @@ import type { AttachmentStore, ImageAttachmentRef, ImageMediaType } from '@deeps
 import type { ModelInfo, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk'
 import { CLAUDE_CODE_PRESET_ID, CLAUDE_CODE_PROVIDER, DEFAULT_CLAUDE_RENDER_MODE, type ClaudeRenderMode } from './constants.ts'
 import type { ClaudeSupervisor, ClaudeThinkingMode, ClaudeTurnInput, ClaudeTurnStreamEvent } from './supervisor.ts'
-import { nativeStepsEnabled, proxiedClaudeTools, stepContinuation, type ProxyResult } from './native-steps.ts'
+import { continuesStep, nativeStepsEnabled, proxiedClaudeTools, type ProxyResult } from './native-steps.ts'
 import type { ClaudeUsage } from './events.ts'
 import { claudeBrandedName, claudeModelRow, claudeModelsOf, claudeProviderName, ensureClaudeModels } from './model-catalog.ts'
 import { formatReviewComments, type ReviewComment } from './review-comments.ts'
@@ -401,6 +401,18 @@ export class ClaudeCodeAdapter extends LlmAdapter {
     this.#reportTimeline = reportTimeline
   }
 
+  /** Native steps: whether this agent's last step ended on Claude's proxied
+   *  calls, so its next step draws more of the same Claude turn. */
+  holdsSteps(agent: Agent): boolean {
+    return this.#pendingSteps.has(agent)
+  }
+
+  /** Native steps: forget the steps held for this agent. DSH ended their turn
+   *  between two steps, and the next request starts a Claude turn. */
+  dropSteps(agent: Agent): void {
+    this.#pendingSteps.delete(agent)
+  }
+
   override providerInfo(provider: string): LlmProviderInfo {
     return { id: provider, name: claudeProviderName(provider) }
   }
@@ -518,37 +530,16 @@ export class ClaudeCodeAdapter extends LlmAdapter {
       this.#pendingSteps.delete(agent)
       this.#supervisor.consumedStep(agent, pending.events, pending.callIds)
       // The loop runs the next step after the proxied calls: the same Claude
-      // turn goes on. Anything else (a new prompt after a turn that ended
-      // between steps) starts a turn as before.
-      // A continuation never sends the prompt again: when the turn ended in
-      // between (Stop, failure), its events end this step the same way.
-      const next = stepContinuation(options.messages, pending.callIds)
-      // A message sent during the turn reaches DSH's step boundary before the
-      // steering bridge takes it (2026-12-10: "already has an active or
-      // interrupting turn" when it went out as a new prompt). It goes to
-      // Claude as steering; only a turn that already ended takes it as a new
-      // prompt below.
-      // The steering bridge already handed some of them to Claude and put
-      // them on DSH's surface, where this step sees them again.
-      const fresh = next?.steered.filter(message => typeof message.id !== 'string' || !this.#supervisor.wasSteered(agentId, message.id)) ?? []
-      const steered = fresh.length === 0 ? 'none'
-        : this.#supervisor.deliverSteering(
-          agentId,
-          await resolveInputs(fresh, this.#attachments, options.signal),
-          fresh.flatMap(message => typeof message.id === 'string' ? [message.id] : []),
-        )
-      if (next !== undefined && (steered === 'none' || steered === 'delivered')) {
-        this.#supervisor.continueTurn(agent, options.signal)
-        yield* this.#drain(pending.events, true, options.signal, agent)
-        return
-      }
-      // Refused while the Claude turn still runs (the steering bound): the
-      // turn goes on, and the messages open the next one. Taken as a new
-      // prompt instead, they failed the whole DSH turn with "already has an
-      // active or interrupting turn", and Claude worked on with no DSH turn
-      // to show it (2026-12-10, after a restart).
-      if (next !== undefined && this.#supervisor.hasRunningTurn(agentId)) {
-        for (const message of fresh) if (message.role === 'user') agent.inbox.append('next-turn', message as never)
+      // turn goes on, and this step draws its next events. A request that is
+      // no continuation starts a turn below. A continuation never sends a
+      // prompt: input DSH claimed for the step was steered into the turn, or
+      // left for the next DSH turn, before the step began (steering.ts
+      // `mountLateStepInputs`). When the Claude turn ended in between (Stop,
+      // failure), its events end this step the same way. Steps of a DSH turn
+      // that ended are dropped before the next turn's first step, unless the
+      // Claude turn still holds the session: it took that turn's prompt, or
+      // the prompt waits for the next turn.
+      if (continuesStep(options.messages, pending.callIds)) {
         this.#supervisor.continueTurn(agent, options.signal)
         yield* this.#drain(pending.events, true, options.signal, agent)
         return

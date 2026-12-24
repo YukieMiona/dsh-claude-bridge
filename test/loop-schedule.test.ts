@@ -45,7 +45,7 @@ interface Followup { id: string; text: string }
 
 const roots: string[] = []
 
-function harness(idleTimeoutMs = 60_000, saves: Array<[string, SavedLoop | undefined]> = []) {
+function harness(idleTimeoutMs = 60_000, saves: Array<[string, SavedLoop | undefined]> = [], limitResetAt?: () => Promise<number | undefined>) {
   const queries: FakeQuery[] = []
   const create: ClaudeQueryFactory = ({ prompt, options }) => {
     const fake = new FakeQuery(prompt as AsyncIterable<SDKUserMessage>, options)
@@ -89,6 +89,7 @@ function harness(idleTimeoutMs = 60_000, saves: Array<[string, SavedLoop | undef
     sidecar: new ClaudeSidecarRepository({ root }),
     resolveAgent: id => (id === 'loop-session' ? agent : undefined),
     saveLoop: (sessionId, loop) => { saves.push([sessionId, loop]) },
+    ...(limitResetAt === undefined ? {} : { limitResetAt }),
     logger: { warn: message => { warnings.push(message) } },
   })
   /** What DSH does with a follow-up: open a turn for that very message. */
@@ -836,6 +837,167 @@ describe('Claude Code /loop under the supervisor', () => {
     query.push(rejected(Math.floor(Date.now() / 1_000) + 3_600))
     query.push(result('All done; ending the loop.', { user_message_uuid: query.sent[0]?.uuid }))
     await drain(stream)
+    await vi.advanceTimersByTimeAsync(2 * 3_600_000)
+    expect(h.followups).toEqual([])
+    await h.supervisor.dispose()
+  })
+
+  /** A /loop turn that the gateway refused, up to the question for the time
+   *  at which its usage window starts again. Each refused turn asks once, and
+   *  `answer` ends the oldest open question. `before` is what Claude Code
+   *  sends ahead of the refusal. */
+  async function refusedLoop(before: readonly SDKMessage[] = []) {
+    const questions: Array<(resetAt: number | undefined) => void> = []
+    const limitResetAt = vi.fn(() => new Promise<number | undefined>(resolve => { questions.push(resolve) }))
+    const saves: Array<[string, SavedLoop | undefined]> = []
+    const h = harness(60_000, saves, limitResetAt)
+    const refuse = async (stream: AsyncIterable<unknown>): Promise<boolean | undefined> => {
+      const asked = limitResetAt.mock.calls.length
+      let open: boolean | undefined
+      h.queries[0]!.push(result('HTTP 429 rate limit exceeded', { subtype: 'error_during_execution', is_error: true, user_message_uuid: h.queries[0]!.sent.at(-1)?.uuid }))
+      await drain(stream).catch(() => { open = h.supervisor.isBusy('loop-session') || h.supervisor.canSteer('loop-session') })
+      await vi.waitFor(() => { expect(limitResetAt).toHaveBeenCalledTimes(asked + 1) })
+      return open
+    }
+    const stream = await h.supervisor.runTurn({ agent: h.agent, prompt: '/loop check CI', model: 'default' })
+    const query = h.queries[0]!
+    query.push(init())
+    await vi.waitFor(() => { expect(query.sent).toHaveLength(1) })
+    for (const message of before) query.push(message)
+    const openAtTheEnd = await refuse(stream)
+    return { ...h, query, saves, openAtTheEnd, refuse, answer: (resetAt: number | undefined) => { questions.shift()!(resetAt) } }
+  }
+
+  it('ends a turn that the gateway refused at once, and restarts its loop at the reset time', async () => {
+    // The turn stayed open until the gateway had answered. DSH could not open
+    // the next one, and a message sent then went to a Claude turn that had
+    // ended already.
+    const h = await refusedLoop()
+    expect(h.openAtTheEnd).toBe(false)
+    h.answer(Date.now() + 3_600_000)
+    await vi.advanceTimersByTimeAsync(3_500_000)
+    expect(h.followups).toEqual([])
+    await vi.advanceTimersByTimeAsync(400_000)
+    expect(h.followups.map(followup => followup.text)).toEqual(['/loop check CI'])
+    await h.supervisor.dispose()
+  })
+
+  it.each([
+    ['the same loop', '/loop check CI'],
+    ['another loop', '/loop check the deploy'],
+  ])('leaves %s that was started meanwhile to its own turn', async (_case, prompt) => {
+    const h = await refusedLoop()
+    const next = await h.supervisor.runTurn({ agent: h.agent, prompt, model: 'default' })
+    await vi.waitFor(() => { expect(h.query.sent).toHaveLength(2) })
+    // No reset time: the refused loop is over, and the new one is not.
+    h.answer(undefined)
+    await vi.advanceTimersByTimeAsync(1_000)
+    const resetsAt = Math.floor(Date.now() / 1_000) + 3_600
+    h.query.push(rejected(resetsAt))
+    h.query.push(result("You've hit your limit", { subtype: 'error_during_execution', is_error: true, user_message_uuid: h.query.sent[1]?.uuid }))
+    await drain(next).catch(() => undefined)
+    await vi.advanceTimersByTimeAsync(3_700_000)
+    expect(h.followups.map(followup => followup.text)).toEqual([prompt])
+    await h.supervisor.dispose()
+  })
+
+  it('goes by the last of two refused turns, whichever answer comes first', async () => {
+    const h = await refusedLoop()
+    const next = await h.supervisor.runTurn({ agent: h.agent, prompt: '/loop check CI', model: 'default' })
+    await vi.waitFor(() => { expect(h.query.sent).toHaveLength(2) })
+    await h.refuse(next)
+    h.answer(undefined)
+    await vi.advanceTimersByTimeAsync(1_000)
+    h.answer(Date.now() + 3_600_000)
+    await vi.advanceTimersByTimeAsync(3_700_000)
+    expect(h.followups.map(followup => followup.text)).toEqual(['/loop check CI'])
+    await h.supervisor.dispose()
+  })
+
+  it.each(['while the new one starts', 'before the new one starts'])('plans no restart for a loop that a finished new one replaced, with the answer %s', async when => {
+    const h = await refusedLoop()
+    const answer = () => { h.answer(Date.now() + 3_600_000) }
+    if (when === 'before the new one starts') {
+      answer()
+      await vi.advanceTimersByTimeAsync(1_000)
+    }
+    const starting = h.supervisor.runTurn({ agent: h.agent, prompt: '/loop check the deploy', model: 'default' })
+    if (when === 'while the new one starts') answer()
+    const next = await starting
+    await vi.waitFor(() => { expect(h.query.sent).toHaveLength(2) })
+    h.query.push(result('The deploy is done; ending the loop.', { user_message_uuid: h.query.sent[1]?.uuid }))
+    await drain(next)
+    await vi.advanceTimersByTimeAsync(2 * 3_600_000)
+    expect(h.followups).toEqual([])
+    await h.supervisor.dispose()
+  })
+
+  it('leaves the loop to a wakeup that fired before the gateway answered', async () => {
+    const scheduledFor = Date.now() + 1_000
+    const h = await refusedLoop(scheduleWakeup('tool-wake-1', scheduledFor))
+    await vi.advanceTimersByTimeAsync(1_000)
+    h.query.push(wakeupStarted(scheduledFor))
+    await vi.waitFor(() => { expect(h.followups).toHaveLength(1) })
+    const stream = await h.supervisor.runTurn({ agent: h.agent, prompt: h.followups[0]!.text, messageId: h.followups[0]!.id, model: 'default' })
+    h.answer(Date.now() + 3_600_000)
+    await vi.advanceTimersByTimeAsync(1_000)
+    h.query.push(result('CI is green; ending the loop.'))
+    await drain(stream)
+    await vi.advanceTimersByTimeAsync(2 * 3_600_000)
+    expect(h.followups).toHaveLength(1)
+    await h.supervisor.dispose()
+  })
+
+  it('keeps a loop stopped that Claude stopped before the gateway answered', async () => {
+    const h = await refusedLoop()
+    const stream = await h.supervisor.runTurn({ agent: h.agent, prompt: 'stop the loop', model: 'default' })
+    await vi.waitFor(() => { expect(h.query.sent).toHaveLength(2) })
+    const saved = h.saves.length
+    h.query.push({
+      type: 'assistant',
+      message: { role: 'assistant', content: [{ type: 'tool_use', id: 'tool-stop', name: 'ScheduleWakeup', input: { stop: true } }] },
+    } as SDKMessage)
+    h.query.push({
+      type: 'user',
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tool-stop', content: 'stopped' }] },
+      tool_use_result: { stopped: true },
+    } as SDKMessage)
+    await vi.waitFor(() => { expect(h.saves.length).toBeGreaterThan(saved) })
+    h.answer(Date.now() + 3_600_000)
+    await vi.advanceTimersByTimeAsync(1_000)
+    h.query.push(result('Stopped.', { user_message_uuid: h.query.sent[1]?.uuid }))
+    await drain(stream)
+    await vi.advanceTimersByTimeAsync(2 * 3_600_000)
+    expect(h.followups).toEqual([])
+    await h.supervisor.dispose()
+  })
+
+  it.each(['during', 'after'])('restarts a refused loop when the answer comes %s the reaction to a background task', async when => {
+    // The reaction is a turn of its own. With the answer behind it, it ended
+    // the loop, and the restart was lost.
+    const h = await refusedLoop()
+    h.query.push({ type: 'system', subtype: 'task_notification', task_id: 'b1', status: 'completed', summary: 'done', session_id: 'claude-1' } as unknown as SDKMessage)
+    h.query.push(init())
+    await vi.waitFor(() => { expect(h.followups).toHaveLength(1) })
+    const reaction = await h.supervisor.runTurn({ agent: h.agent, prompt: h.followups[0]!.text, messageId: h.followups[0]!.id, model: 'default' })
+    if (when === 'during') {
+      h.answer(Date.now() + 3_600_000)
+      await vi.advanceTimersByTimeAsync(1_000)
+    }
+    h.query.push(assistant('The background task finished.'))
+    h.query.push(result('The background task finished.'))
+    await drain(reaction)
+    await vi.waitFor(() => { expect(h.supervisor.isBusy('loop-session')).toBe(false) })
+    if (when === 'after') h.answer(Date.now() + 3_600_000)
+    await vi.advanceTimersByTimeAsync(3_700_000)
+    expect(h.followups.slice(1).map(followup => followup.text)).toEqual(['/loop check CI'])
+    await h.supervisor.dispose()
+  })
+
+  it('starts nothing when the session was reset before the gateway answered', async () => {
+    const h = await refusedLoop()
+    await h.supervisor.disposeSession('loop-session')
+    h.answer(Date.now() + 3_600_000)
     await vi.advanceTimersByTimeAsync(2 * 3_600_000)
     expect(h.followups).toEqual([])
     await h.supervisor.dispose()
