@@ -74,7 +74,13 @@ describe('a message that waits when DSH stops', () => {
     const crashed = new HostProcess(first.log).open()
     expect(crashed.waiting).toEqual(['beta'])
     crashed.unmount()
-    expect(new HostProcess(crashed.log).open().waiting).toEqual(['beta'])
+    const third = new HostProcess(crashed.log).open()
+    expect(third.waiting).toEqual(['beta'])
+    expect(third.warnings).toEqual([])
+    // Deleted before a turn took it: the next start must not find it again.
+    third.delete(third.agent.inbox.nextTurn[0]!)
+    third.stop()
+    expect(new HostProcess(third.log).open().waiting).toEqual([])
   })
 
   it('comes back again when the next DSH stops in the turn before it', () => {
@@ -116,6 +122,17 @@ describe('a message that waits when DSH stops', () => {
     first.delete(beta)
     await settle()
     first.now += 5_000
+    first.stop()
+    expect(new HostProcess(first.log).open().waiting).toEqual([])
+  })
+
+  it('does not come back when the person steered it into the turn before the stop', () => {
+    const first = working({ records: false })
+    const beta = pageMessage('beta')
+    first.agent.followup(beta)
+    first.delete(beta)
+    first.agent.inbox.append('next-step', beta)
+    first.agent.inbox.remove(beta.id)
     first.stop()
     expect(new HostProcess(first.log).open().waiting).toEqual([])
   })
