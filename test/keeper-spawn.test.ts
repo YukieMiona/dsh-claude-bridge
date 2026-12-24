@@ -1,9 +1,10 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { SpawnOptions } from '@anthropic-ai/claude-agent-sdk'
+import { dropKeeperSpec, writeKeeperSpec } from '../src/keeper-client.ts'
 import { KEEPER_ORPHAN_MS, KeeperClaudeProcess, keeperSupported, pruneKeeperDirs, startKeeper } from '../src/keeper-spawn.ts'
 import { dirname } from 'node:path'
 import { createManagedClaudeSpawner } from '../src/spawn.ts'
@@ -210,7 +211,26 @@ describe('Claude through a keeper', () => {
     await kept.waitForExit(AbortSignal.timeout(15_000))
     expect(kept.exitCode).toBe(-1)
     expect((await errored).message).toMatch(/keeper did not answer.*launch: .*no-keeper\.mjs/s)
+    // It holds Claude's environment, and no keeper came to read and delete it.
+    expect(existsSync(join(kept.dir, 'spec.json'))).toBe(false)
   }, 20_000)
+
+  it('leaves no start file when the start fails at once', () => {
+    const { root, script } = fixture()
+    const keepers = join(root, 'keepers')
+    expect(() => startKeeper({ command: process.execPath, args: [script], cwd: root, env: {}, sessionId: 's1' }, { root: keepers, node: 'no\0node', scope: false })).toThrow()
+    const [dir] = readdirSync(keepers)
+    expect(readdirSync(join(keepers, dir!))).toEqual(['launch.log'])
+  })
+
+  it('leaves no half-written start file, and does not hide the error when one cannot be deleted', () => {
+    const { root } = fixture()
+    mkdirSync(join(root, 'spec.json', 'in-the-way'), { recursive: true })
+    expect(() => { writeKeeperSpec(root, { command: 'claude', args: [], cwd: root, env: { KEY: 'not-a-real-key' }, sessionId: 's1' }) }).toThrow()
+    expect(readdirSync(root).some(name => name.endsWith('.tmp'))).toBe(true)
+    dropKeeperSpec(root)
+    expect(readdirSync(root).filter(name => name.endsWith('.tmp'))).toEqual([])
+  })
 
   it('gives the keeper an orphan limit, so a Host that dies without unloading does not leave Claude running', () => {
     const { root, script } = fixture()

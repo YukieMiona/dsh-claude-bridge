@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, writeFileSync, renameSync } from 'node:fs'
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { connect, type Socket } from 'node:net'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -212,10 +212,26 @@ function lastLogLine(dir: string): string {
  *  spec carries Claude's environment). Atomic, so a keeper never reads half. */
 export function writeKeeperSpec(dir: string, spec: KeeperSpec): void {
   mkdirSync(dir, { recursive: true, mode: 0o700 })
-  const path = join(dir, 'spec.json')
-  const temporary = `${path}.${String(process.pid)}.tmp`
+  const { path, temporary } = specFiles(dir)
   writeFileSync(temporary, JSON.stringify(spec), { mode: 0o600 })
   renameSync(temporary, path)
+}
+
+function specFiles(dir: string): { readonly path: string; readonly temporary: string } {
+  const path = join(dir, 'spec.json')
+  return { path, temporary: `${path}.${String(process.pid)}.tmp` }
+}
+
+/** Delete the spec of a keeper that did not start: a keeper that starts does
+ *  this itself, before Claude runs. */
+export function dropKeeperSpec(dir: string): void {
+  for (const file of Object.values(specFiles(dir))) {
+    try {
+      rmSync(file, { force: true })
+    } catch {
+      // The caller reports why the keeper did not start; that matters more.
+    }
+  }
 }
 
 /** The keeper's own record, or undefined while it has written none. */
