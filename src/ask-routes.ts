@@ -14,7 +14,12 @@ function record(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined
 }
 
-function askRequest(input: Record<string, unknown>): AskRequest {
+/** Answers a question beside the conversation (`/btw`). */
+export type SideQuestion = (sessionId: string, question: string, signal: AbortSignal) => Promise<string>
+
+/** A body without a selection asks beside the conversation. */
+function askRequest(input: Record<string, unknown>): AskRequest | { readonly question: string } {
+  if (input.selection === undefined && typeof input.question === 'string' && input.question.trim().length > 0) return { question: input.question.trim() }
   if (typeof input.selection !== 'string' || typeof input.question !== 'string' || (input.context !== undefined && typeof input.context !== 'string')) {
     throw new AskError('invalid-request', 'The selection and question fields are required.')
   }
@@ -34,6 +39,7 @@ export function registerAskRoute(
   service: AskService,
   cwdForSession: (sessionId: string) => string | undefined,
   preferencesFor: (sessionId: string) => AskPreferences | undefined,
+  sideQuestion: SideQuestion,
 ): void {
   registerPluginRoute(ctx, {
     mode: 'stream',
@@ -44,7 +50,7 @@ export function registerAskRoute(
     streamKey: url => url.searchParams.get('sessionId') ?? '',
     handler: async (res, io) => {
       let cwd: string
-      let request: AskRequest
+      let request: ReturnType<typeof askRequest>
       let sessionId: string
       try {
         const value = io.url.searchParams.get('sessionId')
@@ -68,7 +74,11 @@ export function registerAskRoute(
       })
       res.flushHeaders?.()
       try {
-        await service.ask(cwd, request, preferencesFor(sessionId) ?? {}, event => { ndjson(res, event.type === 'text' ? { type: 'delta', text: event.text } : event) }, io.signal)
+        if ('selection' in request) {
+          await service.ask(cwd, request, preferencesFor(sessionId) ?? {}, event => { ndjson(res, event.type === 'text' ? { type: 'delta', text: event.text } : event) }, io.signal)
+        } else {
+          ndjson(res, { type: 'delta', text: await sideQuestion(sessionId, request.question, io.signal) })
+        }
         ndjson(res, { type: 'done' })
       } catch (error) {
         ndjson(res, {

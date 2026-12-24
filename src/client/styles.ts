@@ -1108,6 +1108,28 @@ export const compactCardClose: CSSProperties = {
   color: 'var(--dsw-alias-label-tertiary)', fontSize: 16, lineHeight: '28px', cursor: 'pointer',
 }
 
+/** Between the dock bars and the composer, at their width. A long answer scrolls inside. */
+export const sideQuestionCard: CSSProperties = {
+  width: DOCK_WIDTH,
+  maxWidth: DOCK_MAX_WIDTH,
+  minWidth: 0,
+  maxHeight: 'min(45vh, 420px)',
+  margin: '0 auto 6px',
+  boxSizing: 'border-box',
+  display: 'flex',
+  flexDirection: 'column',
+  gap: 6,
+  padding: '8px 8px 12px 14px',
+  border: '0.5px solid var(--dsw-alias-border-l2)',
+  borderRadius: 'var(--dsw-radius-lg, 12px)',
+  background: 'var(--dsw-alias-bg-layer-1)',
+  color: 'var(--dsw-alias-label-primary)',
+  fontSize: 14,
+  lineHeight: '22px',
+}
+export const sideQuestionHeader: CSSProperties = { flex: 'none', display: 'flex', alignItems: 'flex-start', gap: 4 }
+export const sideQuestionText: CSSProperties = { flex: 1, minWidth: 0, maxHeight: 66, overflowY: 'auto', padding: '3px 0', fontWeight: 600, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }
+
 export const repositoryBarFrame: CSSProperties = {
   width: DOCK_WIDTH,
   maxWidth: DOCK_MAX_WIDTH,

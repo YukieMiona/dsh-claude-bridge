@@ -101,6 +101,8 @@ export const CLAUDE_INTERRUPT_TIMEOUT_MS = 5_000
 const SIDECAR_DRAIN_TIMEOUT_MS = 3_000
 /** Control requests must settle; a wedged one must not clog the metadata chain. */
 export const CLAUDE_METADATA_TIMEOUT_MS = 15_000
+/** A side question waits for a whole answer of the model. */
+export const CLAUDE_SIDE_QUESTION_TIMEOUT_MS = 180_000
 /** A blocking Bash call that runs this long is moved to the background on its
  *  own, where the Host job list can show and stop it. One minute caught
  *  ordinary test and build runs, and Claude Code then told the model the user
@@ -356,6 +358,12 @@ export class ClaudeProtocolError extends Error {
     super(message)
     this.name = 'ClaudeProtocolError'
   }
+}
+
+/** The SDK has this request, but its type file does not list it. The SDK
+ *  version is pinned, so it is there. */
+interface SideQuestionQuery {
+  askSideQuestion(question: string, options: { signal: AbortSignal }): Promise<{ readonly response: string } | null>
 }
 
 /** A metadata request gave way to a user turn before it started. The caller
@@ -2598,6 +2606,56 @@ export class ClaudeSupervisor {
       this.#armIdleTimerOnceReady(await this.#metadataEntry(agent, model, signal, thinkingMode))
       return true
     })
+  }
+
+  /** Ask Claude Code a question beside the conversation (`/btw`). It answers
+   *  from the context of the session, without tools, also while a turn runs.
+   *  Neither the question nor the answer enters the session.
+   *  @returns undefined when Claude Code gave no answer. */
+  async sideQuestion(
+    agent: Agent,
+    model: string,
+    thinkingMode: ClaudeThinkingMode | undefined,
+    question: string,
+    signal: AbortSignal,
+  ): Promise<string | undefined> {
+    await withAbort(this.#regionGate?.ensure() ?? Promise.resolve(), signal)
+    const entry = await withAbort(this.#asideEntry(agent, model, thinkingMode), signal)
+    const query = entry.query as Query & SideQuestionQuery
+    try {
+      await withAbort(entry.sdkInitialization, signal)
+      const answer = await withTimeout(query.askSideQuestion(question, { signal }), CLAUDE_SIDE_QUESTION_TIMEOUT_MS, 'Claude Code side question')
+      if (answer === null) return undefined
+      return signInHelp(answer.response, terminalCommand(entry.executablePath)) ?? answer.response
+    } catch (error) {
+      throw entry.regionStop ?? error
+    } finally {
+      entry.lastUsedAt = Date.now()
+      if (entry.active === undefined && entry.state === 'idle') this.#armIdleTimer(entry)
+    }
+  }
+
+  /** The process for a side question: the one a turn runs on, or an idle one
+   *  that uses the proxy of now, started when there is none. */
+  async #asideEntry(agent: Agent, model: string, thinkingMode: ClaudeThinkingMode | undefined): Promise<SupervisorEntry> {
+    while (true) {
+      try {
+        return await this.#admitMetadata(agent, async cancellation => {
+          const live = this.#entries.get(agent.id as string)
+          if (live?.active !== undefined) return live
+          if (live?.regionWatch?.rerouted() === true) {
+            this.#entries.delete(live.sessionId)
+            await this.#disposeEntry(live, 'proxy change')
+          }
+          const entry = await this.#metadataEntry(agent, model, cancellation, thinkingMode)
+          this.#armIdleTimerOnceReady(entry)
+          return entry
+        })
+      } catch (error) {
+        // A turn went first. The question then goes to the process of that turn.
+        if (!(error instanceof ClaudeMetadataDeferredError)) throw error
+      }
+    }
   }
 
   /** Run `work` on the admission gate as something a turn goes before. */

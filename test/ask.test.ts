@@ -3,7 +3,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Context } from '@deepseek-ai/cordis'
 import { describe, expect, it, vi } from 'vitest'
 import type { SubprocessHandle, SubprocessSpawnSpec } from '@deepseek-ai/dsh-subprocess'
-import { AskService, askArguments, askPrompt, effortFor, eventsOfStreamLine, toolSummary } from '../src/ask.ts'
+import { AskError, AskService, askArguments, askPrompt, effortFor, eventsOfStreamLine, toolSummary } from '../src/ask.ts'
 import { registerAskRoute } from '../src/ask-routes.ts'
 import { CLAUDE_ASK_PATH } from '../src/constants.ts'
 
@@ -185,7 +185,7 @@ describe('ask route', () => {
         onEvent({ type: 'text', text: 'world' })
       }),
     }
-    registerAskRoute(ctx, service as unknown as AskService, id => (id === 'owned' ? '/repo' : undefined), () => ({ model: 'claude-fable-5', thinkingMode: 'high' }))
+    registerAskRoute(ctx, service as unknown as AskService, id => (id === 'owned' ? '/repo' : undefined), () => ({ model: 'claude-fable-5', thinkingMode: 'high' }), async () => { throw new Error('not a side question') })
 
     const ok = response()
     await ctx.handler(request(`${CLAUDE_ASK_PATH}?sessionId=owned`, { selection: 'PENDING', context: 'ctx', question: 'why' }), ok)
@@ -205,8 +205,27 @@ describe('ask route', () => {
     expect(JSON.parse(unknown.body)).toMatchObject({ error: 'session-unavailable' })
 
     const invalid = response()
-    await ctx.handler(request(`${CLAUDE_ASK_PATH}?sessionId=owned`, { question: 'y' }), invalid)
+    await ctx.handler(request(`${CLAUDE_ASK_PATH}?sessionId=owned`, { question: ' ' }), invalid)
     expect(invalid.statusCode).toBe(409)
     expect(JSON.parse(invalid.body)).toMatchObject({ error: 'invalid-request' })
+  })
+
+  it('gives a question without a selection to the running Claude', async () => {
+    const ctx = context()
+    const service = { ask: vi.fn() }
+    const aside = vi.fn(async (_sessionId: string, question: string) => {
+      if (question === 'blocked') throw new AskError('ask-unavailable', 'Region not supported')
+      return `You asked: ${question}`
+    })
+    registerAskRoute(ctx, service as unknown as AskService, () => '/repo', () => undefined, aside)
+    const lines = async (question: string) => {
+      const res = response()
+      await ctx.handler(request(`${CLAUDE_ASK_PATH}?sessionId=owned`, { question }), res)
+      return res.body.trim().split('\n').map(line => JSON.parse(line) as unknown)
+    }
+    expect(await lines(' which port? ')).toEqual([{ type: 'delta', text: 'You asked: which port?' }, { type: 'done' }])
+    expect(await lines('blocked')).toEqual([{ type: 'error', code: 'ask-unavailable', message: 'Region not supported' }])
+    expect(aside).toHaveBeenCalledWith('owned', 'which port?', expect.any(AbortSignal))
+    expect(service.ask).not.toHaveBeenCalled()
   })
 })

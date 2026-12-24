@@ -11,40 +11,61 @@ import type { ClaudeCommandView } from '../command-bridge.ts'
 import type { ClaudeProjectionStore } from './projection.ts'
 
 const SOURCE_NAME = 'Claude Code'
+export const SIDE_QUESTION_NAME = 'btw'
 
-function commandsFor(store: ClaudeProjectionStore, session: ClientSessionContext): readonly ClaudeCommandView[] {
+/** `/btw`: Claude Code answers beside the conversation. Its terminal draws that
+ *  answer, so the command list of a Claude Code without a terminal leaves the
+ *  command out, and the page adds it. */
+export interface SideQuestionCommand {
+  readonly description: () => string
+  readonly hint: () => string
+  /** What to say when the question is missing. */
+  readonly usage: () => string
+  readonly ask: (sessionId: string, question: string) => void
+}
+
+function commandsFor(store: ClaudeProjectionStore, session: ClientSessionContext, aside: SideQuestionCommand): readonly ClaudeCommandView[] {
   const projection = store.source(session.sessionId).getSnapshot()
-  return projection.owned ? projection.commands : []
+  if (!projection.owned) return []
+  const sideQuestion = { publicName: SIDE_QUESTION_NAME, claudeName: SIDE_QUESTION_NAME, description: aside.description(), hint: aside.hint(), prefixed: false }
+  return [sideQuestion, ...projection.commands.filter(command => command.publicName !== SIDE_QUESTION_NAME)]
 }
 
 function findCommand(
   store: ClaudeProjectionStore,
   session: ClientSessionContext,
   publicName: string,
+  aside: SideQuestionCommand,
 ): ClaudeCommandView | undefined {
-  return commandsFor(store, session).find(command => command.publicName === publicName)
+  return commandsFor(store, session, aside).find(command => command.publicName === publicName)
 }
 
-function claimFor(ctx: ClientContext, session: ClientSessionContext, command: ClaudeCommandView): CommandClaim {
+function claimFor(ctx: ClientContext, session: ClientSessionContext, command: ClaudeCommandView, aside: SideQuestionCommand): CommandClaim {
   return {
     name: command.publicName,
     token: `/${command.publicName} `,
     ...(command.hint === undefined ? {} : { hint: command.hint }),
     async submit(args) {
+      if (command.publicName === SIDE_QUESTION_NAME) {
+        const question = args.trim()
+        if (question.length === 0) return { kind: 'error', text: aside.usage() }
+        aside.ask(session.sessionId, question)
+        return { kind: 'success' }
+      }
       return await submitClaudeCommand(ctx, session, command, args)
     },
   }
 }
 
-function pickCommand(ctx: ClientContext, store: ClaudeProjectionStore, pick: InputTriggerPick): PickOutcome {
-  const command = findCommand(store, pick.session, pick.candidate.name)
+function pickCommand(ctx: ClientContext, store: ClaudeProjectionStore, pick: InputTriggerPick, aside: SideQuestionCommand): PickOutcome {
+  const command = findCommand(store, pick.session, pick.candidate.name, aside)
   if (command === undefined) return undefined
-  return { claim: claimFor(ctx, pick.session, command) }
+  return { claim: claimFor(ctx, pick.session, command, aside) }
 }
 
 /** Build a client-owned slash source. It never calls command.execute, so
  * Claude Skill submission creates only the ordinary user-message turn. */
-export function createClaudeCommandSource(ctx: ClientContext, store: ClaudeProjectionStore): InputTriggerSource {
+export function createClaudeCommandSource(ctx: ClientContext, store: ClaudeProjectionStore, aside: SideQuestionCommand): InputTriggerSource {
   return {
     trigger: '/',
     name: SOURCE_NAME,
@@ -52,7 +73,7 @@ export function createClaudeCommandSource(ctx: ClientContext, store: ClaudeProje
     async candidates(session, request): Promise<readonly InputTriggerCandidate[]> {
       if (request.position !== 'leading') return []
       const query = request.query.toLocaleLowerCase()
-      return commandsFor(store, session)
+      return commandsFor(store, session, aside)
         .filter(command => command.publicName.toLocaleLowerCase().includes(query))
         .map(command => ({
           name: command.publicName,
@@ -61,22 +82,22 @@ export function createClaudeCommandSource(ctx: ClientContext, store: ClaudeProje
         }))
     },
     onPick(pick) {
-      return pickCommand(ctx, store, pick)
+      return pickCommand(ctx, store, pick, aside)
     },
     matchSpace(session, token) {
       if (!token.startsWith('/')) return undefined
-      const command = findCommand(store, session, token.slice(1))
-      return command === undefined ? undefined : { claim: claimFor(ctx, session, command) }
+      const command = findCommand(store, session, token.slice(1), aside)
+      return command === undefined ? undefined : { claim: claimFor(ctx, session, command, aside) }
     },
     async matchEnter(session, line) {
       if (!line.startsWith('/')) return undefined
       const separator = line.indexOf(' ')
       const publicName = line.slice(1, separator === -1 ? undefined : separator)
-      const command = findCommand(store, session, publicName)
-      return command === undefined ? undefined : { claim: claimFor(ctx, session, command) }
+      const command = findCommand(store, session, publicName, aside)
+      return command === undefined ? undefined : { claim: claimFor(ctx, session, command, aside) }
     },
     lexicon(session) {
-      return commandsFor(store, session).map(command => command.publicName)
+      return commandsFor(store, session, aside).map(command => command.publicName)
     },
     subscribeLexicon(session, listener) {
       return store.source(session.sessionId).subscribe(listener)

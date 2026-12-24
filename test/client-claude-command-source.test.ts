@@ -46,9 +46,33 @@ function context(send = vi.fn(async () => undefined)): { ctx: ClientContext; sen
   return { ctx, send }
 }
 
+function aside(ask = vi.fn()) {
+  return { description: () => 'Ask beside the conversation', hint: () => '<question>', usage: () => 'Write the question after /btw.', ask }
+}
+
 describe('Claude client slash source', () => {
+  it('takes /btw itself: the question goes to the side, not into the conversation', async () => {
+    const { ctx, send } = context()
+    const ask = vi.fn()
+    // A later Claude Code can publish the command too: the menu shows it once.
+    const listed = { ...projection, commands: [...projection.commands, { publicName: 'btw', claudeName: 'btw', description: 'from Claude Code', prefixed: false }] }
+    const source = createClaudeCommandSource(ctx, store(listed), aside(ask))
+    const session = { sessionId: 'session-1' } as never
+    const signal = new AbortController().signal
+    await expect(source.candidates(session, { query: 'btw', position: 'leading', signal })).resolves.toEqual([
+      { name: 'btw', description: 'Ask beside the conversation', hint: '<question>' },
+    ])
+    const match = await source.matchEnter?.(session, '/btw which port?', signal)
+    if (match === undefined || match === 'handled' || !('claim' in match)) throw new Error('expected command claim')
+    await expect(match.claim.submit('  ', {} as ClientContext)).resolves.toEqual({ kind: 'error', text: 'Write the question after /btw.' })
+    expect(ask).not.toHaveBeenCalled()
+    await expect(match.claim.submit(' which port? ', {} as ClientContext)).resolves.toEqual({ kind: 'success' })
+    expect(ask).toHaveBeenCalledWith('session-1', 'which port?')
+    expect(send).not.toHaveBeenCalled()
+  })
+
   it('filters owned commands by the case-insensitive public-name query', async () => {
-    const source = createClaudeCommandSource(context().ctx, store())
+    const source = createClaudeCommandSource(context().ctx, store(), aside())
     const session = { sessionId: 'session-1' } as never
     const signal = new AbortController().signal
 
@@ -65,13 +89,13 @@ describe('Claude client slash source', () => {
       query: '',
       position: 'leading',
       signal,
-    })).resolves.toHaveLength(3)
+    })).resolves.toHaveLength(4)
     await expect(source.candidates(session, {
       query: 'ci',
       position: 'embedded',
       signal,
     })).resolves.toEqual([])
-    await expect(createClaudeCommandSource(context().ctx, store({ ...projection, owned: false })).candidates(
+    await expect(createClaudeCommandSource(context().ctx, store({ ...projection, owned: false }), aside()).candidates(
       { sessionId: 'session-2' } as never,
       { query: '', position: 'leading', signal },
     )).resolves.toEqual([])
@@ -124,7 +148,7 @@ describe('Claude client slash source', () => {
 
   it('claims bare Enter and submits without reading the input-trigger action context', async () => {
     const { ctx, send } = context()
-    const source = createClaudeCommandSource(ctx, store())
+    const source = createClaudeCommandSource(ctx, store(), aside())
     const session = { sessionId: 'session-1' } as never
     const bare = await source.matchEnter?.(session, '/ci-deploy', new AbortController().signal)
     const argued = await source.matchEnter?.(session, '/ci-deploy sat', new AbortController().signal)

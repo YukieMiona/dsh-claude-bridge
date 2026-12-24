@@ -51,6 +51,7 @@ class FakeQuery extends AsyncQueue<SDKMessage> {
   readonly interrupt = vi.fn(async () => undefined)
   readonly backgroundTasks = vi.fn(async (_toolUseId?: string) => true)
   readonly setModel = vi.fn(async () => undefined)
+  readonly askSideQuestion = vi.fn(async (question: string, _options: { signal: AbortSignal }): Promise<{ response: string } | null> => ({ response: `re: ${question}` }))
   readonly applyFlagSettings = vi.fn(async (_settings: unknown) => undefined)
   readonly setPermissionMode = vi.fn(async () => undefined)
   readonly initializationResult = vi.fn(async () => ({
@@ -2791,6 +2792,84 @@ describe('Claude supervisor', () => {
     transport.queries.at(-1)!.push(result('four', 'four-claude-session'))
     await collect(output)
     await runtime.dispose()
+  })
+
+  describe('sideQuestion: Claude answers beside the conversation', () => {
+    const never = () => new AbortController().signal
+
+    it('asks the process of the running turn, and the turn goes on', async () => {
+      const transport = factory()
+      const runtime = supervisor(transport.create)
+      const { agent } = fakeAgent('one')
+      const output = await runtime.runTurn({ agent, prompt: 'work' })
+      const query = transport.queries[0]!
+      query.push(init('one-claude-session'))
+      expect(await runtime.sideQuestion(agent, 'opus', 'high', 'which port?', never())).toBe('re: which port?')
+      expect(runtime.snapshots()).toEqual([expect.objectContaining({ sessionId: 'one', state: 'running' })])
+      expect(query.interrupt).not.toHaveBeenCalled()
+      query.push(result('one', 'one-claude-session'))
+      const shown = JSON.stringify(await collect(output))
+      expect(shown).not.toContain('which port?')
+      expect(transport.queries).toHaveLength(1)
+      await runtime.dispose()
+    })
+
+    it('starts Claude when none runs, and keeps it for the next turn', async () => {
+      const transport = factory()
+      const runtime = supervisor(transport.create)
+      const { agent } = fakeAgent('one')
+      expect(await runtime.sideQuestion(agent, 'opus', 'high', 'which port?', never())).toBe('re: which port?')
+      const output = await runtime.runTurn({ agent, prompt: 'work', model: 'opus', thinkingMode: 'high' })
+      transport.queries[0]!.push(init('one-claude-session'))
+      transport.queries[0]!.push(result('one', 'one-claude-session'))
+      await collect(output)
+      expect(transport.queries).toHaveLength(1)
+      await runtime.dispose()
+    })
+
+    it('gives a question that a turn overtook to the process of that turn', async () => {
+      const transport = factory()
+      const runtime = supervisor(transport.create)
+      const { agent } = fakeAgent('one')
+      const answer = runtime.sideQuestion(agent, 'opus', undefined, 'which port?', never())
+      const output = await runtime.runTurn({ agent, prompt: 'work', model: 'opus' })
+      expect(await answer).toBe('re: which port?')
+      transport.queries.at(-1)!.push(init('one-claude-session'))
+      transport.queries.at(-1)!.push(result('one', 'one-claude-session'))
+      await collect(output)
+      expect(transport.queries).toHaveLength(1)
+      await runtime.dispose()
+    })
+
+    it('says how to sign in, and says when there is no answer', async () => {
+      const transport = factory()
+      const runtime = supervisor(transport.create)
+      const { agent } = fakeAgent('one')
+      await runtime.sideQuestion(agent, 'opus', undefined, 'first', never())
+      const ask = transport.queries[0]!.askSideQuestion
+      ask.mockResolvedValueOnce({ response: 'Not logged in · Please run /login' })
+      expect(await runtime.sideQuestion(agent, 'opus', undefined, 'again', never())).toContain('auth login')
+      ask.mockResolvedValueOnce(null)
+      expect(await runtime.sideQuestion(agent, 'opus', undefined, 'again', never())).toBeUndefined()
+      await runtime.dispose()
+    })
+
+    it('stops waiting when the page closes the question', async () => {
+      const transport = factory()
+      const runtime = supervisor(transport.create)
+      const { agent } = fakeAgent('one')
+      await runtime.sideQuestion(agent, 'opus', undefined, 'first', never())
+      const closed = new AbortController()
+      transport.queries[0]!.askSideQuestion.mockImplementationOnce((_question, { signal }) => new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => { reject(new Error('cancelled')) }, { once: true })
+      }))
+      const answer = runtime.sideQuestion(agent, 'opus', undefined, 'slow', closed.signal)
+      setTimeout(() => { closed.abort() }, 10)
+      await expect(answer).rejects.toThrow('cancelled')
+      expect(await runtime.sideQuestion(agent, 'opus', undefined, 'next', never())).toBe('re: next')
+      expect(transport.queries).toHaveLength(1)
+      await runtime.dispose()
+    })
   })
 
   describe('warm: Claude starts while the message is being written', () => {

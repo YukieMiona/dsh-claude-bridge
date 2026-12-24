@@ -44,7 +44,7 @@ import { registerPullRequestFeedbackRoute } from './pr-feedback-routes.ts'
 import { registerRepositoryFileRoute } from './repository-file-routes.ts'
 import { JiraService } from './jira.ts'
 import { registerJiraRoute } from './jira-routes.ts'
-import { AskService } from './ask.ts'
+import { AskError, AskService } from './ask.ts'
 import { registerAskRoute } from './ask-routes.ts'
 import { registerReviewCommentRoute } from './review-comment-routes.ts'
 import { registerPlanFeedbackRoute } from './plan-feedback-routes.ts'
@@ -989,6 +989,17 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     registerAskRoute(webCtx, new AskService(claudeRuntime, locateClaude, gatewayEnv), cwdForClaudeSession, sessionId => {
       const snapshot = supervisor.snapshots().find(item => item.sessionId === sessionId)
       return snapshot === undefined ? undefined : { model: claudeModelValue(snapshot.model), ...(snapshot.thinkingMode === undefined ? {} : { thinkingMode: snapshot.thinkingMode }) }
+    }, async (sessionId, question, signal) => {
+      const agent = claudeAgent(sessionId)
+      const next = agent?.model?.current()
+      if (agent === undefined || next === undefined || !isClaudeProvider(next.provider)) throw new AskError('session-unavailable', 'The Claude session is unavailable.')
+      try {
+        const answer = await supervisor.sideQuestion(agent, next.model, thinkingModeFor(next.reasoningEffort), question, signal)
+        if (answer !== undefined) return answer
+      } catch (error) {
+        throw new AskError('ask-unavailable', redactText(error instanceof Error ? error.message : String(error)))
+      }
+      throw new AskError('ask-unavailable', 'Claude Code gave no answer.')
     })
     const ownsClaudeSession = (sessionId: string): boolean => {
       const agent = webCtx.agents.get(sessionId as never)
