@@ -30,7 +30,7 @@ describe('a failure that asks for the /login of the terminal', () => {
     ['OAuth token has expired. Please run /login', '(OAuth token has expired)'],
   ])('keeps the reason and drops the advice that does not work in DSH: %s', (reported, reason) => {
     const help = signInHelp(reported, '/opt/claude')
-    expect(help).toContain('open a terminal, type /opt/claude and press Enter')
+    expect(help).toContain('open a terminal, type /opt/claude auth login and press Enter')
     expect(help).toContain('打开终端')
     expect(help).toContain(reason)
     expect(help).not.toContain('/login')
