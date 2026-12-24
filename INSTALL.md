@@ -4,7 +4,7 @@ For a first install, follow the [README](README.md). This page is for everything
 
 ## Upgrade
 
-1. In DSH, open **Plugins** and select **Claude Bridge**.
+1. In DSH, open **Plugins** and select **Claude Link**. An older install has the name `@norman-else/dsh-claude`.
 2. Click **Uninstall**. Your sessions stay on the disk.
 3. Do [step 2 of the README](README.md#step-2-add-the-plugin-to-dsh) again.
 
@@ -12,7 +12,7 @@ The **Plugin updates** row in the settings of the plugin works only for an insta
 
 ## Remove
 
-In DSH, open **Plugins**, select **Claude Bridge**, and click **Uninstall**. The Claude transcripts, the plugin data in `$DSH_HOME/plugins/dsh-claude`, and the Git worktrees that the plugin made stay on the disk.
+In DSH, open **Plugins**, select **Claude Link**, and click **Uninstall**. The Claude transcripts, the plugin data in `$DSH_HOME/plugins/dsh-claude`, and the Git worktrees that the plugin made stay on the disk.
 
 Plugin 0.1.57 and earlier also copied a preset to `$DSH_HOME/.agent-presets/claude`. Host 0.1.7 and later do not read it, so you can delete that folder. For a DSH that you start with a command, this line deletes it, but keeps a preset that you changed. Run it before you remove the plugin:
 
@@ -37,13 +37,13 @@ Use this way for a DSH that you start with the `dsh` command. The command change
 You need `pnpm`: run `npm install -g pnpm`.
 
 ```sh
-dsh plugin --profile web add https://github.com/YukieMiona/dsh-claude-bridge/archive/HEAD.tar.gz
+dsh plugin --profile web add https://github.com/YukieMiona/dsh-claude-link/archive/HEAD.tar.gz
 ```
 
 Restart DSH. To remove the plugin, run:
 
 ```sh
-dsh plugin --profile web remove @norman-else/dsh-claude
+dsh plugin --profile web remove dsh-claude-link
 ```
 
 ## Install from source
@@ -51,8 +51,8 @@ dsh plugin --profile web remove @norman-else/dsh-claude
 You need Git, Node.js, and `pnpm`.
 
 ```sh
-git clone https://github.com/YukieMiona/dsh-claude-bridge.git
-cd dsh-claude-bridge
+git clone https://github.com/YukieMiona/dsh-claude-link.git
+cd dsh-claude-link
 pnpm install --frozen-lockfile
 pnpm check
 dsh plugin --profile web add "link:$(pwd)"
@@ -78,7 +78,7 @@ Run the check of the plugin from its folder:
 node lib/bin.mjs doctor
 ```
 
-It prints the version and the path of Claude Code, whether you are signed in, and what to do next. If Claude Code is in an unusual place, add `--executable` and the absolute path. To set that path for DSH, use **Settings → Claude Bridge → Runtime → Executable path**.
+It prints the version and the path of Claude Code, whether you are signed in, and what to do next. If Claude Code is in an unusual place, add `--executable` and the absolute path. To set that path for DSH, use **Settings → Claude Link → Runtime → Executable path**.
 
 The check does not send a message to Claude. To test the whole chain, send one message in a Claude session.
 

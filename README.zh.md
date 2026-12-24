@@ -64,7 +64,7 @@
 4. 复制这个地址，粘贴到输入框：
 
    ```text
-   https://github.com/YukieMiona/dsh-claude-bridge/archive/HEAD.tar.gz
+   https://github.com/YukieMiona/dsh-claude-link/archive/HEAD.tar.gz
    ```
 
 5. 点击「安装」。
@@ -95,7 +95,7 @@ Claude 回答你，就全部完成了。
 | --- | --- |
 | 「没有找到 Claude Code」 | 做第 1 步。然后回到 DSH 再发一次消息。不用重启 DSH。 |
 | 「还没有登录 Claude，或者登录已过期」 | 打开终端，再做一次第 1 步的第 4 条到第 6 条。然后回到 DSH 再发一次消息。 |
-| 菜单里没有「Claude」 | 打开「插件」，确认「Claude Bridge」的开关已打开。然后关闭 DSH，再打开。 |
+| 菜单里没有「Claude」 | 打开「插件」，确认「Claude Link」的开关已打开。然后关闭 DSH，再打开。 |
 | 终端说找不到 `claude` | 复制第 1 步第 4 条的那一行。 |
 | 终端说找不到 `curl` | Ubuntu 或 Debian：运行 `sudo apt install curl`，再做第 1 步第 2 条。 |
 | 「插件安装失败」 | 如果你用命令启动 DSH：在终端运行 `npm install -g pnpm`，再做第 2 步。 |

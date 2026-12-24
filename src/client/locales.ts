@@ -1,8 +1,8 @@
 import { CLAUDE_MISSING_HELP, claudePathHelp } from '../setup-help.ts'
 
 export const zh = {
-  nav: 'Claude Bridge',
-  title: 'Claude Bridge',
+  nav: 'Claude Link',
+  title: 'Claude Link',
   description: 'DSH 使用本机 Claude Code，并保留其 Agent Loop、工具、CLAUDE.md、Skills、Hooks 与 MCP 配置。',
   activity: 'Claude Code 活动',
   detail: '查看已脱敏详情',
@@ -634,8 +634,8 @@ export const zh = {
 } as const
 
 export const en = {
-  nav: 'Claude Bridge',
-  title: 'Claude Bridge',
+  nav: 'Claude Link',
+  title: 'Claude Link',
   description: 'DSH uses the local Claude Code and preserves its agent loop, tools, CLAUDE.md, Skills, Hooks, and MCP configuration.',
   activity: 'Claude Code activity',
   detail: 'Show redacted detail',

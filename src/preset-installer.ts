@@ -10,7 +10,9 @@ export const MANAGED_PRESET_FILES = ['agent.cordis.yml', 'preset.yml'] as const
 /** Package specifier kept in the installed template. DSH Desktop 2.0.4 resolves
  * it through the active profile package factory, so the preset route and client
  * module share one Loader source. An absolute built entry would register a
- * second source and make the Desktop renderer reject the plugin graph. */
+ * second source and make the Desktop renderer reject the plugin graph.
+ * Only plugin 0.1.57 and earlier wrote this template, under the package name of
+ * that time. The old name finds those files again, so it must stay. */
 const PRESET_ROUTE_PACKAGE_SPECIFIER = '@norman-else/dsh-claude/preset-route'
 
 export class ManagedPresetConflictError extends Error {

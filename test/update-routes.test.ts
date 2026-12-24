@@ -96,6 +96,22 @@ function response(): ServerResponse & { statusCode: number; body: string } {
 }
 
 describe('plugin update discovery', () => {
+  it('asks npm for the package that the update installs', async () => {
+    const { home, packageDir } = await fixture()
+    await profile(home, 'web', '1.0.0', packageDir)
+    const asked: string[] = []
+    vi.stubGlobal('fetch', async (url: string) => {
+      asked.push(decodeURIComponent(url))
+      return Response.json({ 'dist-tags': { latest: '1.1.0' } })
+    })
+    try {
+      expect(await checkPluginUpdate({ dshHome: home, packageDir })).toMatchObject({ state: 'available', latestVersion: '1.1.0' })
+    } finally {
+      vi.unstubAllGlobals()
+    }
+    expect(asked).toEqual([`https://registry.npmjs.org/${PLUGIN_PACKAGE_NAME}`])
+  })
+
   it('classifies supported registry and non-registry specs', () => {
     expect(classifyInstallSpec('^1.2.3')).toBe('registry')
     expect(classifyInstallSpec('link:C:/source')).toBe('link')

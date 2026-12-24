@@ -13,7 +13,7 @@
           # Claude Code owns the inner agent loop and tools; this preset
           # contributes the command directory, tool presenters and job controller.
           - id: claude-code-route
-            name: '@norman-else/dsh-claude/preset-route'
+            name: 'dsh-claude-link/preset-route'
             # Entry-local isolate realm: each Agent's preset mount gets its own
             # claudeCommands service instance, read through the registry's
             # serviceFor(), so sessions never share one catalog.
@@ -40,4 +40,4 @@
               agentPreset: standard
               allowedAgentPresets: [standard, ptc, claude]
     - id: llm-claude
-      name: '@norman-else/dsh-claude'
+      name: 'dsh-claude-link'
