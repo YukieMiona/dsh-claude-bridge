@@ -498,6 +498,7 @@ declare const en: {
   readonly phoneSave: "Save";
   readonly phoneSendsTo: "Sends to";
   readonly phoneDelay: "Wait before sending";
+  readonly phoneWithTitle: "Include the session title";
   readonly phoneDelayNow: "0 s";
   readonly phoneDelayHalfMinute: "30 s";
   readonly phoneDelayMinute: "1 min";

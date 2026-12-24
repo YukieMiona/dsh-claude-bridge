@@ -844,7 +844,7 @@ function PhoneNoticeGroup({ t }: { t: ClaudeCodeSettingsInjected['t'] }) {
         rowKey="phone:url"
         title={t('phoneUrl')}
         control={<>
-          <Input className="dsh-claude-clean-input dsh-claude-clean-input-wide" type="url" autoComplete="off" aria-label={t('phoneUrl')} value={url} placeholder="https://ntfy.sh/…" disabled={busy || status === undefined} onChange={event => { setUrl(event.currentTarget.value) }} onKeyDown={event => { if (event.key === 'Enter') save() }} />
+          <Input className="dsh-claude-clean-input dsh-claude-clean-input-wide" type="url" autoComplete="off" aria-label={t('phoneUrl')} value={url} placeholder="https://ntfy.sh/…" disabled={busy} onChange={event => { setUrl(event.currentTarget.value) }} onKeyDown={event => { if (event.key === 'Enter') save() }} />
           <Button size="sm" variant="outline" disabled={busy || url.trim() === ''} onClick={save}>{t('phoneSave')}</Button>
         </>}
       />
@@ -870,7 +870,12 @@ function PhoneNoticeGroup({ t }: { t: ClaudeCodeSettingsInjected['t'] }) {
       {result === undefined ? null : result.ok
         ? <CleanRow title={t('phoneTestSent', { detail: result.detail })} />
         : <CleanFailure text={t('phoneTestFailed', { detail: result.detail })} />}
-      {failure === undefined ? null : <CleanFailure text={failure} />}
+      {failure === undefined ? null : (
+        <CleanFailure
+          text={failure}
+          action={status === undefined ? { label: t('retry'), onClick: () => { void run(async () => { setStatus(await loadPhoneNotice()) }) } } : undefined}
+        />
+      )}
     </CleanGroup>
   )
 }

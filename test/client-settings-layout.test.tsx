@@ -321,6 +321,19 @@ describe('settings page states', () => {
     expect(jira.connectJira).toHaveBeenCalledTimes(1)
   })
 
+  it('offers to read the phone notice again, and still takes an address, after a failed read', async () => {
+    const phone = await import('../src/client/phone-notice-api.ts')
+    vi.mocked(phone.loadPhoneNotice).mockRejectedValueOnce(new Error('offline'))
+    const page = await tabRows(await render(), 'connections')
+    const group = page.querySelector(`[data-group="${en.phoneNotices}"]`)!
+    expect((row(page, 'phone:url').querySelector('input') as HTMLInputElement).disabled).toBe(false)
+    vi.mocked(phone.loadPhoneNotice).mockResolvedValueOnce({ configured: true, host: 'ntfy.example', delayMs: 60_000, withTitle: false })
+    const retry = [...group.querySelectorAll('[role=alert] button')].find(button => button.textContent === en.retry) as HTMLButtonElement
+    await act(async () => { retry.click() })
+    expect(group.textContent).toContain('ntfy.example')
+    expect(group.querySelector('[role=alert]')).toBeNull()
+  })
+
   it('saves a phone notice address, then shows its host only and what a test answered', async () => {
     const phone = await import('../src/client/phone-notice-api.ts')
     const page = await tabRows(await render(), 'connections')
