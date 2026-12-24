@@ -61,15 +61,15 @@
 
    ![点击「插件」，再点击「添加插件」](docs/images/add-plugin.zh.png)
 
-4. 复制这个地址，粘贴到输入框：
+4. 复制这个名字，粘贴到输入框：
 
    ```text
-   https://github.com/YukieMiona/dsh-claude-link/archive/HEAD.tar.gz
+   dsh-claude-link
    ```
 
 5. 点击「安装」。
 
-   ![粘贴地址，点击「安装」](docs/images/paste-address.zh.png)
+   ![粘贴名字，点击「安装」](docs/images/paste-address.zh.png)
 
 6. 看到「已安装」后，点击「立即启用」。等窗口自己关闭，可能要半分钟。如果又出现「开始使用」，再点击「×」。
 

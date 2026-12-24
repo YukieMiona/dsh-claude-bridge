@@ -4,11 +4,19 @@ For a first install, follow the [README](README.md). This page is for everything
 
 ## Upgrade
 
-1. In DSH, open **Plugins** and select **Claude Link**. An older install has the name `@norman-else/dsh-claude`.
+Wait until Claude has finished its answers: the plugin stops for a few seconds.
+
+1. In DSH, open **Plugins** and select **Claude Link**.
+2. Click **Update to** followed by the new version, at the top right.
+3. Click **Update** in the window. When you see **Updated to**, the new version runs. Restart DSH only if the window asks for it.
+
+If the page shows **Up to date**, there is nothing to do.
+
+An install from a web address, or one with the older name `@norman-else/dsh-claude`, does not show **Update to**. Install it again by its name, once:
+
+1. In DSH, open **Plugins** and select **Claude Link** or `@norman-else/dsh-claude`.
 2. Click **Uninstall**. Your sessions stay on the disk.
 3. Do [step 2 of the README](README.md#step-2-add-the-plugin-to-dsh) again.
-
-The **Plugin updates** row in the settings of the plugin works only for an install from npm.
 
 ## Remove
 
@@ -37,7 +45,7 @@ Use this way for a DSH that you start with the `dsh` command. The command change
 You need `pnpm`: run `npm install -g pnpm`.
 
 ```sh
-dsh plugin --profile web add https://github.com/YukieMiona/dsh-claude-link/archive/HEAD.tar.gz
+dsh plugin --profile web add dsh-claude-link
 ```
 
 Restart DSH. To remove the plugin, run:

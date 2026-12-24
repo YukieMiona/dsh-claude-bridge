@@ -61,15 +61,15 @@ Is this your first time in a terminal? Read the [Claude Code terminal guide](htt
 
    ![Click Plugins, then Add plugin](docs/images/add-plugin.en.png)
 
-4. Copy this address and paste it into the box:
+4. Copy this name and paste it into the box:
 
    ```text
-   https://github.com/YukieMiona/dsh-claude-link/archive/HEAD.tar.gz
+   dsh-claude-link
    ```
 
 5. Click **Install**.
 
-   ![Paste the address and click Install](docs/images/paste-address.en.png)
+   ![Paste the name and click Install](docs/images/paste-address.en.png)
 
 6. When you see **Installed**, click **Enable now**. Wait until the window closes by itself, which can take half a minute. If **Get started** comes up again, close it again with the **×**.
 
