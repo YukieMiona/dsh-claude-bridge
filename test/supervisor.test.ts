@@ -1654,6 +1654,25 @@ describe('Claude supervisor', () => {
     await runtime.dispose()
   })
 
+  it('says a failure one time, although Claude Code says it as its answer too, and keeps the answer before it', async () => {
+    const transport = factory()
+    const owner = fakeAgent()
+    const runtime = supervisor(transport.create)
+    const failure = 'Not logged in · Please run /login'
+    const output = await runtime.runTurn({ agent: owner.agent, prompt: 'hello' })
+    transport.queries[0]!.push(init())
+    transport.queries[0]!.push(delta('Let me look.'))
+    transport.queries[0]!.push(toolCallMessage)
+    transport.queries[0]!.push(toolResultMessage)
+    transport.queries[0]!.push({ type: 'assistant', error: 'authentication_failed', message: { role: 'assistant', content: [{ type: 'text', text: failure }] } } as unknown as SDKMessage)
+    transport.queries[0]!.push({ ...result(failure), is_error: true, terminal_reason: 'api_error' } as SDKMessage)
+    await collect(output).catch(() => undefined)
+    const { activities } = await projection(runtime)
+    expect(activities.filter(activity => activity.kind === 'text' && activity.text !== '').map(activity => activity.text)).toEqual(['Let me look.'])
+    expect(activities.filter(activity => activity.kind === 'error').map(activity => activity.summary)).toEqual([expect.stringContaining('(Not logged in)')])
+    await runtime.dispose()
+  })
+
   it('looks Claude Code up at each process start, so a new install needs no restart', async () => {
     const transport = factory()
     const owner = fakeAgent()
