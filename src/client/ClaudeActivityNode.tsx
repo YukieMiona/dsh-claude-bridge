@@ -624,9 +624,16 @@ export function ClaudeActivityNode({ node, useClaudeProjection, t, backgroundCal
   const marker = node.data
   const activities = useClaudeProjection(value => selectStepActivities(value, marker.turn, marker.step))
   const tasks = useClaudeProjection(value => value.tasks?.tasks ?? EMPTY_TASKS)
+  // DSH closes the group around this node when the turn ends. The prose of a
+  // step it got no message for is then drawn at the turn's foot instead.
+  const early = node.location.kind === 'step' ? node.location.turn.data.get('claudeCode')?.early : undefined
+  const proseAtFoot = early !== undefined && !early.answered.includes(marker.step)
   const items = useMemo(
-    () => withoutAnchored(transcriptItemsForStep(activities, marker.turn, marker.step, tasks), anchoredCalls(activities), anchoredRows(activities)),
-    [activities, marker.step, marker.turn, tasks],
+    () => {
+      const items = withoutAnchored(transcriptItemsForStep(activities, marker.turn, marker.step, tasks), anchoredCalls(activities), anchoredRows(activities))
+      return proseAtFoot ? items.filter(item => item.kind !== 'text') : items
+    },
+    [activities, marker.step, marker.turn, tasks, proseAtFoot],
   )
   if (items.length === 0) return null
   return (

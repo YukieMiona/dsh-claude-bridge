@@ -492,7 +492,7 @@ describe('Claude sidecar conversation projection', () => {
 
   it('renders sidecar text and tools from the unified transcript', () => {
     const markup = renderToStaticMarkup(createElement(ClaudeActivityNode, {
-      node: { data: { turn: 2, step: 1 } },
+      node: { data: { turn: 2, step: 1 }, location: { kind: 'unresolved' } },
       t: ((key: string) => key) as never,
       useClaudeProjection: ((selector: (projection: unknown) => unknown) => selector({
         activities: [

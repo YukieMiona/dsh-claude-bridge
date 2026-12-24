@@ -7,7 +7,7 @@ import type { TurnTailOwnerProps } from '@deepseek-ai/dsh-client-ui-chat/client'
 import { ClaudeTranscriptFlow, ClaudeTurnUsage, ensureActivityCss } from './ClaudeActivityNode.tsx'
 import { panelRepositories } from './ClaudeDiffPanel.tsx'
 import { latestTurnUsage, selectClaudeTurn, turnChangesKey, type ClaudeTurnChanges } from './conversation-sidecar.ts'
-import { cutTurnProse, undrawnProse } from './undrawn-prose.ts'
+import { cutTurnProse, endedTurnProse, undrawnProse, type ClaudeEarlyEnd, type ProseRow } from './undrawn-prose.ts'
 import { closingLine, closingReason } from './working-line.ts'
 
 export interface ClaudeActivityTailInjected {
@@ -20,29 +20,31 @@ export interface ClaudeActivityTailProps extends ClaudeActivityTailInjected, Pic
   useClaudeProjection: SnapshotSelectorHook<ClaudeClientProjection>
 }
 
-/** The foot of a Claude turn: the prose DSH had not drawn when it cut the turn
- *  short, then what the turn changed and what it cost. */
+/** The foot of a Claude turn: the prose of a turn that ended early, which DSH
+ *  would not show otherwise, then what the turn changed and what it cost. */
 export function ClaudeActivityTail(props: ClaudeActivityTailProps) {
   const marker = selectClaudeTurn(props)
   if (marker === null) return null
   return (
     <>
-      {marker.drawn === undefined ? null : <UndrawnProse turn={marker.turn} drawn={marker.drawn} useClaudeProjection={props.useClaudeProjection} t={props.t} />}
+      {marker.early === undefined ? null : <UndrawnProse turn={marker.turn} early={marker.early} drawn={marker.drawn} useClaudeProjection={props.useClaudeProjection} t={props.t} />}
       {marker.proseOnly === true ? null : <TurnSummary {...props} turnNumber={marker.turn} />}
     </>
   )
 }
 
-function UndrawnProse({ turn, drawn, useClaudeProjection, t }: Pick<ClaudeActivityTailProps, 'useClaudeProjection' | 't'> & { turn: number; drawn: readonly string[] }) {
+const sameRows = (left: readonly ProseRow[], right: readonly ProseRow[]): boolean =>
+  left.length === right.length && left.every((row, index) => row === right[index])
+
+function UndrawnProse({ turn, early, drawn, useClaudeProjection, t }: Pick<ClaudeActivityTailProps, 'useClaudeProjection' | 't'> & { turn: number; early: ClaudeEarlyEnd; drawn: readonly string[] | undefined }) {
   // The rows keep their identity while other turns stream, so the match runs
   // only when this turn's prose changes.
-  const rows = useClaudeProjection(
-    value => cutTurnProse(value.activities, turn),
-    (left, right) => left.length === right.length && left.every((row, index) => row === right[index]),
-  )
+  const ended = useClaudeProjection(value => endedTurnProse(value.activities, turn, early), sameRows)
+  const rows = useClaudeProjection(value => cutTurnProse(value.activities, turn), sameRows)
   const items = useMemo(
-    () => undrawnProse(rows, drawn).map(({ text }, ordinal) => ({ kind: 'text' as const, ordinal, text })),
-    [rows, drawn],
+    () => [...ended, ...(drawn === undefined ? [] : undrawnProse(rows, drawn))]
+      .map(({ text }, ordinal) => ({ kind: 'text' as const, ordinal, text })),
+    [ended, rows, drawn],
   )
   return items.length === 0 ? null : <ClaudeTranscriptFlow items={items} t={t} />
 }
