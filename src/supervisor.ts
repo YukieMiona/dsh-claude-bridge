@@ -92,6 +92,9 @@ import { ClaudeTaskBoard, carriedTodos, todosFromTodoWrite, type TodoItem } from
  *  fails turns that would have worked a moment later. */
 export const CLAUDE_INITIALIZATION_TIMEOUT_MS = 90_000
 export const CLAUDE_INTERRUPT_TIMEOUT_MS = 5_000
+/** How long an unload waits for the sidecar rows that are still on their way.
+ *  DSH ends its process 5 s after the signal to stop, whatever still runs. */
+const SIDECAR_DRAIN_TIMEOUT_MS = 3_000
 /** Control requests must settle; a wedged one must not clog the metadata chain. */
 export const CLAUDE_METADATA_TIMEOUT_MS = 15_000
 /** A blocking Bash call that runs this long is moved to the background on its
@@ -2750,11 +2753,32 @@ export class ClaudeSupervisor {
     this.#nativeTurns.clear()
     for (const sessionId of [...this.#loops.keys()]) this.#clearLoop(sessionId)
     this.#notifyCapacityChange()
-    await Promise.allSettled([
-      ...pendingAdmissions,
-      ...pendingMetadata,
-      ...entries.map(entry => this.#disposeEntry(entry, PLUGIN_UNLOADED)),
-    ])
+    const ended = entries.map(entry => this.#disposeEntry(entry, PLUGIN_UNLOADED))
+    // Beside the wait for the processes, not after it: a closed query ends its
+    // pump at once, and both waits have to fit in what DSH allows.
+    const cancelled = [...pendingAdmissions, ...pendingMetadata]
+    const written = withTimeout(this.#writeRest(entries, cancelled), SIDECAR_DRAIN_TIMEOUT_MS, 'Claude sidecar drain')
+      .catch((error: unknown) => {
+        this.#logger?.warn(`dsh-claude: rows can be missing after this unload: ${error instanceof Error ? error.message : String(error)}`)
+      })
+      .then(() => this.#sidecar.close())
+    await Promise.allSettled([...cancelled, ...ended, written])
+  }
+
+  /** Put on disk what ended entries still have to write.
+   *
+   *  Rows are written without waiting for them, a pump still writes for the
+   *  message it had, and a changed task board can wait up to a second. A
+   *  reload starts the next supervisor in this process at once, and its first
+   *  write failed while one of these was under way; a Host that exits would
+   *  lose them. The cancelled requests come last: one that takes long must not
+   *  keep the rows of the others waiting. */
+  async #writeRest(entries: readonly SupervisorEntry[], cancelled: readonly Promise<unknown>[]): Promise<void> {
+    await Promise.allSettled(entries.map(entry => entry.pump))
+    await Promise.allSettled(entries.map(entry => entry.workflowReading))
+    await Promise.all(entries.filter(entry => entry.taskSnapshotTimer !== undefined).map(entry => this.#flushTasksSnapshot(entry)))
+    await Promise.allSettled(cancelled)
+    await this.#sidecar.drain()
   }
 
   async #makeRoom(): Promise<void> {

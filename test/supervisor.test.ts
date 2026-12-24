@@ -3,7 +3,7 @@ import { timelineProgressMode } from '../src/live-settings.ts'
 import { randomUUID } from 'node:crypto'
 import { PassThrough } from 'node:stream'
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type {
@@ -391,7 +391,7 @@ describe('Claude supervisor', () => {
     await collect(opening)
     await first.dispose()
     // A total as an earlier version recorded it: doubled, and with no counter.
-    await sidecar.appendActivity(owner.agent.id as string, {
+    await new ClaudeSidecarRepository({ root }).appendActivity(owner.agent.id as string, {
       turn: 1, step: 1, ordinal: 9_000, kind: 'usage', phase: 'completed', title: 'Claude usage', usage: { cumulativeCostUsd: 62.51 },
     })
 
@@ -1657,6 +1657,7 @@ describe('Claude supervisor', () => {
         progress: () => undefined,
         settled: () => undefined,
         noteOutput: () => undefined,
+        abandon: () => undefined,
       },
     } as never)
     const output = await runtime.runTurn({ agent: owner.agent, prompt: 'hello' })
@@ -1676,7 +1677,8 @@ describe('Claude supervisor', () => {
       description: 'Explore the repo', task_type: 'local_agent', session_id: 'claude-session-1',
     } as unknown as SDKMessage)
     // The turn stays open while its background work runs; the jobs register now.
-    void collect(output)
+    // The unload below ends it.
+    void collect(output).catch(() => undefined)
     await vi.waitFor(() => { expect(started).toHaveLength(2) })
     expect(started).toEqual([
       { kind: 'bash', label: 'pnpm check > check.log 2>&1' },
@@ -1706,6 +1708,7 @@ describe('Claude supervisor', () => {
         settleSoon: (_s: string, _t: string, status: string) => { calls.push(`soon ${status}`) },
         settled: (_s: string, _t: string, status: string, _summary?: string, file?: string) => { calls.push(`settled ${status} ${file === undefined ? '' : 'file'}`) },
         noteOutput: () => undefined,
+        abandon: () => undefined,
       },
     } as never)
     const output = await runtime.runTurn({ agent: owner.agent, prompt: 'hello' })
@@ -2339,6 +2342,104 @@ describe('Claude supervisor', () => {
     await runtime.dispose()
   })
 
+  it('has every row on disk when an unload returns, so the next supervisor can write at once', async () => {
+    const transport = factory()
+    const owner = fakeAgent()
+    const runtime = supervisor(transport.create)
+    const output = await runtime.runTurn({ agent: owner.agent, prompt: 'long task' })
+    transport.queries[0]!.push(init())
+    for (let index = 0; index < MAX_STEERED_PROMPTS_PER_TURN; index += 1) {
+      expect(runtime.deliverSteering('dsh-session-1', `notice ${index}`)).toBe('delivered')
+    }
+    await runtime.dispose()
+    await collect(output).catch(() => undefined)
+
+    const next = new ClaudeSidecarRepository({ root: sidecarRoots.at(-1)! })
+    await next.appendActivity('dsh-session-1', { kind: 'status', phase: 'completed', title: 'first row after the reload', turn: 2, step: 1, ordinal: 0 })
+    const { activities } = await next.read('dsh-session-1')
+    expect(activities.filter(row => row.kind === 'steering')).toHaveLength(MAX_STEERED_PROMPTS_PER_TURN)
+    expect(activities.at(-1)?.title).toBe('first row after the reload')
+  })
+
+  it('has the task board on disk when an unload returns, also when its write was put off', async () => {
+    const transport = factory()
+    const owner = fakeAgent()
+    const runtime = supervisor(transport.create)
+    const output = await runtime.runTurn({ agent: owner.agent, prompt: 'two tasks' })
+    transport.queries[0]!.push(init())
+    // The second one starts within a second of the first: its board waits.
+    for (const id of ['task-1', 'task-2']) {
+      transport.queries[0]!.push({
+        type: 'system', subtype: 'task_started', task_id: id, tool_use_id: `tool-${id}`,
+        description: id, task_type: 'local_agent', session_id: 'claude-session-1',
+      } as unknown as SDKMessage)
+    }
+    await vi.waitFor(async () => {
+      expect((await projection(runtime)).activities.some(row => row.taskId === 'task-2')).toBe(true)
+    })
+    await runtime.dispose()
+    await collect(output).catch(() => undefined)
+
+    const { tasks } = await new ClaudeSidecarRepository({ root: sidecarRoots.at(-1)! }).read('dsh-session-1')
+    expect(tasks?.tasks.map(task => task.taskId)).toEqual(['task-1', 'task-2'])
+  })
+
+  it('writes nothing more once an unload has returned', async () => {
+    const transport = factory()
+    const owner = fakeAgent()
+    const runtime = supervisor(transport.create)
+    const output = await runtime.runTurn({ agent: owner.agent, prompt: 'a slow command' })
+    transport.queries[0]!.push(init())
+    transport.queries[0]!.push({
+      type: 'assistant', parent_tool_use_id: null, session_id: 'claude-session-1',
+      message: { role: 'assistant', content: [{ type: 'tool_use', id: 'call-1', name: 'Bash', input: { command: 'sleep 600' } }] },
+    } as unknown as SDKMessage)
+    await vi.waitFor(async () => {
+      expect((await projection(runtime)).activities.some(row => row.toolUseId === 'call-1')).toBe(true)
+    })
+    // A request that Claude answers late, and a row that waits for the answer.
+    let answer = (_moved: boolean): void => {}
+    transport.queries[0]!.backgroundTasks.mockImplementationOnce(() => new Promise(resolve => { answer = resolve }))
+    const moved = runtime.backgroundToolCall('dsh-session-1', 'call-1')
+    await vi.waitFor(() => { expect(transport.queries[0]!.backgroundTasks).toHaveBeenCalled() })
+    await runtime.dispose()
+    await collect(output).catch(() => undefined)
+    const root = sidecarRoots.at(-1)!
+    const { revision } = await new ClaudeSidecarRepository({ root }).read('dsh-session-1')
+
+    answer(true)
+    await moved
+    expect((await new ClaudeSidecarRepository({ root }).read('dsh-session-1')).revision).toBe(revision)
+  })
+
+  it('stops waiting for a write, and says so, before DSH ends the process', async () => {
+    const transport = factory()
+    const owner = fakeAgent()
+    const warnings: string[] = []
+    const runtime = supervisor(transport.create, 4, 60_000, undefined, 'plugin', warnings)
+    const output = await runtime.runTurn({ agent: owner.agent, prompt: 'long task' })
+    // Another live process holds the session file: a write waits 5 s for it.
+    await sidecars.get(runtime)!.flushTranscriptText('dsh-session-1')
+    await projection(runtime)
+    const file = join(sidecarRoots.at(-1)!, `${Buffer.from('dsh-session-1').toString('base64url')}.json`)
+    await writeFile(`${file}.lock`, `${hostname()}\n${process.pid}\n${randomUUID()}\n`)
+    transport.queries[0]!.push(init())
+    await new Promise(resolve => setTimeout(resolve, 100))
+
+    const started = performance.now()
+    await runtime.dispose()
+    // DSH gives the whole Host 5 s from the signal.
+    expect(performance.now() - started).toBeLessThan(4_500)
+    expect(warnings).toContainEqual(expect.stringContaining('rows can be missing after this unload'))
+    await collect(output).catch(() => undefined)
+
+    // The write that waited gave up: the next supervisor does not meet it.
+    await rm(`${file}.lock`)
+    const next = new ClaudeSidecarRepository({ root: sidecarRoots.at(-1)! })
+    await next.appendActivity('dsh-session-1', { kind: 'status', phase: 'completed', title: 'first row after the reload', turn: 2, step: 1, ordinal: 0 })
+    expect((await next.read('dsh-session-1')).activities.at(-1)?.title).toBe('first row after the reload')
+  }, 15_000)
+
   it('awaits and cancels an admission still importing sidecar state during plugin disposal', async () => {
     const transport = factory()
     const root = join(tmpdir(), `dsh-claude-deferred-import-${randomUUID()}`)
@@ -2362,6 +2463,33 @@ describe('Claude supervisor', () => {
 
     expect(transport.queries).toHaveLength(0)
     expect(runtime.snapshots()).toHaveLength(0)
+  })
+
+  it('writes the rows of a turn that the unload cancels before its prompt is sent', async () => {
+    const transport = factory()
+    const root = join(tmpdir(), `dsh-claude-cancelled-rows-${randomUUID()}`)
+    sidecarRoots.push(root)
+    let release = (): void => {}
+    let reached = (): void => {}
+    const held = new Promise<void>(resolve => { release = resolve })
+    const started = new Promise<void>(resolve => { reached = resolve })
+    class HeldSidecar extends ClaudeSidecarRepository {
+      override async writePromptSuggestion(...input: Parameters<ClaudeSidecarRepository['writePromptSuggestion']>) {
+        reached()
+        await held
+        return super.writePromptSuggestion(...input)
+      }
+    }
+    const runtime = supervisor(transport.create, 4, 60_000, new HeldSidecar({ root }))
+    const outcome = runtime.runTurn({ agent: fakeAgent().agent, prompt: 'cancelled' }).catch((error: unknown) => String(error))
+    await started
+    const disposing = runtime.dispose()
+    await new Promise(resolve => setTimeout(resolve, 50))
+    release()
+    await disposing
+    expect(await outcome).toContain('supervisor is disposed')
+    const { activities } = await new ClaudeSidecarRepository({ root }).read('dsh-session-1')
+    expect(activities.map(row => row.title)).toContain('Claude Code turn started')
   })
 
   it('cancels metadata still importing sidecar state when its session is disposed', async () => {
@@ -2896,7 +3024,7 @@ describe('Claude supervisor', () => {
     await runtime.dispose()
 
     // A new process (a DSH restart) reads the same files from the start again.
-    const sidecar = sidecars.get(runtime)!
+    const sidecar = new ClaudeSidecarRepository({ root: sidecars.get(runtime)!.root })
     const again = supervisor(transport.create, 4, 60_000, sidecar)
     const againDir = join(sidecarRoots.at(-1)!, 'claude-config', 'projects', '-work', 'claude-session-1', 'subagents', 'workflows', 'wf_1')
     await mkdir(againDir, { recursive: true })

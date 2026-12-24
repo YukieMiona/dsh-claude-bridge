@@ -481,11 +481,12 @@ async function removeStaleLock(path: string): Promise<boolean> {
   }
 }
 
-async function lockSession(target: string, timeoutMs: number): Promise<SessionLock> {
+async function lockSession(target: string, timeoutMs: number, closing: AbortSignal): Promise<SessionLock> {
   const path = `${target}.lock`
   const owner = `${hostname()}\n${process.pid}\n${randomUUID()}\n`
   const deadline = Date.now() + timeoutMs
   for (let attempt = 0; ; attempt++) {
+    closing.throwIfAborted()
     try {
       await writeFile(path, owner, { mode: 0o600, flag: 'wx' })
       return { path, owner }
@@ -539,6 +540,7 @@ export class ClaudeSidecarRepository {
   readonly root: string
   readonly legacyRoot: string | undefined
   readonly #pending = new Map<string, Promise<unknown>>()
+  readonly #closing = new AbortController()
   /** Latest durable projection per session; disk is read once and written through. */
   readonly #latest = new Map<string, Promise<ClaudeSidecarProjection>>()
   readonly #history = new Map<string, ActivityHistory>()
@@ -621,6 +623,20 @@ export class ClaudeSidecarRepository {
       this.#flushTimers.delete(sessionId)
     }
     return this.#flushLive(sessionId)
+  }
+
+  /** Settles when every row handed over so far is on disk or was refused. */
+  async drain(): Promise<void> {
+    await Promise.allSettled([...this.#live.keys()].map(sessionId => this.flushTranscriptText(sessionId)))
+    while (this.#pending.size > 0) await Promise.allSettled([...this.#pending.values()])
+  }
+
+  /** Write no more. A write that waits for its turn or for another Host's
+   *  lock is refused, like every later one, and the one on its way to disk
+   *  ends first. Whoever writes these files next then meets none of them. */
+  async close(): Promise<void> {
+    this.#closing.abort(new Error('dsh-claude: the sidecar is closed'))
+    while (this.#pending.size > 0) await Promise.allSettled([...this.#pending.values()])
   }
 
   /** How many notifications this session has published. */
@@ -846,6 +862,7 @@ export class ClaudeSidecarRepository {
     const queued = timing ? performance.now() : 0
     const previous = this.#pending.get(sessionId) ?? Promise.resolve()
     const operation = previous.catch(() => undefined).then(async () => {
+      this.#closing.signal.throwIfAborted()
       if (timing) timing.stateQueueMs = (timing.stateQueueMs ?? 0) + (performance.now() - queued)
       const current = await this.#base(sessionId)
       const changed = change(current)
@@ -928,7 +945,7 @@ export class ClaudeSidecarRepository {
     if (publishing.has(target)) throw new Error('dsh-claude: concurrent sidecar writer')
     publishing.add(target)
     try {
-      const lock = await lockSession(target, this.#lockTimeoutMs)
+      const lock = await lockSession(target, this.#lockTimeoutMs, this.#closing.signal)
       try {
         await this.#checkGeneration(sessionId, target)
         if (timing) timing.stateCheckMs = (timing.stateCheckMs ?? 0) + (performance.now() - checking)
