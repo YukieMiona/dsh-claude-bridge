@@ -22,14 +22,23 @@ dsh plugin --profile web exec dsh-claude remove-preset
 
 The command does not delete a preset that you changed.
 
+## Start DSH without the desktop app
+
+DSH has a desktop app for Windows and for a Mac with an Apple chip. On another computer, DSH runs in the browser:
+
+1. Install [Node.js](https://nodejs.org) `^24.22.3` or `>=26.13.1` (the range of DSH 0.3.0-rc.4).
+2. Run `npm install -g pnpm`. DSH installs plugins with it.
+3. Run `npx @deepseek-ai/dsh web`. DSH opens in the browser. Leave the terminal open.
+
+Then follow the [README](README.md) from step 1.
+
 ## Install from the command line
 
 Use this way for a DSH that you start with the `dsh` command. The command changes the `web` profile. DSH Desktop has its own profile: add the plugin in the app, as the README shows.
 
-You need Node.js `^24.22.3` or `>=26.13.1` (the range of DSH 0.3.0-rc.4) and `pnpm`.
+You need `pnpm`: run `npm install -g pnpm`.
 
 ```sh
-npm install -g pnpm
 dsh plugin --profile web add https://github.com/YukieMiona/dsh-claude-bridge/archive/HEAD.tar.gz
 ```
 

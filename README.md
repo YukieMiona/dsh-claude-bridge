@@ -6,7 +6,7 @@ This plugin lets you talk to Claude Code inside DeepSeek Harness (DSH).
 
 You need two things first:
 
-- **DSH**: download it from the [DSH website](https://www.deepseek.com/en/harness/) and install it.
+- **DSH**: download it from the [DSH website](https://www.deepseek.com/en/harness/) and install it. If it has no desktop app for your computer, [start DSH with a command](INSTALL.md#start-dsh-without-the-desktop-app).
 - **A paid Claude account**: sign up and subscribe at [claude.ai](https://claude.ai). The free plan does not include Claude Code.
 
 ## Step 1: install Claude Code and sign in
@@ -97,6 +97,8 @@ When Claude answers, you are done.
 | "Claude is not signed in, or the sign-in expired" | Open a terminal and do items 4 to 6 of step 1 again. Then go back to DSH and send your message again. |
 | The menu has no **Claude** | Open **Plugins** and check that the switch of **Claude Bridge** is on. Then close DSH and open it again. |
 | The terminal does not find `claude` | Copy the line of step 1, item 4. |
+| The terminal does not find `curl` | On Ubuntu or Debian: run `sudo apt install curl`, then do step 1 from item 2. |
+| "The plugin could not be installed" | If you start DSH with a command: run `npm install -g pnpm` in a terminal, then do step 2 again. |
 | A message about `DEEPSEEK_API_KEY` | This session uses DeepSeek. Do step 3 with a new session and select **Claude**. |
 
 ## More

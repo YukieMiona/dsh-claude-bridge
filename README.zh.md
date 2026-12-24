@@ -6,7 +6,7 @@
 
 开始之前，你需要两样东西：
 
-- **DSH**：从 [DSH 官网](https://www.deepseek.com/harness/)下载并安装。
+- **DSH**：从 [DSH 官网](https://www.deepseek.com/harness/)下载并安装。没有适合你电脑的桌面版时，[用命令启动 DSH](INSTALL.md#start-dsh-without-the-desktop-app)（英文）。
 - **付费的 Claude 账号**：在 [claude.ai](https://claude.ai) 注册并订阅。免费账号不能用 Claude Code。
 
 ## 第 1 步：安装 Claude Code 并登录
@@ -97,6 +97,8 @@ Claude 回答你，就全部完成了。
 | 「还没有登录 Claude，或者登录已过期」 | 打开终端，再做一次第 1 步的第 4 条到第 6 条。然后回到 DSH 再发一次消息。 |
 | 菜单里没有「Claude」 | 打开「插件」，确认「Claude Bridge」的开关已打开。然后关闭 DSH，再打开。 |
 | 终端说找不到 `claude` | 复制第 1 步第 4 条的那一行。 |
+| 终端说找不到 `curl` | Ubuntu 或 Debian：运行 `sudo apt install curl`，再做第 1 步第 2 条。 |
+| 「插件安装失败」 | 如果你用命令启动 DSH：在终端运行 `npm install -g pnpm`，再做第 2 步。 |
 | 要填 `DEEPSEEK_API_KEY` | 这个会话用的是 DeepSeek。做第 3 步：新建会话，选择「Claude」。 |
 
 ## 更多
