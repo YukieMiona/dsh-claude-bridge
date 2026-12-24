@@ -210,6 +210,8 @@ describe('Claude through a keeper', () => {
     await kept.waitForExit(AbortSignal.timeout(15_000))
     expect(kept.exitCode).toBe(-1)
     expect((await errored).message).toMatch(/keeper did not answer.*launch: .*no-keeper\.mjs/s)
+    // It holds Claude's environment, and no keeper came to read and delete it.
+    expect(existsSync(join(kept.dir, 'spec.json'))).toBe(false)
   }, 20_000)
 
   it('gives the keeper an orphan limit, so a Host that dies without unloading does not leave Claude running', () => {

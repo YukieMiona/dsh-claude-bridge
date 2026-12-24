@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, writeFileSync, renameSync } from 'node:fs'
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { connect, type Socket } from 'node:net'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -216,6 +216,12 @@ export function writeKeeperSpec(dir: string, spec: KeeperSpec): void {
   const temporary = `${path}.${String(process.pid)}.tmp`
   writeFileSync(temporary, JSON.stringify(spec), { mode: 0o600 })
   renameSync(temporary, path)
+}
+
+/** Delete the spec of a keeper that did not start: a keeper that starts does
+ *  this itself, before Claude runs. */
+export function dropKeeperSpec(dir: string): void {
+  rmSync(join(dir, 'spec.json'), { force: true })
 }
 
 /** The keeper's own record, or undefined while it has written none. */

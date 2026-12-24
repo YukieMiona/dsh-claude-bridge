@@ -6,7 +6,7 @@ import { constants, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough, Writable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
-import { attachKeeper, keeperSocketPath, readKeeperInfo, writeKeeperSpec, type KeeperConnection } from './keeper-client.ts'
+import { attachKeeper, dropKeeperSpec, keeperSocketPath, readKeeperInfo, writeKeeperSpec, type KeeperConnection } from './keeper-client.ts'
 import type { KeeperSpec } from './keeper.ts'
 import type { ClaudeProcess } from './spawn.ts'
 
@@ -127,6 +127,7 @@ export function startKeeper(
     (error: unknown) => {
       // A keeper that starts late already runs Claude; nothing could reach it.
       stopUnattached(id, scope, child, launch.log)
+      dropKeeperSpec(dir)
       const tail = errorLine(join(dir, 'launch.log'))
       throw new Error(`${error instanceof Error ? error.message : String(error)}${tail === '' ? '' : `; launch: ${tail}`}`)
     },
