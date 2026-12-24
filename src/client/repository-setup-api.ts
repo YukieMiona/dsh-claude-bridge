@@ -49,6 +49,12 @@ export function loadRepositoryBranches(cwd: string, signal?: AbortSignal): Promi
   return pluginRead<RepositoryBranchList>(`${CLAUDE_REPOSITORY_SETUP_PATH}/branches`, 'git', signal, { query: { cwd } })
 }
 
+/** A plain folder, or a computer without Git: there is no branch to choose,
+ *  and asking again changes nothing. */
+export function hasNoRepository(reason: unknown): boolean {
+  return reason instanceof PluginRequestError && (reason.code === 'not-repository' || reason.code === 'git-missing')
+}
+
 /** Pull remote refs down first, then list: a POST because `--prune` rewrites
  *  this checkout's remote-tracking refs, and on the remote budget because the
  *  host's own `git fetch` runs for up to a minute. */

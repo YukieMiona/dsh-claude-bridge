@@ -10,12 +10,11 @@ import {
   type SubprocessHandle,
   type SubprocessRuntime,
 } from '@deepseek-ai/dsh-subprocess'
+import { MORE_SECRET_NAMES } from './claude-setup.ts'
 import { attachRunningKeeper, KeeperClaudeProcess, startKeeper, type KeeperLaunch } from './keeper-spawn.ts'
 
 export const CLAUDE_PROCESS_GRACE_MS = 2_000
 export const CLAUDE_STDERR_TAIL_BYTES = 32 * 1024
-
-const ADDITIONAL_SENSITIVE_ENV_PATTERN = /(?:authorization|cookie|credential|database[_-]?url|private[_-]?key|netrc)/iu
 
 export function scrubClaudeSpawnEnv(env: Readonly<Record<string, string | undefined>>): NodeJS.ProcessEnv {
   const safe: NodeJS.ProcessEnv = {}
@@ -23,7 +22,7 @@ export function scrubClaudeSpawnEnv(env: Readonly<Record<string, string | undefi
     if (value === undefined) continue
     if (key.toUpperCase().startsWith(DSH_ENV_PREFIX)) continue
     if (SENSITIVE_ENV_PATTERN.test(key)) continue
-    if (ADDITIONAL_SENSITIVE_ENV_PATTERN.test(key)) continue
+    if (MORE_SECRET_NAMES.test(key)) continue
     safe[key] = value
   }
   return safe

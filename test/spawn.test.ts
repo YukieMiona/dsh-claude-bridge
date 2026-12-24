@@ -13,6 +13,7 @@ import {
   hostGitConfigGlobal,
   type HostSpawnProbe,
 } from '../src/spawn.ts'
+import { withoutSecrets } from '../src/claude-setup.ts'
 
 const HOST_GIT_CONFIG_GLOBAL = '/srv/dsh/git-forge/gitconfig'
 
@@ -198,6 +199,14 @@ describe('managed spawner', () => {
       env: {},
       signal: new AbortController().signal,
     })).toThrow(/unexpected executable/)
+  })
+
+  it('gives the check in the terminal the same variables as a session', () => {
+    const names = ['PATH', 'HOME', 'LANG', 'HTTPS_PROXY', 'ANTHROPIC_API_KEY', 'claude_code_oauth_token', 'My_Password', 'CLIENT_SECRET', 'DSH_HOME', 'dsh_fact',
+      'DATABASE_URL', 'AUTHORIZATION', 'COOKIE', 'AWS_CREDENTIALS', 'NETRC', 'private-key']
+    const env = Object.fromEntries(names.map(name => [name, 'x']))
+    expect(withoutSecrets(env)).toEqual(scrubClaudeSpawnEnv(env))
+    expect(Object.keys(withoutSecrets(env))).toEqual(['PATH', 'HOME', 'LANG', 'HTTPS_PROXY'])
   })
 
   it('scrubs environment keys case-insensitively', () => {

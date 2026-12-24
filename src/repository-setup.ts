@@ -694,7 +694,8 @@ export class RepositorySetupService {
     this.#gitPath ??= this.#runtime.resolveExecutable('git', toolPathEnv(), AbortSignal.timeout(GIT_TIMEOUT_MS))
       .catch((error: unknown) => {
         this.#gitPath = undefined
-        throw error
+        if (error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError')) throw error
+        throw new RepositorySetupError('git-missing', 'Git was not found on this computer.')
       })
     return this.#gitPath
   }

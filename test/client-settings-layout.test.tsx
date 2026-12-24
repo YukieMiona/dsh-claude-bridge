@@ -121,13 +121,25 @@ describe('settings page layouts', () => {
     expect(group.querySelectorAll('.dsh-claude-clean-row')).toHaveLength(0)
   })
 
+  it('says how to install Claude Code when the check does not find it', async () => {
+    const read = vi.mocked(transport.pluginRead)
+    const real = read.getMockImplementation()!
+    read.mockImplementation(async (path: string, ...rest: unknown[]) => path.endsWith('/doctor')
+      ? { ...doctor, executable: { status: 'missing', searched: ['claude'] }, version: { status: 'not-run' }, authentication: { status: 'not-run' }, handshake: 'not-run' }
+      : (real as (...args: unknown[]) => Promise<unknown>)(path, ...rest))
+    const page = await render()
+    await act(async () => { (page.querySelector('#dshc-settings-tab-runtime') as HTMLElement).click() })
+    expect(page.querySelector('[role=alert]')?.textContent).toContain('https://code.claude.com/docs/en/terminal-guide')
+    read.mockImplementation(real)
+  })
+
   it('marks the rows that reload the plugin with the reload clock, not a description', async () => {
     const page = await render()
     await act(async () => { (page.querySelector('#dshc-settings-tab-runtime') as HTMLElement).click() })
     const reloading = [...page.querySelectorAll('[data-setting]')]
       .filter(node => node.querySelector('[data-effect]')?.getAttribute('aria-label') === en.effectReload)
       .map(node => node.getAttribute('data-setting'))
-    expect(reloading).toEqual(['config:keeper', 'config:executablePath'])
+    expect(reloading).toEqual(['config:keeper'])
     expect(page.querySelectorAll('.dsh-claude-clean-desc')).toHaveLength(0)
   })
 

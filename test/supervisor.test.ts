@@ -170,7 +170,7 @@ function supervisor(
   sidecarRoots.push(root)
   const sidecar = suppliedSidecar ?? new ClaudeSidecarRepository({ root })
   const config = {
-    executablePath: '/local/claude',
+    locateExecutable: async () => '/local/claude',
     idleTimeoutMs,
     maxProcesses,
     defaultModel: 'default',
@@ -1304,7 +1304,7 @@ describe('Claude supervisor', () => {
       runtime: { spawn: (spec: { env?: Record<string, string | undefined> }) => { specs.push(spec); throw new Error('captured') } },
       approval: { request: async () => 'allowed-once' },
       userQuestions: { ask: async () => ({ answers: [] }) },
-      config: { executablePath: '/local/claude', idleTimeoutMs: 60_000, maxProcesses: 4, defaultModel: 'default', renderMode: 'plugin' },
+      config: { locateExecutable: async () => '/local/claude', idleTimeoutMs: 60_000, maxProcesses: 4, defaultModel: 'default', renderMode: 'plugin' },
       queryFactory: transport.create,
       sidecar: new ClaudeSidecarRepository({ root: join(tmpdir(), `dsh-claude-env-${randomUUID()}`) }),
       processEnv: async (model: string) => {
@@ -1332,7 +1332,7 @@ describe('Claude supervisor', () => {
       runtime: { spawn: () => { throw new Error('fake query must not spawn') } },
       approval: { request: async () => 'allowed-once' },
       userQuestions: { ask: async () => ({ answers: [] }) },
-      config: { executablePath: '/local/claude', idleTimeoutMs: 60_000, maxProcesses: 4, defaultModel: 'default', renderMode: 'plugin' },
+      config: { locateExecutable: async () => '/local/claude', idleTimeoutMs: 60_000, maxProcesses: 4, defaultModel: 'default', renderMode: 'plugin' },
       queryFactory: transport.create,
       sidecar: new ClaudeSidecarRepository({ root: join(tmpdir(), `dsh-claude-bridge-${randomUUID()}`) }),
       dshTools: sessionId => { seen.push(sessionId); return bridge },
@@ -1641,6 +1641,41 @@ describe('Claude supervisor', () => {
     await runtime.dispose()
   })
 
+  it('says where to sign in when Claude Code asks for its own /login command', async () => {
+    const transport = factory()
+    const owner = fakeAgent()
+    const runtime = supervisor(transport.create)
+    const output = await runtime.runTurn({ agent: owner.agent, prompt: 'hello' })
+    transport.queries[0]!.push(init())
+    transport.queries[0]!.push({ ...result('Not logged in · Please run /login'), is_error: true, terminal_reason: 'api_error' } as SDKMessage)
+    const error = await collect(output).catch((caught: unknown) => caught) as Error
+    expect(error.message).toContain('open a terminal, type /local/claude and press Enter')
+    expect(error.message).not.toContain('/login')
+    await runtime.dispose()
+  })
+
+  it('looks Claude Code up at each process start, so a new install needs no restart', async () => {
+    const transport = factory()
+    const owner = fakeAgent()
+    const runtime = supervisor(transport.create)
+    let installed: string | undefined
+    Object.assign(configs.get(runtime)!, {
+      locateExecutable: async () => {
+        if (installed === undefined) throw new Error('install Claude Code')
+        return installed
+      },
+    })
+    await expect(runtime.runTurn({ agent: owner.agent, prompt: 'hello' })).rejects.toThrow('install Claude Code')
+    expect(transport.queries).toHaveLength(0)
+    installed = '/home/user/.local/bin/claude'
+    const output = await runtime.runTurn({ agent: owner.agent, prompt: 'hello again' })
+    expect(transport.queries[0]!.options).toMatchObject({ pathToClaudeCodeExecutable: installed })
+    transport.queries[0]!.push(init())
+    transport.queries[0]!.push(result('hi'))
+    await collect(output)
+    await runtime.dispose()
+  })
+
   it('surfaces the terminal reason for an is_error failure result', async () => {
     const transport = factory()
     const owner = fakeAgent()
@@ -1669,7 +1704,7 @@ describe('Claude supervisor', () => {
       runtime: { spawn: () => { throw new Error('fake query must not spawn') } },
       approval: { request: async () => 'allowed-once' },
       userQuestions: { ask: async () => ({ answers: [] }) },
-      config: { executablePath: '/local/claude', idleTimeoutMs: 60_000, maxProcesses: 4, defaultModel: 'default', renderMode: 'plugin' },
+      config: { locateExecutable: async () => '/local/claude', idleTimeoutMs: 60_000, maxProcesses: 4, defaultModel: 'default', renderMode: 'plugin' },
       queryFactory: transport.create,
       sidecar: new ClaudeSidecarRepository({ root: join(tmpdir(), `dsh-claude-jobs-${randomUUID()}`) }),
       hostJobs: {
@@ -1718,7 +1753,7 @@ describe('Claude supervisor', () => {
       runtime: { spawn: () => { throw new Error('fake query must not spawn') } },
       approval: { request: async () => 'allowed-once' },
       userQuestions: { ask: async () => ({ answers: [] }) },
-      config: { executablePath: '/local/claude', idleTimeoutMs: 60_000, maxProcesses: 4, defaultModel: 'default', renderMode: 'plugin' },
+      config: { locateExecutable: async () => '/local/claude', idleTimeoutMs: 60_000, maxProcesses: 4, defaultModel: 'default', renderMode: 'plugin' },
       queryFactory: transport.create,
       sidecar: new ClaudeSidecarRepository({ root: join(tmpdir(), `dsh-claude-jobs-${randomUUID()}`) }),
       hostJobs: {
@@ -2892,7 +2927,7 @@ describe('Claude supervisor', () => {
       runtime: { spawn: () => handle },
       approval: { request: async () => 'rejected' },
       userQuestions: { ask: async () => ({ answers: [] }) },
-      config: { executablePath: '/local/claude', idleTimeoutMs: 60_000, maxProcesses: 4, defaultModel: 'default', renderMode: 'plugin' },
+      config: { locateExecutable: async () => '/local/claude', idleTimeoutMs: 60_000, maxProcesses: 4, defaultModel: 'default', renderMode: 'plugin' },
       queryFactory: args => {
         args.options.spawnClaudeCodeProcess?.({ command: '/local/claude', args: [], cwd: '/workspace', env: {}, signal: new AbortController().signal })
         return transport.create(args)

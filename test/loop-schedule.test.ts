@@ -84,7 +84,7 @@ function harness(idleTimeoutMs = 60_000, saves: Array<[string, SavedLoop | undef
     runtime: { spawn: () => { throw new Error('fake query must not spawn') } },
     approval: { request: async (request: unknown) => { approvals.push(request); return 'allowed-once' } },
     userQuestions: { ask: async () => ({ answers: [] }) },
-    config: { executablePath: '/local/claude', idleTimeoutMs, maxProcesses: 4, defaultModel: 'default', renderMode: 'plugin' },
+    config: { locateExecutable: async () => '/local/claude', idleTimeoutMs, maxProcesses: 4, defaultModel: 'default', renderMode: 'plugin' },
     queryFactory: create,
     sidecar: new ClaudeSidecarRepository({ root }),
     resolveAgent: id => (id === 'loop-session' ? agent : undefined),

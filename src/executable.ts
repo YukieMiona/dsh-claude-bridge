@@ -1,12 +1,10 @@
-import { constants } from 'node:fs'
-import { access } from 'node:fs/promises'
-import { homedir } from 'node:os'
-import { isAbsolute, join, win32 } from 'node:path'
+import { isAbsolute, win32 } from 'node:path'
 import type { SubprocessHandle, SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
+import { installedClaudePaths, isWindowsShim, parseClaudeVersion, preferNativeWindowsBinary } from './claude-setup.ts'
 import { redactText } from './events.ts'
+import { CLAUDE_MISSING_HELP, claudePathHelp, helpLine } from './setup-help.ts'
 import { toolPathEnv } from './spawn.ts'
 
-const VERSION_PATTERN = /(?:Claude Code\s+)?v?(\d+\.\d+\.\d+(?:[-+][\w.-]+)?)/i
 const MAX_PROBE_STDOUT = 64 * 1024
 const MAX_PROBE_STDERR = 8 * 1024
 
@@ -15,8 +13,9 @@ export type ExecutableRuntime = Pick<SubprocessRuntime, 'resolveExecutable' | 's
 export class ClaudeExecutableNotFoundError extends Error {
   readonly searched: readonly string[]
 
-  constructor(searched: readonly string[], options?: ErrorOptions) {
-    super(`Claude Code executable not found. Searched: ${searched.join(', ')}`, options)
+  /** @param message - what the person reads: DSH shows it as the turn's error. */
+  constructor(searched: readonly string[], message: string, options?: ErrorOptions) {
+    super(message, options)
     this.name = 'ClaudeExecutableNotFoundError'
     this.searched = [...searched]
   }
@@ -48,56 +47,8 @@ export interface ClaudeDoctorReport {
   handshake: 'not-run' | 'ok' | 'error'
 }
 
-function fallbackCandidates(): string[] {
-  if (process.platform !== 'darwin') return []
-  return [
-    join(homedir(), '.local', 'bin', 'claude'),
-    '/opt/homebrew/bin/claude',
-    '/usr/local/bin/claude',
-  ]
-}
-
 function abortError(error: unknown): boolean {
   return error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError')
-}
-
-/**
- * Prefer the package's own native binary over a Windows npm shim.
- *
- * A PATH lookup on Windows answers `claude.CMD`, and since the fix for
- * CVE-2024-27980 Node refuses to spawn `.cmd` and `.bat` without
- * `shell: true` — every probe and every session then fails with
- * `spawn EINVAL`, reported to the user as an executable and authentication
- * error with nothing pointing at the file extension. Auto-resolution
- * therefore cannot work on Windows at all, and the user has to discover
- * `executablePath` to get anywhere.
- *
- * npm installs the package beside the shim it writes, and
- * `@anthropic-ai/claude-code` ships a native executable (its own manifest
- * declares `"bin": { "claude": "bin/claude.exe" }`), which carries no such
- * restriction. Falling back to the shim keeps a layout that does not match
- * this assumption working exactly as before.
- *
- * @param path - the resolved candidate, possibly a Windows shim.
- * @returns the native executable when one sits beside the shim, else `path`.
- */
-async function preferNativeWindowsBinary(path: string): Promise<string> {
-  if (process.platform !== 'win32') return path
-  if (!/\.(?:cmd|bat)$/iu.test(path)) return path
-  const native = win32.join(
-    win32.dirname(path),
-    'node_modules',
-    '@anthropic-ai',
-    'claude-code',
-    'bin',
-    'claude.exe',
-  )
-  try {
-    await access(native, constants.X_OK)
-    return native
-  } catch {
-    return path
-  }
 }
 
 export async function resolveClaudeExecutable(
@@ -107,25 +58,32 @@ export async function resolveClaudeExecutable(
 ): Promise<ClaudeExecutableResolution> {
   const searched: string[] = []
   const candidates = configuredPath === undefined
-    ? ['claude', ...fallbackCandidates()]
+    ? ['claude', ...installedClaudePaths()]
     : [configuredPath]
   if (configuredPath !== undefined && !isAbsolute(configuredPath) && !win32.isAbsolute(configuredPath)) {
-    throw new Error(`Claude Code executable path must be absolute: ${configuredPath}`)
+    throw new ClaudeExecutableNotFoundError([configuredPath], helpLine(claudePathHelp(configuredPath)))
   }
 
   let lastError: unknown
+  let shim: string | undefined
   for (const candidate of candidates) {
     if (searched.includes(candidate)) continue
     searched.push(candidate)
     try {
-      const resolved = await runtime.resolveExecutable(candidate, toolPathEnv(), signal)
-      return { path: await preferNativeWindowsBinary(resolved), searched }
+      const path = await preferNativeWindowsBinary(await runtime.resolveExecutable(candidate, toolPathEnv(), signal))
+      if (!isWindowsShim(path)) return { path, searched }
+      shim ??= path
     } catch (error) {
       if (abortError(error) || signal?.aborted === true) throw error
       lastError = error
     }
   }
-  throw new ClaudeExecutableNotFoundError(searched, lastError === undefined ? undefined : { cause: lastError })
+  if (shim !== undefined) return { path: shim, searched }
+  throw new ClaudeExecutableNotFoundError(
+    searched,
+    helpLine(configuredPath === undefined ? CLAUDE_MISSING_HELP : claudePathHelp(configuredPath)),
+    lastError === undefined ? undefined : { cause: lastError },
+  )
 }
 
 interface CollectedCommand {
@@ -163,10 +121,6 @@ async function runProbe(
   }))
 }
 
-export function parseClaudeVersion(output: string): string | undefined {
-  return VERSION_PATTERN.exec(output)?.[1]
-}
-
 export async function probeClaudeVersion(
   runtime: ExecutableRuntime,
   executable: string,
@@ -188,9 +142,7 @@ export async function probeClaudeAuthentication(
   signal?: AbortSignal,
 ): Promise<ClaudeDoctorReport['authentication']> {
   const result = await runProbe(runtime, executable, ['auth', 'status', '--json'], cwd, signal)
-  if (result.exitCode !== 0) {
-    return { status: 'unknown', message: 'Claude authentication status command failed' }
-  }
+  // Signed out, the command prints its answer and exits with 1.
   try {
     const value = JSON.parse(result.stdout) as Record<string, unknown>
     const report: ClaudeDoctorReport['authentication'] = {
@@ -201,13 +153,16 @@ export async function probeClaudeAuthentication(
     if (typeof value.subscriptionType === 'string') report.subscription = redactText(value.subscriptionType, 100)
     return report
   } catch {
-    return { status: 'unknown', message: 'Claude authentication status was not valid JSON' }
+    return {
+      status: 'unknown',
+      message: result.exitCode === 0 ? 'Claude authentication status was not valid JSON' : 'Claude authentication status command failed',
+    }
   }
 }
 
 export async function runClaudeDoctor(
   runtime: ExecutableRuntime,
-  options: { configuredPath?: string; cwd: string; signal?: AbortSignal },
+  options: { configuredPath?: string | undefined; cwd: string; signal?: AbortSignal },
 ): Promise<ClaudeDoctorReport> {
   let resolution: ClaudeExecutableResolution
   try {

@@ -715,6 +715,7 @@ export function ClaudeCodeSettings({ t, pluginConfig }: ClaudeCodeSettingsInject
       {settingsGroup('program', configRows(['executablePath'], executableRow))}
       <CleanGroup label={t('diagnostics')} aside={<Button size="sm" variant="outline" disabled={busy} onClick={() => { void refresh() }}>{busy ? t('refreshing') : t('doctor')}</Button>}>
         {statusRows.length === 0 && error === undefined ? <CleanRow title={t('diagnosticsLoading')} /> : statusRows.map(([label, rowValue]) => <CleanValueRow key={label} label={label!} value={rowValue} />)}
+        {report?.executable.status !== 'missing' ? null : <CleanFailure text={configValue?.executablePath ? t('claudePathHelp', { path: configValue.executablePath }) : t('claudeMissingHelp')} />}
         {error === undefined ? null : <CleanFailure text={failureText('error', error)} detail={error.detail} action={{ label: t('retry'), onClick: () => { void refresh() } }} />}
       </CleanGroup>
       <CleanGroup

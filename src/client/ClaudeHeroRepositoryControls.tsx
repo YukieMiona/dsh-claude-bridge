@@ -6,7 +6,7 @@ import type { RepositoryBranchList } from '../repository-setup.ts'
 import type { ClaudeCodeSettingsKey } from './locales.ts'
 import { ensureClaudeHeroPortal, locateClaudePresetSeat, removeClaudeHeroPortals, retainsClaudeHeroPortal, showsOtherPresetSeat } from './hero-dom-bridge.ts'
 import { menuNavigationIndex as branchMenuNavigationIndex } from './menu-navigation.ts'
-import { loadRepositoryBranches, refreshRepositoryBranches, type RepositoryPreparationStage } from './repository-setup-api.ts'
+import { hasNoRepository, loadRepositoryBranches, refreshRepositoryBranches, type RepositoryPreparationStage } from './repository-setup-api.ts'
 import { JiraClientError, loadJiraStatus, searchJiraTickets, type JiraTicket } from './jira-api.ts'
 import * as styles from './styles.ts'
 import { touchesOutsideEditors } from './editor-mutations.ts'
@@ -389,6 +389,7 @@ export function ClaudeHeroRepositoryControls({
   const [portal, setPortal] = useState<HTMLElement>()
   const hasPortal = portal !== undefined
   const [branches, setBranches] = useState<RepositoryBranchList>()
+  const [noRepository, setNoRepository] = useState(false)
   const [selected, setSelected] = useState('')
   const [worktree, setWorktree] = useState(false)
   const [menuOpen, setMenuOpen] = useState(false)
@@ -446,6 +447,7 @@ export function ClaudeHeroRepositoryControls({
 
   useEffect(() => {
     setBranches(undefined)
+    setNoRepository(false)
     setSelected('')
     setWorktree(false)
     setMenuOpen(false)
@@ -474,6 +476,10 @@ export function ClaudeHeroRepositoryControls({
         setSelected(value.current ?? value.branches[0] ?? '')
       }, (reason: unknown) => {
         if (controller.signal.aborted) return
+        if (hasNoRepository(reason)) {
+          setNoRepository(true)
+          return
+        }
         // Keep showing the loading copy while retries remain; a transient host
         // hiccup must not strand the capsule with no way back.
         if (remaining > 0) {
@@ -621,7 +627,7 @@ export function ClaudeHeroRepositoryControls({
     setError(undefined)
     setTicketMenuOpen(false)
   }
-  if (portal === undefined || path === undefined) return null
+  if (portal === undefined || path === undefined || noRepository) return null
   return createPortal((
     <span style={styles.heroRepositoryControls}>
       {branches === undefined ? (

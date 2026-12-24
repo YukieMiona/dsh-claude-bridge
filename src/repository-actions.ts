@@ -319,15 +319,15 @@ export function validPullRequestBody(value: string): boolean {
 
 export class RepositoryActionService {
   readonly #runtime: RepositoryActionRuntime
-  readonly #claudeExecutable: string
+  readonly #locateClaude: () => Promise<string>
   readonly #invalidate: (cwd: string) => void
   #gitExecutable?: Promise<string>
   #ghExecutable?: Promise<string>
   #pending: Promise<unknown> = Promise.resolve()
 
-  constructor(runtime: RepositoryActionRuntime, claudeExecutable: string, invalidate: (cwd: string) => void = () => {}) {
+  constructor(runtime: RepositoryActionRuntime, locateClaude: () => Promise<string>, invalidate: (cwd: string) => void = () => {}) {
     this.#runtime = runtime
-    this.#claudeExecutable = claudeExecutable
+    this.#locateClaude = locateClaude
     this.#invalidate = invalidate
   }
 
@@ -360,7 +360,7 @@ export class RepositoryActionService {
       `Diff:\n${patch.text}`,
     ].join('\n')
     try {
-      const result = await this.#run(this.#claudeExecutable, GENERATE_ARGUMENTS, preview.root, GENERATE_TIMEOUT_MS, MAX_OUTPUT_BYTES, GENERATE_ENV, prompt)
+      const result = await this.#run(await this.#locateClaude(), GENERATE_ARGUMENTS, preview.root, GENERATE_TIMEOUT_MS, MAX_OUTPUT_BYTES, GENERATE_ENV, prompt)
       return result.exitCode === 0 && !result.lossy ? normalizeCommitMessage(result.stdout, fallback) : fallback
     } catch {
       return fallback
@@ -410,7 +410,7 @@ export class RepositoryActionService {
       `Diff:\n${patch.text}`,
     ].join('\n')
     try {
-      const result = await this.#run(this.#claudeExecutable, GENERATE_ARGUMENTS, preview.root, GENERATE_TIMEOUT_MS, MAX_OUTPUT_BYTES, GENERATE_ENV, prompt)
+      const result = await this.#run(await this.#locateClaude(), GENERATE_ARGUMENTS, preview.root, GENERATE_TIMEOUT_MS, MAX_OUTPUT_BYTES, GENERATE_ENV, prompt)
       return (result.exitCode === 0 && !result.lossy ? parsePullRequestText(result.stdout) : undefined) ?? fallback
     } catch {
       return fallback

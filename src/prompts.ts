@@ -262,21 +262,19 @@ function wordBounded(name: string): string {
 /** Runs Claude Code's cheapest model over the draft: names it, or rewrites it. */
 export class PromptAssistService {
   readonly #runtime: Pick<SubprocessRuntime, 'spawn'>
-  readonly #executablePath: () => string
+  readonly #locateExecutable: () => Promise<string>
 
-  constructor(runtime: Pick<SubprocessRuntime, 'spawn'>, executablePath: () => string) {
+  constructor(runtime: Pick<SubprocessRuntime, 'spawn'>, locateExecutable: () => Promise<string>) {
     this.#runtime = runtime
-    this.#executablePath = executablePath
+    this.#locateExecutable = locateExecutable
   }
 
   /** One bounded, tool-less turn; undefined whenever it cannot be had. */
   async #ask(prompt: string, maxOutputBytes: number, signal?: AbortSignal): Promise<string | undefined> {
-    const executablePath = this.#executablePath()
-    if (executablePath.length === 0) return undefined
     const timeout = AbortSignal.timeout(ASSIST_TIMEOUT_MS)
     try {
       const handle = this.#runtime.spawn({
-        argv: [executablePath, ...promptAssistArguments()],
+        argv: [await this.#locateExecutable(), ...promptAssistArguments()],
         // Nowhere in particular: no tool can reach the file system, and a
         // project directory would only pull that project's CLAUDE.md in.
         cwd: homedir(),
