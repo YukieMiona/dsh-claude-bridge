@@ -52,7 +52,7 @@ What differs in the official app, as audited 2026-09-26:
 
 Static + live audit of the linked plugin against the official
 `@deepseek-ai/dsh-desktop` 0.2.0-rc.1 installation
-(`E:\DeepSeek Harness Desktop\resources\app.asar\dsh\`, Host packages
+(`<install folder>\resources\app.asar\dsh\`, Host packages
 0.2.0-rc.1, cordis 4.0.4, Node 24.18.1, hostProtocolVersion 4). The plugin
 baseline remains 0.1.7-rc.2; this section records compatibility evidence, not
 an adopted upgrade.
@@ -129,7 +129,7 @@ the host `.mjs` value imports against the installed Host's export lists.
 ## Previous baseline: Desktop 2.0.10 / Host 0.1.5-rc.2
 
 On the audited Windows installation, the Host packages are unpacked at
-`E:\DSH Desktop\resources\app\node_modules\@deepseek-ai\`.
+`<install folder>\resources\app\node_modules\@deepseek-ai\`.
 Check `resources/app/` first, then `resources/app.asar.unpacked/`; extract
 `resources/app.asar` only when neither contains the Host packages. The paths
 in the historical sections below describe those releases, not a fixed layout.

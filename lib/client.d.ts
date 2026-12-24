@@ -42,7 +42,7 @@ declare const en: {
   readonly missing: "Not found";
   readonly unknown: "Unknown";
   readonly error: "Doctor failed";
-  readonly securityBody: "Claude tool permissions are decided through the DSH approval UI. This version does not claim kernel-level write isolation for ~/.claude or paths outside the workspace.";
+  readonly securityBody: "The permission mode of the session decides when Claude asks you before it uses a tool. After that, Claude can also write to ~/.claude and outside the workspace. The system does not block it.";
   readonly rowPermissionModeNote: "With the DSH native picker the sandbox decides; switch to Plugin to choose.";
   readonly optionPlugin: "Plugin";
   readonly optionDshNative: "DSH native";
