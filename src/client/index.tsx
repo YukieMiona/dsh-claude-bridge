@@ -62,6 +62,7 @@ import { releaseAfterSubmission, retainForHandoff } from './session-handoff.ts'
 import { createOverlayChannel } from './ClaudePromptList.tsx'
 import { ClaudeHistorySearch } from './ClaudeHistorySearch.tsx'
 import { historyRows, listedDirectory, PromptHistory, type DirectoryListState } from './prompt-history.ts'
+import { watchFirstInput } from './warm-start.ts'
 import { installComposerKeys, registerFixedRows, watchEscapeSequence, type FixedInput, type FixedRow, type FixedRowsHost } from './composer-keys.ts'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
@@ -796,6 +797,7 @@ ${error.stack ?? ''}`
       openSearch: sessionId => { search.open(sessionId) },
       searchBound: () => !desktop(),
     }), 'dsh-claude: composer recall and search keys')
+    ctx.effect(() => watchFirstInput({ document, owns }), 'dsh-claude: start Claude when the person begins to write')
     ctx.inject(['shortcuts'], inner => {
       const shortcuts = inner.get('shortcuts') as ShortcutsFace | undefined
       if (shortcuts === undefined) return

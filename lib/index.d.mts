@@ -866,6 +866,12 @@ declare class ClaudeSupervisor {
   proxyResult(agent: Agent, events: AsyncIterable<ClaudeTurnStreamEvent>, toolUseId: string, signal: AbortSignal): Promise<ProxyResult>;
   consumedStep(agent: Agent, events: AsyncIterable<ClaudeTurnStreamEvent>, callIds: readonly string[]): void;
   runTurn(request: ClaudeTurnRequest): Promise<AsyncIterable<ClaudeTurnStreamEvent>>;
+  /** Start Claude for a session whose next message is being written, so that
+   *  the start runs while the person types. It takes a free slot only, leaves
+   *  a kept Claude to the adoption pass, and gives way to a waiting turn. The
+   *  gate is held until the process exists, not until it is ready.
+   *  @returns whether a process was started. */
+  warm(agent: Agent, model: string, thinkingMode?: ClaudeThinkingMode): Promise<boolean>;
   limitsChanged(): void;
   disposeSession(sessionId: string, reason?: string): Promise<void>;
   dispose(): Promise<void>;

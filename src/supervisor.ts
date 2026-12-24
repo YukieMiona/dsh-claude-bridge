@@ -2239,9 +2239,7 @@ export class ClaudeSupervisor {
       // A taken-over keeper waits for its first turn to read its output:
       // let the pump go on, and let the idle reaper end it later (S11).
       idle.releasePump?.()
-      void idle.sdkInitialization.then(() => {
-        if (idle.active === undefined && idle.state === 'idle' && this.#entries.get(sessionId) === idle) this.#armIdleTimer(idle)
-      }, () => undefined)
+      this.#armIdleTimerOnceReady(idle)
       return this.#closedTurn(sessionId, ALREADY_SENT_TO_CLAUDE)
     }
     if (fresh.length === 0 && !drawOnly && !(endsProcess && pendingOnly.length > 0)) return closeAsSent()
@@ -2546,6 +2544,39 @@ export class ClaudeSupervisor {
     model: string,
     operation: (query: Query, entry: SupervisorEntry) => Promise<T>,
   ): Promise<T> {
+    return this.#admitMetadata(agent, async signal => {
+      const entry = await this.#metadataEntry(agent, model, signal)
+      try {
+        // Use the SDK's initialize control request. system/init is emitted only
+        // after the first real stdin message and is reserved for session binding.
+        await withAbort(entry.sdkInitialization, signal)
+        return await withAbort(this.#control(entry, operation(entry.query, entry), 'Claude metadata request'), signal)
+      } finally {
+        entry.lastUsedAt = Date.now()
+        if (entry.active === undefined && entry.state === 'idle') this.#armIdleTimer(entry)
+      }
+    })
+  }
+
+  /** Start Claude for a session whose next message is being written, so that
+   *  the start runs while the person types. It takes a free slot only, leaves
+   *  a kept Claude to the adoption pass, and gives way to a waiting turn. The
+   *  gate is held until the process exists, not until it is ready.
+   *  @returns whether a process was started. */
+  warm(agent: Agent, model: string, thinkingMode?: ClaudeThinkingMode): Promise<boolean> {
+    return this.#admitMetadata(agent, async signal => {
+      if (
+        this.#hasLiveEntry(agent)
+        || this.#entries.size >= this.#config.maxProcesses
+        || this.#keptFor(agent.id as string) !== undefined
+      ) return false
+      this.#armIdleTimerOnceReady(await this.#metadataEntry(agent, model, signal, thinkingMode))
+      return true
+    })
+  }
+
+  /** Run `work` on the admission gate as something a turn goes before. */
+  #admitMetadata<T>(agent: Agent, work: (signal: AbortSignal) => Promise<T>): Promise<T> {
     if (this.#turnAdmissions.some(admission => admission.waitedForCapacity)) {
       return Promise.reject(new ClaudeProcessLimitError(this.#config.maxProcesses))
     }
@@ -2566,19 +2597,7 @@ export class ClaudeSupervisor {
       if (this.#turnAdmissions.some(admission => admission.waitedForCapacity)) {
         throw new ClaudeProcessLimitError(this.#config.maxProcesses)
       }
-      const entry = await this.#metadataEntry(agent, model, admission.cancellation.signal)
-      try {
-        // Use the SDK's initialize control request. system/init is emitted only
-        // after the first real stdin message and is reserved for session binding.
-        await withAbort(entry.sdkInitialization, admission.cancellation.signal)
-        return await withAbort(
-          this.#control(entry, operation(entry.query, entry), 'Claude metadata request'),
-          admission.cancellation.signal,
-        )
-      } finally {
-        entry.lastUsedAt = Date.now()
-        if (entry.active === undefined && entry.state === 'idle') this.#armIdleTimer(entry)
-      }
+      return work(admission.cancellation.signal)
     }).finally(() => { this.#finishMetadataAdmission(admission) })
     this.#admissionGate = admitted.then(() => undefined, () => undefined)
     return withAbort(admitted, admission.cancellation.signal).catch((error: unknown) => {
@@ -2590,6 +2609,7 @@ export class ClaudeSupervisor {
     agent: Agent,
     model: string,
     cancellationSignal: AbortSignal,
+    thinkingMode?: ClaudeThinkingMode,
   ): Promise<SupervisorEntry> {
     if (cancellationSignal.aborted) throw abortFailure()
     const sessionId = agent.id as string
@@ -2613,7 +2633,7 @@ export class ClaudeSupervisor {
     if (entry === undefined) {
       await this.#makeRoom()
       if (cancellationSignal.aborted) throw abortFailure()
-      entry = await this.#createEntry(agent, model, undefined, undefined, cancellationSignal)
+      entry = await this.#createEntry(agent, model, thinkingMode, undefined, cancellationSignal)
       if (cancellationSignal.aborted) {
         await this.#disposeEntry(entry, 'metadata request cancelled')
         throw abortFailure()
@@ -4845,6 +4865,16 @@ export class ClaudeSupervisor {
     }
     this.#entries.delete(entry.sessionId)
     await this.#disposeEntry(entry, 'process stream ended')
+  }
+
+  /** For a process that no turn runs on yet. Until it is ready it cannot be
+   *  ended for another session, whose turn then waits for this. */
+  #armIdleTimerOnceReady(entry: SupervisorEntry): void {
+    void entry.sdkInitialization.then(() => {
+      if (entry.active !== undefined || entry.state !== 'idle' || this.#entries.get(entry.sessionId) !== entry) return
+      this.#armIdleTimer(entry)
+      this.#notifyCapacityChange()
+    }, () => undefined)
   }
 
   #armIdleTimer(entry: SupervisorEntry): void {

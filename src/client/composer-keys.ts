@@ -10,7 +10,7 @@ import { caretEdge, doublePress, extendWalk, IDLE_WALK, recallStep, type PromptH
 
 /** The Host's modal and popup selector (dsh-client-ui-primitives useModalLayer). */
 const OVERLAY = '[role="dialog"][aria-modal="true"], [data-menu-popup], [role="menu"]'
-const COMPOSER = '[data-composer-input]'
+export const COMPOSER = '[data-composer-input]'
 
 /** The fixed-input shape of the Host shortcuts service, read structurally. */
 export type FixedInput = {

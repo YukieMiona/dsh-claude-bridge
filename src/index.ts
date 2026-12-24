@@ -23,7 +23,7 @@ import { resolveClaudeExecutable } from './executable.ts'
 import { probeNativeToolRows, type NativeRowsSupport } from './native-tool-rows.ts'
 import { CLAUDE_FOREGROUND_BASH_BACKGROUND_MS, ClaudeMetadataDeferredError, ClaudeProcessLimitError, ClaudeSupervisor, ClaudeTurnBusyError, pluginRecordWriter, type ClaudeSteeringOutcome, type ClaudeSteeringService } from './supervisor.ts'
 import { mountClaudeSteering, mountLateStepInputs } from './steering.ts'
-import { createClaudeCodeAdapter } from './adapter.ts'
+import { createClaudeCodeAdapter, thinkingModeFor } from './adapter.ts'
 import { nativeStepsEnabled, registerProxyTools } from './native-steps.ts'
 import { claudeBridgeDiagnostics, registerClaudeDoctorRoutes, type ClaudeBridgeDiagnostic } from './doctor-routes.ts'
 import { registerClaudeProjectionRoute } from './projection-routes.ts'
@@ -60,6 +60,7 @@ import { linkedRepositoryShown, touchedFilePaths, touchedPullRequests, touchedRe
 import { SessionRootLedger } from './session-root-ledger.ts'
 import { ReviewCommentStore } from './review-comments.ts'
 import { registerClaudeUpdateRoutes } from './update-routes.ts'
+import { registerClaudeWarmRoute } from './warm-start-routes.ts'
 import { canonicalClaudeSelection, claudeModelRow, claudeModelsOf, claudeModelValue, ensureClaudeModels, latestClaudeModels, onClaudeLineup, probeClaudeModels, recordGatewayModels } from './model-catalog.ts'
 import { withElectronNodeRunner } from './windows-job-runner.ts'
 import { detectWindowsSystemProxy, withSystemProxy, type ProxyEnv } from './system-proxy.ts'
@@ -947,6 +948,15 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         return agent === undefined ? undefined : pluginRecordWriter(agent.session)
       },
       summarize: async context => summarizeAway(await locateClaude(), { context, route: awaySummaryRoute() }),
+    })
+    registerClaudeWarmRoute(webCtx, sessionId => {
+      const agent = claudeAgent(sessionId)
+      if (agent === undefined) return undefined
+      // What the next turn will run with: a process on another model or on
+      // `ultracode` cannot be switched, and the turn would replace it.
+      const next = agent.model?.current()
+      if (next === undefined || !isClaudeProvider(next.provider)) return Promise.resolve(false)
+      return supervisor.warm(agent, next.model, thinkingModeFor(next.reasoningEffort))
     })
     registerPlanUsageRoute(webCtx, async fetchedAt => {
       const quotas = await readGatewayQuotas(fetchedAt)
