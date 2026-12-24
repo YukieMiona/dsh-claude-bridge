@@ -1153,6 +1153,54 @@ describe('inputs Claude receives through the adapter after a restart', { timeout
     expect(sent[0]).not.toMatch(/deploy X|and also Z/)
   })
 
+  /** The second Host opened its auto-resume turn, whose request does not reach
+   *  the supervisor before the wait for it ends (the Host compacts first). */
+  async function secondHostWithoutRequest(root: string) {
+    const kept = await keptDeployX(root, false)
+    kept.log.events.push({ type: 'turn/start', data: { turn: 2 }, seq: kept.log.events.length, time: Date.now() })
+    const second = harness(root, false, { status: 'running', events: kept.log.events, scheduledTurnAdoptionTimeoutMs: 500 })
+    await second.supervisor.adoptKeepers(async () => second.agent, join(root, 'keepers'))
+    await until(() => second.warnings.some(warning => warning.includes('no DSH turn opened')), 5_000)
+    return { ...kept, second }
+  }
+
+  it('a second restart before the auto-resume turn asked for its work; the third Host draws the kept turn and sends nothing', async () => {
+    const root = fixtureRoot()
+    const { promptUuid, log, Q, A, DEPLOY, second } = await secondHostWithoutRequest(root)
+    await second.supervisor.dispose()
+    // The Host ends that turn as disposed, so it resumes the session again.
+    log.events.push({ type: 'turn/end', data: { turn: 2, reason: { kind: 'aborted', reason: { kind: 'disposed' } } }, seq: log.events.length, time: Date.now() })
+    log.events.push({ type: 'turn/start', data: { turn: 3 }, seq: log.events.length, time: Date.now() })
+    const AUTO = log.say('resume-2', AUTO_TEXT, 'session-auto-resume')
+
+    const third = harness(root, false, { status: 'running', events: log.events })
+    await third.supervisor.adoptKeepers(async () => third.agent, join(root, 'keepers'))
+    const turn = collect(adapterFor(third).stream(request([Q, A, DEPLOY, AUTO])))
+    third.queries[0]!.push(init)
+    await sleep(300)
+    const sent = everythingSent(third)
+    third.queries[0]!.push(result('done after the second restart', promptUuid))
+    if (third.queries[0]!.sent[0] !== undefined) third.queries[0].push(result('nothing left to do', third.queries[0]!.sent[0].uuid!))
+    const output = JSON.stringify(await turn.catch(() => []))
+    expect(third.queries).toHaveLength(1)
+    expect(sent).toEqual([])
+    expect(output).toContain('done after the second restart')
+  })
+
+  it('a kept turn that no DSH turn drew ends inside the next turn; a later restart finds an idle Claude', async () => {
+    const root = fixtureRoot()
+    const { promptUuid, log, Q, A, DEPLOY, second } = await secondHostWithoutRequest(root)
+    const NEW = log.say('n-1', 'and also Y')
+    const turn = collect(adapterFor(second).stream(request([Q, A, DEPLOY, NEW])))
+    await until(() => second.queries[0]!.sent.length === 1)
+    second.queries[0]!.push(init)
+    second.queries[0]!.push(result('X done', promptUuid))
+    second.queries[0]!.push(result('Y done', second.queries[0]!.sent[0]!.uuid!))
+    expect(JSON.stringify(await turn)).toContain('Y done')
+    await second.supervisor.dispose()
+    expect(detachedKeepers(join(root, 'keepers'))[0]!.record.midTurn).toBe(false)
+  })
+
   it('L6: the Host starts its auto-resume turn before the adoption pass; no follow-up is queued, no turn closes empty, and the label never reaches Claude', async () => {
     // 2026-12-13 10:45Z: the auto-resume turn opened 2 s before the adoption
     // pass asked for its reattached turn. The installed plugin then opened a

@@ -3282,7 +3282,9 @@ export class ClaudeSupervisor {
       // Another prompt still runs after this result. The CLI's count misses
       // one that is still in its submit hooks; pendingIds has it.
       const promptsLeft = (message.queuedTurnCount ?? 0) > 0 || entry.pendingIds.size > 0
-      if (active === undefined && entry.orphanScheduledTurn === true && !(answeredSent && promptsLeft)) {
+      // The CLI runs one turn at a time, so a result inside a later DSH turn
+      // ends the undrawn turn too.
+      if (entry.orphanScheduledTurn === true && !(answeredSent && promptsLeft)) {
         entry.orphanScheduledTurn = false
         if (active === undefined && entry.state === 'idle') this.#armIdleTimer(entry)
       }
@@ -4930,14 +4932,15 @@ export class ClaudeSupervisor {
           sessionId: entry.sessionId,
           model: entry.model,
           ...(entry.thinkingMode === undefined ? {} : { thinkingMode: entry.thinkingMode }),
-          // A turn runs, or one waits to attach.
+          // A turn runs, one waits to attach, or one runs that no DSH turn
+          // drew: the next Host draws it and sends no auto-resume into it.
           // Prompts still listed in sentPrompts are not enough: steered ones
           // whose answer folded into their turn stay there, and an idle
           // Claude then came back as "DSH restarted while Claude Code was
           // working", with a turn that waited for an answer that never came
           // (2026-12-10). They still go in the record, to recognise a late
           // answer.
-          midTurn: entry.active !== undefined || entry.adoption !== undefined,
+          midTurn: entry.active !== undefined || entry.adoption !== undefined || entry.orphanScheduledTurn === true,
           promptUuids,
           // What this Claude holds, bound to its Claude session, so the next
           // Host sends none of it again into this Claude (2026-12-13).
