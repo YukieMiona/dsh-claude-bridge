@@ -115,6 +115,25 @@ For the ntfy app, use `https://ntfy.sh/<topic>?tpl=1&t={{.title}}&m={{.message}}
 
 A notice holds one fixed line, the tool name for a permission, and the address of your DSH page. It holds the session title only if you turn on **Include the session title**. DSH can use your first message as the title. An answer during the wait drops the notice of a permission or a question. A new message drops the notice of a finished turn. A restart of DSH also drops it.
 
+## Region check
+
+Anthropic supports [only some regions](https://www.anthropic.com/legal/supported-regions). If your proxy or VPN drops, Claude Code sends its requests from where your computer is. The region check stops that. It is off by default.
+
+To turn it on, open **Settings**, then **Claude Link**, and turn on **Region check**. It works at once.
+
+- Claude starts, and takes a message, only after the check finds a supported region.
+- While Claude runs, the check runs again each minute. An unsupported region stops Claude, also in the middle of a turn.
+
+The check asks `www.cloudflare.com` which region your requests leave from, through the proxy that Claude Code uses. It never asks Anthropic. A proxy with rules must send `www.cloudflare.com` the same way as `api.anthropic.com`, or the answer is wrong.
+
+Limits:
+
+- It looks at the network only. It cannot tell where you are or who employs you.
+- Up to 60 seconds pass between two checks. After a check without an answer, the next one comes after 10 seconds.
+- If `ANTHROPIC_BASE_URL` names a gateway, the check does not know which way the gateway goes out.
+- It does not cover Claude Code that runs outside this plugin. While DSH restarts, a running Claude is not checked.
+- It cannot ask through a SOCKS proxy, so Claude does not start.
+
 ## More
 
 - [All features](docs/features.md)

@@ -541,6 +541,16 @@ export class KeeperClaudeProcess extends EventEmitter implements ClaudeProcess {
     }
   }
 
+  /** Leave the proxy Claude started with, null for none, for a later Host. */
+  rememberProxy(proxy: string | null): void {
+    void this.#connection.then(connection => { connection.rememberProxy(proxy) }, () => {})
+  }
+
+  /** What an earlier Host left with {@link rememberProxy}, or undefined. */
+  startProxy(): Promise<string | null | undefined> {
+    return this.#connection.then(connection => connection.hello.proxy, () => undefined)
+  }
+
   /** Called by the supervisor after it handled one SDK message. */
   consumed(): void {
     this.#settle(true)
@@ -606,10 +616,10 @@ export class KeeperClaudeProcess extends EventEmitter implements ClaudeProcess {
     return this.#detached
   }
 
-  kill(_signal: NodeJS.Signals): boolean {
+  kill(signal: NodeJS.Signals): boolean {
     if (this.#exited || this.#detached) return false
     this.#killed = true
-    void this.#connection.then(connection => { connection.kill() }, () => {})
+    void this.#connection.then(connection => { connection.kill(signal === 'SIGKILL') }, () => {})
     return true
   }
 

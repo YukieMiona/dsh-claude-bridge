@@ -17,6 +17,9 @@ export interface KeeperHello {
   /** Lines the keeper sends again on this attach. */
   readonly buffered: number
   readonly dropped: number
+  /** The proxy Claude started with, null for none ({@link KeeperConnection.rememberProxy}).
+   *  Undefined from a keeper that was told none. It can hold a password. */
+  readonly proxy?: string | null
 }
 
 export interface KeeperConnection {
@@ -25,8 +28,10 @@ export interface KeeperConnection {
   write(line: string, onForwarded?: (elapsedMs: number) => void): boolean
   /** Every stdout line up to `n` is used; the keeper may drop them. */
   ack(n: number): void
-  /** End Claude (SIGTERM, then SIGKILL after 5 s). */
-  kill(): void
+  /** End Claude (SIGTERM, then SIGKILL after 5 s), or with SIGKILL at once. */
+  kill(atOnce?: boolean): void
+  /** Have the keeper tell each later client which proxy Claude started with. */
+  rememberProxy(proxy: string | null): void
   /** Detach; Claude keeps running. */
   close(): void
   onOut(listener: (line: string, n: number) => void): void
@@ -98,6 +103,7 @@ export function attachKeeper(sockPath: string, timeoutMs: number, dir?: string):
           claudePid: typeof message.claudePid === 'number' ? message.claudePid : undefined,
           buffered: Number(message.buffered ?? 0),
           dropped: Number(message.dropped ?? 0),
+          ...(typeof message.proxy === 'string' || message.proxy === null ? { proxy: message.proxy } : {}),
         })
         resolve(connection)
       })
@@ -176,8 +182,12 @@ class KeeperBound implements KeeperConnection {
     if (!this.#sock.destroyed) this.#sock.write(`${JSON.stringify({ t: 'ack', n })}\n`)
   }
 
-  kill(): void {
-    if (!this.#sock.destroyed) this.#sock.write(`${JSON.stringify({ t: 'kill' })}\n`)
+  kill(atOnce = false): void {
+    if (!this.#sock.destroyed) this.#sock.write(`${JSON.stringify({ t: 'kill', ...(atOnce ? { atOnce } : {}) })}\n`)
+  }
+
+  rememberProxy(proxy: string | null): void {
+    if (!this.#sock.destroyed) this.#sock.write(`${JSON.stringify({ t: 'proxy', proxy })}\n`)
   }
 
   close(): void {

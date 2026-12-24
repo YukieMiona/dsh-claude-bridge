@@ -176,6 +176,7 @@ declare const en: {
   readonly linkedRepositoriesExpanded: "Open by default";
   readonly worktreeBranchPrefix: "Worktree branch prefix";
   readonly maxProcessesSetting: "Claude process limit";
+  readonly regionGuardSetting: "Region check";
   readonly idleTimeoutSetting: "Idle timeout (minutes)";
   readonly settingHint: "Show details";
   readonly pluginUpdate: "Plugin updates";

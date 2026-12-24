@@ -52,6 +52,11 @@ export function awaySummaryRoute(file = pluginSettingsFile()): RecapRouteChoice 
   return readSettings(file).awaySummaryRoute === 'opencode-go' ? 'opencode-go' : 'claude'
 }
 
+/** Whether Claude starts only from a supported region (default off, region-gate.ts). */
+export function regionGuardOn(file = pluginSettingsFile()): boolean {
+  return readSettings(file).regionGuard === 'on'
+}
+
 /** How much of Claude's task list goes into the Timeline tree. */
 export function timelineProgressMode(file = pluginSettingsFile()): TimelineProgressMode {
   const value = readSettings(file).timelineProgress

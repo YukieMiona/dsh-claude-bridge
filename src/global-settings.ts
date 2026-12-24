@@ -449,6 +449,26 @@ const AWAY_SUMMARY: SelectSettingDescriptor = {
   },
 }
 
+/** Start Claude only from a region that Anthropic supports (region-gate.ts).
+ *  Off by default, because the check asks a third party; only 'on' is stored. */
+const REGION_GUARD: SelectSettingDescriptor = {
+  key: 'regionGuard',
+  kind: 'select',
+  document: 'plugin',
+  effect: 'immediate',
+  async options() {
+    return ON_OFF.map(value => ({ value, label: value, source: 'built-in' as const }))
+  },
+  read(document) {
+    return document.regionGuard === 'on' ? 'on' : 'off'
+  },
+  apply(document, value) {
+    if (value !== 'on' && value !== 'off') throw new Error('Invalid value for global setting regionGuard')
+    if (value === 'off') delete document.regionGuard
+    else document.regionGuard = 'on'
+  },
+}
+
 /** The model route that writes the recap (away-summary.ts). Read for each recap;
  *  the default is not stored. */
 const AWAY_SUMMARY_ROUTE: SelectSettingDescriptor = {
@@ -709,7 +729,7 @@ const MODEL_PICKER: ListSettingDescriptor = {
   },
 }
 
-const DESCRIPTORS: readonly SettingDescriptor[] = [OUTPUT_STYLE, EFFORT_LEVEL, MODEL_PICKER, FALLBACK_MODEL, AUTO_COMPACT, PERMISSION_SELECTOR, PERMISSION_MODE, RENDERER, PROSE, LINKED_REPOSITORIES, TURN_DURATION, WORKING_DOCK, AWAY_SUMMARY, AWAY_SUMMARY_ROUTE, DSH_TOOL_CARDS, TIMELINE_PROGRESS, WORKTREE_BRANCH_PREFIX, MAX_PROCESSES, IDLE_TIMEOUT_MINUTES, QUOTA_ALERT, QUOTA_ALERT_SHORT, QUOTA_ALERT_LONG]
+const DESCRIPTORS: readonly SettingDescriptor[] = [OUTPUT_STYLE, EFFORT_LEVEL, MODEL_PICKER, FALLBACK_MODEL, AUTO_COMPACT, PERMISSION_SELECTOR, PERMISSION_MODE, RENDERER, PROSE, LINKED_REPOSITORIES, TURN_DURATION, WORKING_DOCK, AWAY_SUMMARY, AWAY_SUMMARY_ROUTE, DSH_TOOL_CARDS, TIMELINE_PROGRESS, WORKTREE_BRANCH_PREFIX, MAX_PROCESSES, IDLE_TIMEOUT_MINUTES, REGION_GUARD, QUOTA_ALERT, QUOTA_ALERT_SHORT, QUOTA_ALERT_LONG]
 const DESCRIPTOR_BY_KEY = new Map(DESCRIPTORS.map(descriptor => [descriptor.key, descriptor]))
 let pendingWrite: Promise<unknown> = Promise.resolve()
 

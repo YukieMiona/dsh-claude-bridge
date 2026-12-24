@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -13,9 +13,11 @@ import { CLAUDE_CODE_PRESET_ID } from '../src/constants.ts'
 import type { ReviewComment } from '../src/review-comments.ts'
 import { ALREADY_SENT_TO_CLAUDE, REATTACHED_TURN_LABEL } from '../src/turn-labels.ts'
 import { readKeeperInfo } from '../src/keeper-client.ts'
+import { ClaudeRegionBlockedError, RegionGate } from '../src/region-gate.ts'
 import { detachedKeepers, KeeperClaudeProcess } from '../src/keeper-spawn.ts'
 import { ClaudeSidecarRepository } from '../src/sidecar.ts'
 import { HostProcess, pageMessage, textOf } from './fixtures/host-queue.ts'
+import { closeTraceServers, proxyServer, traceServer } from './region-trace.ts'
 import { ClaudeSupervisor, MAX_STEERED_PROMPTS_PER_TURN, type ClaudeQueryFactory, type ClaudeTurnStreamEvent } from '../src/supervisor.ts'
 
 const KEEPER = join(import.meta.dirname, '..', 'src', 'keeper.ts')
@@ -86,6 +88,7 @@ interface HarnessOptions {
   readonly idleTimeoutMs?: number
   /** The wait for a reattached turn's DSH turn (120 s in production). */
   readonly scheduledTurnAdoptionTimeoutMs?: number
+  readonly regionGate?: RegionGate
 }
 
 function harness(root: string, hostStopping = false, harnessOptions: HarnessOptions = {}) {
@@ -117,10 +120,17 @@ function harness(root: string, hostStopping = false, harnessOptions: HarnessOpti
   const warnings: string[] = []
   const supervisor = new ClaudeSupervisor({
     runtime: { spawn: () => { throw new Error('the keeper path must not use the Host runtime') } },
+    ...(harnessOptions.regionGate === undefined ? {} : { regionGate: harnessOptions.regionGate }),
     approval: { request: async () => 'allowed-once' },
     userQuestions: { ask: async () => ({ answers: [] }) },
     config: {
-      locateExecutable: async () => process.execPath, idleTimeoutMs: harnessOptions.idleTimeoutMs ?? 60_000, maxProcesses: 4, defaultModel: 'default', renderMode: 'plugin',
+      // As the plugin wires it (index.ts): the gate, then the lookup.
+      locateExecutable: async () => {
+        await harnessOptions.regionGate?.ensure()
+        return process.execPath
+      },
+      findExecutable: async () => process.execPath,
+      idleTimeoutMs: harnessOptions.idleTimeoutMs ?? 60_000, maxProcesses: 4, defaultModel: 'default', renderMode: 'plugin',
       keeper: () => ({ root: join(root, 'keepers'), entry: KEEPER, scope: false }),
       ...(harnessOptions.scheduledTurnAdoptionTimeoutMs === undefined ? {} : { scheduledTurnAdoptionTimeoutMs: harnessOptions.scheduledTurnAdoptionTimeoutMs }),
     },
@@ -292,6 +302,87 @@ describe('Claude across a Host restart', { timeout: 20_000 }, () => {
     expect(JSON.stringify(second.queries[0]!.sent.map(item => item.message.content))).toContain('beta please')
     expect(second.queries[0]!.sent).toHaveLength(1)
     expect(secondHost.waiting).toEqual([])
+  })
+
+  it('attaches to a kept Claude and draws its turn while the region is unknown', async () => {
+    const root = fixtureRoot()
+    const first = harness(root)
+    const turn = first.supervisor.runTurn({ agent: first.agent, prompt: 'work on it', model: 'default' })
+    await until(() => first.queries.length === 1)
+    first.queries[0]!.push(init)
+    await until(() => first.queries[0]!.sent.length === 1)
+    const promptUuid = first.queries[0]!.sent[0]!.uuid!
+    await until(() => readKeeperInfo(first.queries[0]!.process.dir) !== undefined)
+    await first.supervisor.dispose()
+    await drain(await turn).catch(() => undefined)
+
+    // A SOCKS proxy cannot be asked through: every check answers "unknown".
+    const regionGate = new RegionGate({ enabled: () => true, proxy: () => 'socks5://127.0.0.1:9', retryMs: 5 })
+    const second = harness(root, false, { regionGate })
+    await second.supervisor.adoptKeepers(async () => second.agent, join(root, 'keepers'))
+    await until(() => second.followups.length === 1)
+    const shown = second.supervisor.runTurn({ agent: second.agent, prompt: second.followups[0]!.text, messageId: second.followups[0]!.id, model: 'default' })
+    const events = drain(await shown)
+    second.queries[0]!.push(init)
+    second.queries[0]!.push(result('done after the restart', promptUuid))
+    expect((await events).at(-1)).toMatchObject({ type: 'complete', text: 'done after the restart' })
+    // A new prompt is a new request, and that one is refused.
+    await expect(second.supervisor.runTurn({ agent: second.agent, prompt: 'and now this', model: 'default' })).rejects.toThrow('region')
+  })
+
+  it('keeps the proxy a kept Claude started with: checks it after the restart, and takes the next turn on a new process', async () => {
+    const trace = await traceServer({ ipv6: false })
+    const proxies = [await proxyServer(trace.port, 'user:proxy-password'), await proxyServer(trace.port)]
+    const gate = (proxy: string) => new RegionGate({ enabled: () => true, proxy: () => proxy, endpoint: trace.endpoint, retryMs: 5, recheckMs: 60_000 })
+    const root = fixtureRoot()
+    try {
+      const first = harness(root, false, { regionGate: gate(`http://user:proxy-password@${proxies[0]!.address}`) })
+      const read = drain(await first.supervisor.runTurn({ agent: first.agent, prompt: 'work on it', model: 'default' }))
+      await until(() => first.queries[0]!.sent.length === 1)
+      first.queries[0]!.push(init)
+      first.queries[0]!.push(result('done', first.queries[0]!.sent[0]!.uuid!))
+      await read
+      const { process: kept } = first.queries[0]!
+      await until(() => readKeeperInfo(kept.dir) !== undefined)
+      await first.supervisor.dispose()
+      const asked = proxies[0]!.targets.length
+      const files = readdirSync(kept.dir).filter(name => name !== 'keeper.sock')
+      expect(files).toContain('adopt.json')
+      expect(files.filter(name => readFileSync(join(kept.dir, name), 'utf8').includes('proxy-password'))).toEqual([])
+
+      const second = harness(root, false, { regionGate: gate(proxies[1]!.address) })
+      await second.supervisor.adoptKeepers(async () => second.agent, join(root, 'keepers'))
+      expect(second.queries[0]!.process.dir).toBe(kept.dir)
+      await until(() => proxies[0]!.targets.length === asked + 1)
+
+      const next = drain(await second.supervisor.runTurn({ agent: second.agent, prompt: 'and now this', model: 'default' }))
+      await until(() => second.queries[1]?.sent.length === 1)
+      expect(second.queries[0]!.sent).toEqual([])
+      expect(second.queries[1]!.process.dir).not.toBe(kept.dir)
+      second.queries[1]!.push(init)
+      second.queries[1]!.push(result('done too', second.queries[1]!.sent[0]!.uuid!))
+      await next
+    } finally {
+      await closeTraceServers()
+    }
+  })
+
+  it('ends Claude with no time for a last report when the region is not supported', async () => {
+    const trace = await traceServer({ ipv6: false })
+    const regionGate = new RegionGate({ enabled: () => true, proxy: () => undefined, endpoint: trace.endpoint, recheckMs: 20 })
+    const { supervisor, agent, queries } = harness(fixtureRoot(), false, { regionGate })
+    try {
+      const read = drain(await supervisor.runTurn({ agent, prompt: 'work on it', model: 'default' })).then(() => undefined, (error: unknown) => error)
+      await until(() => queries.length === 1)
+      queries[0]!.push(init)
+      await until(() => readKeeperInfo(queries[0]!.process.dir) !== undefined)
+      trace.answer = () => 'CN'
+      expect(await read).toBeInstanceOf(ClaudeRegionBlockedError)
+      await until(() => queries[0]!.process.signalCode !== null || queries[0]!.process.exitCode !== null)
+      expect(queries[0]!.process.signalCode).toBe('SIGKILL')
+    } finally {
+      await closeTraceServers()
+    }
   })
 
   it('lets the reattached turn take steered messages, whatever the earlier turn owned', async () => {

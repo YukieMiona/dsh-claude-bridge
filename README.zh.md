@@ -115,6 +115,25 @@ Claude 完成一轮或在等你时，Claude Link 可以给手机发通知。不�
 
 通知里有一句固定的话、要批准的工具名和你的 DSH 页面地址。打开「带会话标题」后才有会话标题。DSH 会把你的第一条消息当作标题。等待期间回答了，提问和批准的通知就取消。发了新消息，这一轮结束的通知就取消。重启 DSH 也会取消。
 
+## 地区检查
+
+Anthropic 只支持[部分地区](https://www.anthropic.com/legal/supported-regions)。代理或 VPN 断开后，Claude Code 会从电脑所在的地区发出请求。地区检查用来阻止这种情况。它默认关闭。
+
+要打开它，进入「设置」里的「Claude Link」，打开「地区检查」。打开后立即生效。
+
+- 确认地区受支持后，Claude 才启动，才接收消息。
+- Claude 运行时，每分钟再查一次。查到不支持的地区就停止 Claude，一轮进行到一半也会停。
+
+检查请求发给 `www.cloudflare.com`，走 Claude Code 使用的代理，问请求从哪个地区发出。它从不询问 Anthropic。按规则分流的代理必须让 `www.cloudflare.com` 和 `api.anthropic.com` 走同一条线路，否则结果是错的。
+
+限制：
+
+- 它只看网络。它判断不了你人在哪里，或者受雇于谁。
+- 两次检查之间最长隔 60 秒。如果一次检查没有得到答案，10 秒后再查。
+- 如果用 `ANTHROPIC_BASE_URL` 设置了网关，它不知道网关走哪条线路。
+- 本插件以外运行的 Claude Code 不在检查范围内。DSH 重启期间，仍在运行的 Claude 没有检查。
+- 它无法通过 SOCKS 代理查询，所以 Claude 不会启动。
+
 ## 更多
 
 - [全部功能](docs/features.md)（英文）

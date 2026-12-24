@@ -48,6 +48,7 @@ import { WorkflowTranscripts } from './workflow-transcripts.ts'
 import { createAutoModeEscalation, createPermissionBridge } from './permission.ts'
 import { PlanFeedbackGate } from './plan-feedback.ts'
 import { createUserQuestionBridge } from './user-question.ts'
+import type { ClaudeRegionBlockedError, RegionGate, RegionWatch } from './region-gate.ts'
 import { ClaudeSidecarRepository } from './sidecar.ts'
 import { claudePermissionMode, type ClaudePermissionMode, type ClaudePermissionSelector } from './permission-mode.ts'
 import { normalizeSdkMessage, type NormalizedSdkMessage } from './sdk-messages.ts'
@@ -152,6 +153,9 @@ export interface ClaudeSupervisorConfig {
    *  changed path needs no Host restart. Rejects with the text that tells the
    *  user what to do. */
   locateExecutable: () => Promise<string>
+  /** The same lookup without the region check, for a Claude that already runs
+   *  in a keeper: attaching to it starts nothing. */
+  findExecutable?: () => Promise<string>
   idleTimeoutMs: number
   maxProcesses: number
   defaultModel: string
@@ -500,6 +504,10 @@ interface SupervisorEntry {
   ownerAgent: Agent
   /** Set when the plugin ends the process itself, naming the caller's cause. */
   disposeReason?: string
+  /** Set when the region check ended this process. */
+  regionStop?: ClaudeRegionBlockedError
+  /** This process under the region check. */
+  regionWatch?: RegionWatch
   /** The Claude Code that this process runs. */
   executablePath: string
   cwd: string
@@ -984,6 +992,7 @@ export class ClaudeSupervisor {
    *  Claude (the earlier Host sent them; the kept Claude works on them). */
   readonly #legacyKept = new Map<string, number>()
   readonly #runtime: Pick<SubprocessRuntime, 'spawn' | 'resolveExecutable'>
+  readonly #regionGate: Pick<RegionGate, 'ensure' | 'watch'> | undefined
   readonly #approval: Pick<ApprovalService, 'request'>
   readonly #userQuestions: Pick<UserQuestionService, 'ask'>
   /** Lets the plan panel answer a plan's approval with revisions. */
@@ -1030,6 +1039,9 @@ export class ClaudeSupervisor {
 
   constructor(dependencies: {
     runtime: Pick<SubprocessRuntime, 'spawn' | 'resolveExecutable'>
+    /** Asked before a turn sends anything; ends the processes on an
+     *  unsupported region (region-gate.ts). */
+    regionGate?: Pick<RegionGate, 'ensure' | 'watch'>
     approval: Pick<ApprovalService, 'request'>
     userQuestions: Pick<UserQuestionService, 'ask'>
     config: ClaudeSupervisorConfig
@@ -1070,6 +1082,7 @@ export class ClaudeSupervisor {
     processEnv?: (model: string) => Promise<Record<string, string> | undefined>
   }) {
     this.#runtime = dependencies.runtime
+    this.#regionGate = dependencies.regionGate
     this.#approval = dependencies.approval
     this.#userQuestions = dependencies.userQuestions
     this.#config = dependencies.config
@@ -2102,13 +2115,19 @@ export class ClaudeSupervisor {
     if (issued?.kind === 'scheduled' && (entry?.adoption?.followupId !== request.messageId || entry?.state === 'disposed')) {
       return this.#closedTurn(sessionId)
     }
+    // A turn sends a new request, also from a process that started long ago.
+    // One that only draws what Claude Code already runs sends nothing, and a
+    // network that is not up yet must not hide that work.
+    if (issued?.kind !== 'scheduled' || parts.some(part => part.id !== request.messageId)) {
+      await withAbort(this.#regionGate?.ensure() ?? Promise.resolve(), cancellationSignal)
+    }
     let createdForRequest: SupervisorEntry | undefined
     const throwIfUnavailable = async (): Promise<void> => {
       const failure = this.#disposed
         ? new Error('dsh-claude: supervisor is disposed')
         : cancellationSignal.aborted || (abortDuringAdmission && signalAborted(request.signal))
           ? abortFailure()
-          : undefined
+          : entry?.regionStop
       if (failure === undefined) return
       if (createdForRequest !== undefined) {
         if (this.#entries.get(sessionId) === createdForRequest) this.#entries.delete(sessionId)
@@ -2281,10 +2300,13 @@ export class ClaudeSupervisor {
     // A turn Claude Code's scheduler already started runs on this process as
     // it is; a model or effort change requested now waits for the next turn.
     const adopting = entry.adoption !== undefined || tookOverMidTurn
-    const switchedLive = !adopting && mode !== entry.thinkingMode && mode !== undefined && effort !== undefined && model === entry.model
+    // The check asked through the proxy of now, so the turn needs a process
+    // that uses no other one.
+    const rerouted = entry.regionWatch?.rerouted() === true
+    const switchedLive = !adopting && !rerouted && mode !== entry.thinkingMode && mode !== undefined && effort !== undefined && model === entry.model
       ? await this.#switchEffort(entry, mode, effort)
       : false
-    if (!adopting && (model !== entry.model || (mode !== entry.thinkingMode && !switchedLive))) {
+    if (!adopting && (rerouted || model !== entry.model || (mode !== entry.thinkingMode && !switchedLive))) {
       // The CLI can start the turn of a part only this process held while
       // this turn waited (the effort switch, the initialization). Its Claude
       // session then holds that part, and the new process resumes that
@@ -2294,7 +2316,7 @@ export class ClaudeSupervisor {
       const carried = pendingOnly.filter(part => heldBySession?.has(part.id!) !== true)
       if (fresh.length === 0 && carried.length === 0) return closeAsSent()
       this.#entries.delete(sessionId)
-      await this.#disposeEntry(entry, 'model or effort switch')
+      await this.#disposeEntry(entry, rerouted ? 'proxy change' : 'model or effort switch')
       // The new process gets what only the old one held, in turn order.
       if (carried.length > 0) fresh.splice(0, fresh.length, ...parts.filter(part => fresh.includes(part) || carried.includes(part)))
       if (createdForRequest === entry) createdForRequest = undefined
@@ -2522,6 +2544,8 @@ export class ClaudeSupervisor {
     const goal = goalCommand(text)
     if (goal?.kind === 'set') this.#goals.set(sessionId, { condition: goal.condition, setAt: Date.now(), rounds: 0 })
     else if (goal?.kind === 'clear') this.#goals.delete(sessionId)
+    // Stopped while the prompt was put together: the turn has failed already.
+    if (entry.regionStop !== undefined) return active.output
     active.promptSent = true
     entry.sentPrompts.add(promptUuid)
     this.#receive(conversation, notSent)
@@ -2908,7 +2932,8 @@ export class ClaudeSupervisor {
     timing?: HandoffTiming,
   ): Promise<SupervisorEntry> {
     const sessionId = agent.id as string
-    const executablePath = await this.#config.locateExecutable()
+    const locate = attachKeeper === undefined ? this.#config.locateExecutable : this.#config.findExecutable ?? this.#config.locateExecutable
+    const executablePath = await locate()
     const cwd = agentCwd(agent)
     const input = new AsyncQueue<SDKUserMessage>()
     const lifetime = new AbortController()
@@ -3065,6 +3090,14 @@ export class ClaudeSupervisor {
     const creating = timing ? performance.now() : 0
     entry.query = this.#queryFactory({ prompt: input, options })
     if (timing) timing.queryCreateMs = (timing.queryCreateMs ?? 0) + (performance.now() - creating)
+    const regionWatch = this.#regionGate?.watch(error => { this.#stopForRegion(entry, error) })
+    if (regionWatch !== undefined) {
+      entry.regionWatch = regionWatch
+      if (entry.process instanceof KeeperClaudeProcess) {
+        if (attachKeeper === undefined) entry.process.rememberProxy(regionWatch.proxy ?? null)
+        else void entry.process.startProxy().then(proxy => { if (proxy !== undefined) regionWatch.startedWith(proxy ?? undefined) })
+      }
+    }
     entry.pump = this.#runDetached(() => this.#pump(entry))
     entry.sdkInitialization = withTimeout(
       entry.query.initializationResult(),
@@ -4900,12 +4933,27 @@ export class ClaudeSupervisor {
     entry.idleTimer = timer
   }
 
+  /** Requests of this process would leave from an unsupported region: end it,
+   *  idle or not, and fail its turn with what to do. */
+  #stopForRegion(entry: SupervisorEntry, error: ClaudeRegionBlockedError): void {
+    if (entry.state === 'disposed') return
+    entry.regionStop = error
+    if (this.#entries.get(entry.sessionId) === entry) this.#entries.delete(entry.sessionId)
+    this.#logger?.warn(`dsh-claude: stopping Claude Code for ${entry.sessionId}: ${error.message}`)
+    // First, so that the turn fails with this and not as an abort.
+    entry.active?.output.fail(error)
+    // A Claude that may close down by itself reports to Anthropic once more.
+    entry.process?.kill('SIGKILL')
+    void this.#disposeEntry(entry, 'unsupported region')
+  }
+
   /** @param reason - why the plugin is ending this process; it travels into the
    *  turn's failure text, so a kill the plugin asked for names its cause. */
   async #disposeEntry(entry: SupervisorEntry, reason: string): Promise<void> {
     if (entry.state === 'disposed') return
 
     entry.disposeReason = reason
+    entry.regionWatch?.release()
     // Every end is traced: the plugin logger reaches no file, and an idle
     // session missing at a restart could not be explained (2026-12-11).
     if (reason !== PLUGIN_UNLOADED) keeperTrace(`${entry.sessionId}: process ended (${reason})${entry.active !== undefined ? ' mid-turn' : ''}`)
