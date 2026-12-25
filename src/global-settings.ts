@@ -808,7 +808,7 @@ export async function readSupervisorLimitOverrides(deps: GlobalSettingsDependenc
 }
 
 /** The renderer the Host should produce output for. A missing, unreadable, or
- *  malformed plugin settings file keeps today's plugin-owned transcript. */
+ *  malformed plugin settings file means the default. */
 export async function readRenderMode(deps: GlobalSettingsDependencies = {}): Promise<ClaudeRenderMode> {
   let document: JsonObject
   try {

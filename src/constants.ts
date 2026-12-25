@@ -150,7 +150,7 @@ export const QUEUE_DELETE_RECORD_TYPE = 'plugin:dsh-claude/queue-delete'
 
 export type ClaudeRenderMode = 'plugin' | 'native'
 export const CLAUDE_RENDER_MODES = ['plugin', 'native'] as const
-export const DEFAULT_CLAUDE_RENDER_MODE: ClaudeRenderMode = 'plugin'
+export const DEFAULT_CLAUDE_RENDER_MODE: ClaudeRenderMode = 'native'
 
 export function isClaudeRenderMode(value: unknown): value is ClaudeRenderMode {
   return value === 'plugin' || value === 'native'
