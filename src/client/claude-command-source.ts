@@ -34,13 +34,26 @@ function commandsFor(store: ClaudeProjectionStore, session: ClientSessionContext
   return [sideQuestion, ...projection.commands]
 }
 
+const isSideQuestion = (typedName: string): boolean => typedName.toLowerCase() === SIDE_QUESTION_NAME
+
+/** The name at the start of a line. Any white space ends `/btw`, because the
+ *  question must not go into the conversation. Another command goes there
+ *  anyway, so a line that has no plain space after its name stays a message,
+ *  with its attachments. */
+function typedNameOf(line: string): string {
+  const word = line.slice(1).split(/\s/u, 1)[0]!
+  if (isSideQuestion(word)) return word
+  const separator = line.indexOf(' ')
+  return line.slice(1, separator === -1 ? undefined : separator)
+}
+
 function findCommand(
   store: ClaudeProjectionStore,
   session: ClientSessionContext,
   typedName: string,
   aside: SideQuestionCommand,
 ): ClaudeCommandView | undefined {
-  const publicName = typedName.toLowerCase() === SIDE_QUESTION_NAME ? SIDE_QUESTION_NAME : typedName
+  const publicName = isSideQuestion(typedName) ? SIDE_QUESTION_NAME : typedName
   return commandsFor(store, session, aside).find(command => command.publicName === publicName)
 }
 
@@ -101,8 +114,7 @@ export function createClaudeCommandSource(ctx: ClientContext, store: ClaudeProje
     },
     async matchEnter(session, line, _signal, envelope) {
       if (!line.startsWith('/')) return undefined
-      const separator = line.search(/\s/u)
-      const typedName = line.slice(1, separator === -1 ? undefined : separator)
+      const typedName = typedNameOf(line)
       const command = findCommand(store, session, typedName, aside)
       if (command === undefined) return undefined
       if (command.publicName === SIDE_QUESTION_NAME && envelope.attachments > 0) throw new Error(aside.noAttachments())

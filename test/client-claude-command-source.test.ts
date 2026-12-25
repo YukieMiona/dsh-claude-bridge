@@ -100,6 +100,8 @@ describe('Claude client slash source', () => {
         { name: 'btw', description: 'Ask beside the conversation', hint: '<question>' },
       ])
       await expect(source.matchEnter?.(session, '/btwice now', signal, { attachments: 0 })).resolves.toBeUndefined()
+      // DSH sends an unclaimed draft as it is, with its attachments.
+      await expect(source.matchEnter?.(session, '/cloudflare\nwhat is in this picture?', signal, { attachments: 1 })).resolves.toBeUndefined()
     })
   })
 

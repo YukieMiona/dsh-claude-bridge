@@ -106,7 +106,7 @@ export const CLAUDE_SIDE_QUESTION_TIMEOUT_MS = 180_000
 /** Why a process can end while its session goes on. The reasons that end the
  *  session, the region check and a failure of Claude Code are not here. */
 const ENDS_THAT_SPARE_A_QUESTION: ReadonlySet<string | undefined> = new Set([
-  'process limit reached', 'process limit lowered', 'turn interrupt cleanup', 'model or effort switch', 'proxy change', 'idle timeout', 'stale process replaced',
+  'process limit reached', 'process limit lowered', 'turn interrupt cleanup', 'model or effort switch', 'proxy change', 'stale process replaced',
 ])
 /** A blocking Bash call that runs this long is moved to the background on its
  *  own, where the Host job list can show and stop it. One minute caught
@@ -540,6 +540,8 @@ interface SupervisorEntry {
   permissionMode: PermissionMode
   state: ClaudeSupervisorState
   lastUsedAt: number
+  /** Side questions (`/btw`) that this process answers now. */
+  asides: number
   input: AsyncQueue<SDKUserMessage>
   query: Query
   /** Official SDK initialization control request; no stdin nudge is required. */
@@ -1049,6 +1051,8 @@ export class ClaudeSupervisor {
   /** Prevent a capacity change between a failed attempt and parking the head
    *  from becoming a lost wake-up. */
   #admissionRevision = 0
+  /** Side questions that wait for a slot. */
+  readonly #capacityWaiters = new Set<() => void>()
   #blockedAdmissionRevision: number | undefined
 
   constructor(dependencies: {
@@ -1408,7 +1412,7 @@ export class ClaudeSupervisor {
       return
     }
     keeperTrace(`${sessionId}: adopting ${dir}`)
-    await this.#makeRoom()
+    await this.#makeRoom(true)
     const entry = await this.#createEntry(agent, record.model, record.thinkingMode as ClaudeThinkingMode | undefined, undefined, undefined, dir)
     keeperTrace(`${sessionId}: attached; waiting for SDK initialization`)
     for (const uuid of record.promptUuids) entry.sentPrompts.add(uuid)
@@ -2164,7 +2168,7 @@ export class ClaudeSupervisor {
     let tookOverMidTurn = false
     let keptPromptUuids: readonly string[] = []
     if (entry === undefined) {
-      await this.#makeRoom()
+      await this.#makeRoom(true)
       await throwIfUnavailable()
       // The last Host left this session's Claude running in a keeper and this
       // turn came before the adoption pass: take it over here, so no second
@@ -2640,13 +2644,11 @@ export class ClaudeSupervisor {
   async #askAside(agent: Agent, model: string, thinkingMode: ClaudeThinkingMode | undefined, question: string, signal: AbortSignal): Promise<string | undefined> {
     while (true) {
       await withAbort(this.#regionGate?.ensure() ?? Promise.resolve(), signal)
-      const entry = await withAbort(this.#asideEntry(agent, model, thinkingMode), signal)
+      const entry = await withAbort(this.#asideEntry(agent, model, thinkingMode, signal), signal)
       const query = entry.query as Query & SideQuestionQuery
       try {
+        entry.asides += 1
         await withAbort(entry.sdkInitialization, signal)
-        clearTimeout(entry.idleTimer)
-        entry.idleTimer = undefined
-        entry.lastUsedAt = Date.now()
         const answer = await query.askSideQuestion(question, { signal })
         if (answer === null) return undefined
         return (answer.synthetic ? signInHelp(answer.response, terminalCommand(entry.executablePath)) : undefined) ?? answer.response
@@ -2656,23 +2658,31 @@ export class ClaudeSupervisor {
         // question. A question changes nothing, so the next process gets it.
         if (signal.aborted || this.#disposed || !ENDS_THAT_SPARE_A_QUESTION.has(entry.disposeReason)) throw error
       } finally {
+        entry.asides -= 1
         entry.lastUsedAt = Date.now()
-        if (entry.active === undefined && entry.state === 'idle') this.#armIdleTimer(entry)
+        if (entry.active === undefined && entry.state === 'idle') {
+          this.#armIdleTimer(entry)
+          this.#notifyCapacityChange()
+        }
       }
     }
   }
 
   /** The process for a side question: the one that lives, or a new one. Only a
-   *  start waits for the admission gate. An idle process that uses an earlier
-   *  proxy is replaced; a turn keeps its own. */
-  async #asideEntry(agent: Agent, model: string, thinkingMode: ClaudeThinkingMode | undefined): Promise<SupervisorEntry> {
+   *  start waits for the admission gate, and for a slot when all are in use.
+   *  An idle process that uses an earlier proxy is replaced; a turn keeps its
+   *  own. */
+  async #asideEntry(agent: Agent, model: string, thinkingMode: ClaudeThinkingMode | undefined, signal: AbortSignal): Promise<SupervisorEntry> {
     const sessionId = agent.id as string
     const rerouted = (entry: SupervisorEntry): boolean => entry.active === undefined && entry.regionWatch?.rerouted() === true
     while (true) {
       const live = this.#hasLiveEntry(agent) ? this.#entries.get(sessionId) : undefined
       if (live !== undefined && !rerouted(live)) return live
+      const revision = this.#admissionRevision
       try {
         return await this.#admitMetadata(agent, async cancellation => {
+          // Closed while it waited for the gate: start nothing for it.
+          if (signal.aborted) throw abortFailure()
           const idle = this.#entries.get(sessionId)
           if (idle !== undefined && rerouted(idle)) {
             this.#entries.delete(sessionId)
@@ -2685,8 +2695,21 @@ export class ClaudeSupervisor {
       } catch (error) {
         // A turn went first, or a kept Claude still works on one. The question
         // then goes to the process of that turn.
-        if (!(error instanceof ClaudeMetadataDeferredError || error instanceof ClaudeTurnBusyError)) throw error
+        if (error instanceof ClaudeMetadataDeferredError || error instanceof ClaudeTurnBusyError) continue
+        if (!(error instanceof ClaudeProcessLimitError)) throw error
+        if (this.#admissionRevision === revision) await this.#nextCapacityChange(signal)
       }
+    }
+  }
+
+  async #nextCapacityChange(signal: AbortSignal): Promise<void> {
+    let wake: () => void = () => undefined
+    const changed = new Promise<void>(resolve => { wake = resolve })
+    this.#capacityWaiters.add(wake)
+    try {
+      await withAbort(changed, signal)
+    } finally {
+      this.#capacityWaiters.delete(wake)
     }
   }
 
@@ -2746,7 +2769,7 @@ export class ClaudeSupervisor {
       if (entry === undefined) throw new Error(`dsh-claude: keeper ${kept.dir} for ${sessionId} could not be adopted`)
     }
     if (entry === undefined) {
-      await this.#makeRoom()
+      await this.#makeRoom(false)
       if (cancellationSignal.aborted) throw abortFailure()
       entry = await this.#createEntry(agent, model, thinkingMode, undefined, cancellationSignal)
       if (cancellationSignal.aborted) {
@@ -2974,13 +2997,20 @@ export class ClaudeSupervisor {
     await this.#sidecar.drain()
   }
 
-  async #makeRoom(): Promise<void> {
+  /** The idle process to end first. One that holds a /loop schedule goes last;
+   *  its fallback restarts the loop if it has to go anyway. Before it goes one
+   *  that answers a side question, and only a turn may end that. */
+  #nextToEnd(spareAnswering: boolean): SupervisorEntry | undefined {
+    return [...this.#entries.values()]
+      .filter(entry => entry.active === undefined && entry.state === 'idle' && entry.adoption === undefined && !(spareAnswering && entry.asides > 0))
+      .sort((left, right) => Number(this.#holdsSchedule(left)) - Number(this.#holdsSchedule(right))
+        || Number(left.asides > 0) - Number(right.asides > 0)
+        || left.lastUsedAt - right.lastUsedAt)[0]
+  }
+
+  async #makeRoom(forTurn: boolean): Promise<void> {
     while (this.#entries.size >= this.#config.maxProcesses) {
-      const idle = [...this.#entries.values()]
-        .filter(entry => entry.active === undefined && entry.state === 'idle' && entry.adoption === undefined)
-        // A process holding a /loop schedule goes last; its fallback restarts
-        // the loop if it has to go anyway.
-        .sort((left, right) => Number(this.#holdsSchedule(left)) - Number(this.#holdsSchedule(right)) || left.lastUsedAt - right.lastUsedAt)[0]
+      const idle = this.#nextToEnd(!forTurn)
       if (idle === undefined) throw new ClaudeProcessLimitError(this.#config.maxProcesses)
       this.#entries.delete(idle.sessionId)
       await this.#disposeEntry(idle, 'process limit reached')
@@ -2989,11 +3019,7 @@ export class ClaudeSupervisor {
 
   async #trimExcessIdle(): Promise<void> {
     while (this.#entries.size > this.#config.maxProcesses) {
-      const idle = [...this.#entries.values()]
-        .filter(entry => entry.active === undefined && entry.state === 'idle' && entry.adoption === undefined)
-        // A process holding a /loop schedule goes last; its fallback restarts
-        // the loop if it has to go anyway.
-        .sort((left, right) => Number(this.#holdsSchedule(left)) - Number(this.#holdsSchedule(right)) || left.lastUsedAt - right.lastUsedAt)[0]
+      const idle = this.#nextToEnd(false)
       if (idle === undefined) return
       this.#entries.delete(idle.sessionId)
       await this.#disposeEntry(idle, 'process limit lowered')
@@ -3004,6 +3030,10 @@ export class ClaudeSupervisor {
     this.#admissionRevision += 1
     this.#blockedAdmissionRevision = undefined
     this.#scheduleTurnAdmissions()
+    // After the turns: a side question takes what they leave.
+    const waiting = [...this.#capacityWaiters]
+    this.#capacityWaiters.clear()
+    for (const wake of waiting) wake()
   }
 
   #scheduleLimitReconciliation(): void {
@@ -3057,6 +3087,7 @@ export class ClaudeSupervisor {
       permissionMode,
       state: 'starting' as ClaudeSupervisorState,
       lastUsedAt: Date.now(),
+      asides: 0,
       input,
       lifetime,
       claudeSessionId: startFresh ? undefined : binding?.claudeSessionId,
@@ -5015,7 +5046,7 @@ export class ClaudeSupervisor {
     if (entry.idleTimer !== undefined) clearTimeout(entry.idleTimer)
     const timer = setTimeout(() => {
       if (entry.active !== undefined || entry.state !== 'idle') return
-      if (this.#holdsSchedule(entry)) {
+      if (this.#holdsSchedule(entry) || entry.asides > 0) {
         this.#armIdleTimer(entry)
         return
       }
