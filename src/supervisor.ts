@@ -84,7 +84,7 @@ import {
 import * as dshSession from '@deepseek-ai/dsh-session'
 import { createManagedClaudeSpawner, type ClaudeProcess } from './spawn.ts'
 import { readKeeperInfo } from './keeper-client.ts'
-import { detachedKeepers, endedKeeperRecords, hasAdoptRecord, keeperTrace, KeeperClaudeProcess, removeAdoptRecord, writeAdoptRecord, type KeeperAdoptRecord, type KeeperLaunch } from './keeper-spawn.ts'
+import { claimKeeper, detachedKeepers, endedKeeperRecords, hasAdoptRecord, keeperTrace, KeeperClaudeProcess, removeAdoptRecord, writeAdoptRecord, type KeeperAdoptRecord, type KeeperLaunch } from './keeper-spawn.ts'
 import { captureWorktreeTree } from './worktree-snapshot.ts'
 import { hostJobKind, hostJobProgress, type ClaudeHostJobs } from './host-jobs.ts'
 import type {} from '@deepseek-ai/dsh-tool-todo'
@@ -1353,7 +1353,11 @@ export class ClaudeSupervisor {
       if (resolving.has(record.sessionId)) continue
       keeperTrace(`${record.sessionId}: resolving agent`, root)
       const pending = resolve(record.sessionId)
-      pending.catch(() => undefined)
+      // Only a session of this Host resolves: the keeper is not another DSH's.
+      pending.then(agent => {
+        if (agent === undefined) return
+        for (const kept of found) if (kept.record.sessionId === record.sessionId) claimKeeper(kept.dir)
+      }, () => undefined)
       resolving.set(record.sessionId, pending)
     }
     for (const { dir, record, writtenAt } of found) {

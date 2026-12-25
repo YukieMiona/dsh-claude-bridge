@@ -33,6 +33,8 @@ let claude: string
 let host: Context
 /** Whether DSH has the session open, or can open it. */
 let open: boolean
+/** What DSH does when the plugin asks for the session while it is not open. */
+let resume: () => Promise<unknown>
 
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'dshc-ku-'))
@@ -45,6 +47,7 @@ beforeEach(() => {
   vi.stubEnv('DSH_CLAUDE_NATIVE_STEPS', '0')
   host = new Context()
   open = true
+  resume = async () => { throw new Error('the session is not open yet') }
   const agent = {
     id: 'kept-session',
     status: 'idle',
@@ -57,7 +60,7 @@ beforeEach(() => {
     agents: {
       list: () => (open ? [agent] : []),
       get: (id: string) => (open && id === agent.id ? agent : undefined),
-      resume: async () => { throw new Error('the session is not open yet') },
+      resume: async () => { await resume(); return { agent } },
       withoutInitiator: (run: () => unknown) => run(),
     },
     agentPresets: { composedPreset: () => CLAUDE_CODE_PRESET_ID, serviceFor: () => undefined },
@@ -221,6 +224,24 @@ describe('Claude Code in a keeper when the plugin stops and DSH goes on', { time
     await vi.advanceTimersByTimeAsync(MINUTE)
     vi.useRealTimers()
     await ends(pid)
+  })
+
+  it('ends when an earlier run of DSH left it and the plugin is removed before the session is open', async () => {
+    const kept = startKeeper({ command: claude, args: [], cwd: root, env: { PATH: process.env.PATH ?? '' }, sessionId: 'kept-session' })
+    const connection = await kept.connection
+    writeAdoptRecord(kept.dir, { sessionId: 'kept-session', model: 'default', midTurn: true, promptUuids: [] })
+    connection.close()
+    open = false
+    let opened = (): void => {}
+    const asked = new Promise<void>(called => { resume = () => new Promise<void>(done => { opened = done; called() }) })
+    const fiber = await load()
+    await asked
+    holdTime()
+    await fiber.dispose()
+    opened()
+    await vi.advanceTimersByTimeAsync(MINUTE)
+    vi.useRealTimers()
+    await ends(connection.hello.claudePid!)
   })
 
   it('leaves the Claude Code that another DSH left alone', async () => {

@@ -289,7 +289,8 @@ export function endedKeeperRecords(root = defaultKeeperRoot()): Array<{ readonly
 interface KeptClaudes {
   /** Loaded instances that take back a Claude left in a keeper. */
   instances: number
-  /** The directories of the keepers that instances of this process left. */
+  /** The directories of the keepers that instances of this process left, or
+   *  that an earlier run of this Host left for them. */
   readonly left: Set<string>
 }
 
@@ -298,6 +299,13 @@ const KEPT_CLAUDES = Symbol.for('dsh-claude.kept-claudes')
 function keptClaudes(): KeptClaudes {
   const holder = globalThis as { [KEPT_CLAUDES]?: KeptClaudes }
   return holder[KEPT_CLAUDES] ??= { instances: 0, left: new Set() }
+}
+
+/** Counts a keeper that an earlier run of this Host left as one of this
+ *  process: if the plugin is gone before it takes the keeper back, its Claude
+ *  ends as one that this process left. */
+export function claimKeeper(dir: string): void {
+  keptClaudes().left.add(dir)
 }
 
 /** A reload or a changed setting stops the plugin and starts it again within
