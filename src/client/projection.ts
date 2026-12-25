@@ -219,6 +219,7 @@ export function parseClaudeClientProjection(value: unknown): ClaudeClientProject
         || typeof comment.path !== 'string' || comment.path.length === 0 || comment.path.length > MAX_REPOSITORY_TEXT_CHARS
         || !nonNegativeInteger(comment.line)
         || (comment.side !== 'old' && comment.side !== 'new')
+        || !optionalBoundedString(comment.root)
         || typeof comment.text !== 'string' || comment.text.length > MAX_REVIEW_COMMENT_CHARS) {
         throw new Error('invalid Claude review comment projection')
       }

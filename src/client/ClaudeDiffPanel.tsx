@@ -584,7 +584,7 @@ export function ClaudeDiffPanel({ useClaudeProjection, t, sessionId, closeDetail
   const [prBody, setPrBody] = useState('')
   const [baseBranch, setBaseBranch] = useState('')
   const [draft, setDraft] = useState(true)
-  const [commentEditor, setCommentEditor] = useState<{ path: string } & ReviewCommentAnchor>()
+  const [commentEditor, setCommentEditor] = useState<{ path: string; root: string | undefined } & ReviewCommentAnchor>()
   const [commentDraft, setCommentDraft] = useState('')
   const [commentBusy, setCommentBusy] = useState(false)
   const [commentError, setCommentError] = useState<string>()
@@ -767,10 +767,10 @@ export function ClaudeDiffPanel({ useClaudeProjection, t, sessionId, closeDetail
   }, [report, revertDialog, root, sessionId, t])
   const reverting = revertDialog !== undefined
   const openCommentEditor = useCallback((path: string, anchor: ReviewCommentAnchor) => {
-    setCommentEditor({ path, ...anchor })
+    setCommentEditor({ path, root, ...anchor })
     setCommentDraft('')
     setCommentError(undefined)
-  }, [])
+  }, [root])
   const closeCommentEditor = useCallback(() => {
     setCommentEditor(undefined)
     setCommentDraft('')
@@ -787,6 +787,7 @@ export function ClaudeDiffPanel({ useClaudeProjection, t, sessionId, closeDetail
         ...(commentEditor.startLine === undefined ? {} : { startLine: commentEditor.startLine }),
         side: commentEditor.side,
         text: commentDraft.trim(),
+        ...(commentEditor.root === undefined ? {} : { root: commentEditor.root }),
       })
       setLocalComments(list => [...list, created])
       closeCommentEditor()
@@ -819,13 +820,14 @@ export function ClaudeDiffPanel({ useClaudeProjection, t, sessionId, closeDetail
       return kept.length === previous.size ? previous : new Set(kept)
     })
   }, [projection.reviewComments])
+  // Two checkouts can hold the same path, so a comment shows only on its own.
   const reviewComments = useMemo(() => {
     const merged = new Map<string, ReviewComment>()
     for (const comment of projection.reviewComments ?? []) merged.set(comment.id, comment)
     for (const comment of localComments) merged.set(comment.id, comment)
     for (const id of removedCommentIds) merged.delete(id)
-    return [...merged.values()]
-  }, [localComments, projection.reviewComments, removedCommentIds])
+    return [...merged.values()].filter(comment => comment.root === root)
+  }, [localComments, projection.reviewComments, removedCommentIds, root])
   const targets = useMemo(() => reviewTargets(files, reviewComments, ghThreads), [files, ghThreads, reviewComments])
   // Comments come and go while the panel is open; a cursor past the end would
   // otherwise report "5/3".
@@ -1004,7 +1006,7 @@ export function ClaudeDiffPanel({ useClaudeProjection, t, sessionId, closeDetail
               onReplyToThread={replyToThread}
               onThreadResolvedChange={changeThreadResolved}
               onSendThreadToAi={submitPrompt === undefined ? undefined : thread => { submitPrompt(composeCommentsPrompt([thread])) }}
-              editorAnchor={commentEditor !== undefined && commentEditor.path === file.path ? commentEditor : undefined}
+              editorAnchor={commentEditor !== undefined && commentEditor.root === root && commentEditor.path === file.path ? commentEditor : undefined}
               editorNode={commentEditorNode}
               onOpenEditor={anchor => openCommentEditor(file.path, anchor)}
               onRemoveComment={removeComment}

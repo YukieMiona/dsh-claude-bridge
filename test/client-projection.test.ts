@@ -153,12 +153,14 @@ describe('Claude client sidecar projection', () => {
   it('validates pending review comments', () => {
     const comment = { id: 'c1', path: 'src/a.ts', line: 12, side: 'new', text: 'Rename this.' }
     expect(parseClaudeClientProjection({ ...valid, reviewComments: [comment] }).reviewComments).toEqual([comment])
+    expect(parseClaudeClientProjection({ ...valid, reviewComments: [{ ...comment, root: '/b' }] }).reviewComments).toEqual([{ ...comment, root: '/b' }])
     expect(parseClaudeClientProjection({ ...valid, reviewComments: [] }).reviewComments).toEqual([])
     for (const bad of [
       [{ ...comment, id: '' }],
       [{ ...comment, path: '' }],
       [{ ...comment, line: -1 }],
       [{ ...comment, side: 'left' }],
+      [{ ...comment, root: 7 }],
       [{ ...comment, text: 'x'.repeat(2_001) }],
       'not-an-array',
     ]) {

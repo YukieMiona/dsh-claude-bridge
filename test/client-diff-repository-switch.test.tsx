@@ -322,6 +322,57 @@ describe('Claude repository bar with linked checkouts', () => {
   })
 })
 
+describe('line comments of two checkouts that hold the same file', () => {
+  const same = (repository: typeof own) => ({ ...repository, diff: { ...repository.diff, patch: patch('package.json') } })
+  const both = { ...EMPTY_CLAUDE_PROJECTION, owned: true, repository: same(own), repositories: [same(other)] }
+  const comment = { id: 'c1', path: 'package.json', line: 2, side: 'new' as const, text: 'Pin this version.' }
+  const count = (container: HTMLElement): string | undefined =>
+    container.querySelector(`[aria-label="${t('diffFileComments', { count: 1 })}"]`)?.textContent ?? undefined
+  const show = (container: HTMLElement, name: string): void => {
+    act(() => { container.querySelector<HTMLButtonElement>(`[aria-label="${en.diffRepository}"]`)!.click() })
+    act(() => { [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(item => item.textContent?.startsWith(name))!.click() })
+  }
+  afterEach(() => { vi.restoreAllMocks() })
+
+  it('shows a comment only on the checkout it was written for', () => {
+    const container = mount({ ...both, reviewComments: [{ ...comment, root: '/b' }] })
+    expect(container.textContent).not.toContain('Pin this version.')
+    expect(count(container)).toBeUndefined()
+    expect(container.querySelector(`[aria-label="${en.diffCommentNext}"]`)).toBeNull()
+    show(container, 'b')
+    expect(container.textContent).toContain('Pin this version.')
+    expect(count(container)).toBe('1')
+  })
+
+  it('shows a comment on the session\'s own checkout only there', () => {
+    const container = mount({ ...both, reviewComments: [comment] }, '/b')
+    expect(container.textContent).not.toContain('Pin this version.')
+    show(container, 'a')
+    expect(container.textContent).toContain('Pin this version.')
+  })
+
+  it('sends the checkout with a comment, also after a switch back and forth', async () => {
+    const api = await import('../src/client/review-comment-api.ts')
+    const add = vi.spyOn(api, 'addReviewComment').mockImplementation(async (_session, input) => ({ id: 'new', ...input }))
+    const container = mount(both, '/b')
+    // The header of the hunk takes no comment; the two lines below it do.
+    const lines = [...container.querySelectorAll<HTMLButtonElement>(`[aria-label="${en.reviewCommentAdd}"]`)].filter(button => !button.disabled)
+    act(() => { lines[1]!.click() })
+    const editor = container.querySelector('textarea')!
+    act(() => { editor.value = 'Pin this version.'; Simulate.change(editor) })
+    // The draft belongs to the checkout it was started on.
+    show(container, 'a')
+    expect(container.querySelector('textarea')).toBeNull()
+    show(container, 'b')
+    expect(container.querySelector('textarea')?.value).toBe('Pin this version.')
+    await act(async () => { [...container.querySelectorAll('button')].find(button => button.textContent === en.reviewCommentSubmit)!.click() })
+    expect(add).toHaveBeenCalledWith('session-1', { path: 'package.json', line: 2, side: 'new', text: 'Pin this version.', root: '/b' })
+    expect(container.textContent).toContain('Pin this version.')
+    show(container, 'a')
+    expect(container.textContent).not.toContain('Pin this version.')
+  })
+})
+
 describe('commit action dialogs', () => {
   afterEach(() => { vi.restoreAllMocks() })
   it('keeps a manually written message when the suggestion arrives later', async () => {

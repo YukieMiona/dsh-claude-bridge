@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { HoverCard } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { SnapshotSelectorHook } from '@deepseek-ai/dsh-client-ui-slots'
 import type { ReviewComment } from '../review-comments.ts'
+import { repositoryLabel } from './branch-label.ts'
 import type { ClaudeCodeSettingsKey } from './locales.ts'
 import type { ClaudeClientProjection } from './projection.ts'
 import { clearReviewComments, removeReviewComment } from './review-comment-api.ts'
@@ -18,8 +19,9 @@ export interface ClaudeReviewCommentsProps extends ClaudeReviewCommentsInjected 
   useClaudeProjection: SnapshotSelectorHook<ClaudeClientProjection>
 }
 
-export function reviewCommentChipLabel(comment: Pick<ReviewComment, 'path' | 'line' | 'startLine'>): string {
-  const name = comment.path.split('/').at(-1) ?? comment.path
+export function reviewCommentChipLabel(comment: Pick<ReviewComment, 'path' | 'line' | 'startLine' | 'root'>): string {
+  const file = comment.path.split('/').at(-1) ?? comment.path
+  const name = comment.root === undefined ? file : `${repositoryLabel({ root: comment.root, cwd: comment.root })}/${file}`
   return `${name}:${comment.startLine === undefined ? comment.line : `${comment.startLine}-${comment.line}`}`
 }
 
@@ -73,7 +75,7 @@ function CommentChip({ comment, t, onRemove }: {
       }
       content={
         <span style={styles.reviewCommentHoverCard}>
-          <span style={styles.reviewCommentHoverPath}>{comment.path} · {commentLineLabel(comment, t)}</span>
+          <span style={styles.reviewCommentHoverPath}>{comment.root === undefined ? '' : `${comment.root}/`}{comment.path} · {commentLineLabel(comment, t)}</span>
           <p style={styles.reviewCommentHoverText}>{comment.text}</p>
         </span>
       }
