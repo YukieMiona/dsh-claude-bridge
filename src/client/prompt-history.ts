@@ -170,8 +170,9 @@ export interface PromptHistoryDeps {
  *  parse that session's whole log on its main thread, so nothing is read
  *  ahead of a key press. */
 export class PromptHistory {
-  /** What a session said at its `updatedAt`; an unchanged one is not read again. */
-  readonly #read = new Map<string, { readonly updatedAt: number; readonly prompts: readonly HistoryPrompt[] }>()
+  /** What a session said at its `updatedAt`; an unchanged one is not read
+   *  again, nor asked for twice while its page is on the way. */
+  readonly #read = new Map<string, { readonly updatedAt: number; readonly prompts: Promise<readonly HistoryPrompt[]> }>()
 
   constructor(private readonly deps: PromptHistoryDeps) {}
 
@@ -202,13 +203,19 @@ export class PromptHistory {
     // This session is open, so its page is cheap, and it may have a prompt
     // that the list does not show yet.
     if (row.sessionId !== currentSessionId && known?.updatedAt === row.updatedAt) return known.prompts
-    try {
-      const prompts = promptsOfRecords(row.sessionId, await this.deps.page(row.sessionId, HISTORY_PAGE_MESSAGES))
-      this.#read.set(row.sessionId, { updatedAt: row.updatedAt, prompts })
-      return prompts
-    } catch {
-      return known?.prompts ?? []
+    const read = {
+      updatedAt: row.updatedAt,
+      prompts: this.deps.page(row.sessionId, HISTORY_PAGE_MESSAGES).then(
+        records => promptsOfRecords(row.sessionId, records),
+        () => {
+          // Asked for again next time; until then what it said before.
+          if (this.#read.get(row.sessionId) === read) this.#read.delete(row.sessionId)
+          return known?.prompts ?? []
+        },
+      ),
     }
+    this.#read.set(row.sessionId, read)
+    return read.prompts
   }
 }
 

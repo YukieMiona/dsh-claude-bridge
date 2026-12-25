@@ -83,9 +83,12 @@ export function installComposerKeys(deps: ComposerKeysDeps): () => void {
     if (older === undefined) return
     const mine = reading = { sessionId, from }
     for (let next = await older.next(); next.done !== true; next = await older.next()) {
+      if (reading !== mine) break
+      // Kept also when the draft has moved on: this step is not read again.
+      walk = { ...walk, entries: next.value }
       // Typing during the read wins over the recall.
-      if (reading !== mine || deps.draft(sessionId)?.text !== from) break
-      const move = recallStep({ ...walk, entries: next.value }, 'up', from, next.value)
+      if (deps.draft(sessionId)?.text !== from) break
+      const move = recallStep(walk, 'up', from, next.value)
       walk = { ...walk, ...move.walk }
       if (move.set === undefined) continue
       deps.setDraft(sessionId, move.set)

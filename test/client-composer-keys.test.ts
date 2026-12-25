@@ -172,6 +172,23 @@ describe('composer keys', () => {
     expect(current.drafts.get('s1')).toBe('')
   })
 
+  it('still reaches the prompts that arrived while the person had moved on', async () => {
+    current = harness({ pages: { s1: [userEvent('mine', 5), userEvent('newest', 6)], s2: [userEvent('theirs', 9)] } })
+    const shown = async (key: string, text: string): Promise<void> => {
+      press(current!.input, key)
+      await vi.waitFor(() => { expect(current!.drafts.get('s1')).toBe(text) })
+    }
+    await shown('ArrowUp', 'newest')
+    await shown('ArrowUp', 'mine')
+    press(current.input, 'ArrowUp')
+    press(current.input, 'ArrowDown')
+    expect(current.drafts.get('s1')).toBe('newest')
+    await vi.waitFor(() => { expect(current!.page).toHaveBeenCalledTimes(2) })
+    await new Promise(resolve => { setTimeout(resolve, 0) })
+    await shown('ArrowUp', 'mine')
+    await shown('ArrowUp', 'theirs')
+  })
+
   it('asks the Host once while Up is held', async () => {
     current = harness()
     for (let repeat = 0; repeat < 5; repeat += 1) press(current.input, 'ArrowUp')
@@ -265,6 +282,14 @@ describe('prompt history reads', () => {
     expect((await all(history, 's0')).slice(0, 4)).toEqual(['s0', 's39', 's38', 's20'])
     // This session, whose newest prompt the list may not show yet, and the one that changed.
     expect(page.mock.calls.map(call => call[0])).toEqual(['s0', 's20'])
+  })
+
+  it('asks once for a session whose page is still on the way to another reader', async () => {
+    const page = vi.fn(async (sessionId: string) => [userEvent(sessionId, Number(sessionId.slice(1)))])
+    const history = new PromptHistory({ rows: () => rows.slice(0, 2), page })
+    const [first, second] = await Promise.all([all(history, 's0'), all(history, 's0')])
+    expect(second).toEqual(first)
+    expect(page.mock.calls.filter(call => call[0] === 's1')).toHaveLength(1)
   })
 
   it('goes on past a session that the Host does not give, and asks for it again next time', async () => {
