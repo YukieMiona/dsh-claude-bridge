@@ -195,8 +195,7 @@ are 60 seconds and 15 seconds respectively.
 ### 3.4 Output mapping
 
 One `renderer` setting selects who draws a Claude turn. It is plugin state, not
-Claude Code state, and defaults to `plugin` so an install that never touches it
-behaves exactly as before. The Host reads it per message and stamps every
+Claude Code state, and defaults to `native`. The Host reads it per message and stamps every
 sidecar record it writes — prose included — with the renderer that produced it.
 The Client reads that stamp back per step rather than holding its own copy of
 the setting: the Host switches on the next turn while a running Client would
@@ -449,8 +448,8 @@ Bundle configuration supplies the executable and default supervisor configuratio
 
 The `renderer` field selects the AI output renderer (`plugin` or `native`, see
 3.4). It is stored in the plugin's own settings document, never in
-`~/.claude/settings.json`, and an unknown or malformed value reads back as
-`plugin`. Its effect scope is `next-turn`: the Host applies it to the next turn
+`~/.claude/settings.json`, and a missing, unknown or malformed value reads back
+as `native`. Its effect scope is `next-turn`: the Host applies it to the next turn
 it runs, and the Client needs no copy of it because the renderer travels with
 each record.
 
