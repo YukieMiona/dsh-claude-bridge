@@ -82,27 +82,27 @@ describe('Claude Code global settings registry', () => {
     await expect(updateGlobalSettings({ prose: 'neon' }, { paths })).rejects.toThrow('Invalid value')
   })
 
-  it('stores the AI output renderer in plugin settings, defaulting to the plugin transcript', async () => {
+  it('stores the AI output renderer in plugin settings, defaulting to the native one of DSH', async () => {
     const paths = await fixture()
     const initial = await readGlobalSettings({ paths })
     expect(initial.settings.find(setting => setting.key === 'renderer')).toMatchObject({
-      kind: 'select', value: 'plugin', effect: 'next-turn',
+      kind: 'select', value: 'native', effect: 'next-turn',
     })
     expect(initial.settings.find(setting => setting.key === 'renderer')?.options).toEqual([
       { value: 'plugin', label: 'plugin', source: 'built-in' },
       { value: 'native', label: 'native', source: 'built-in' },
     ])
-    await expect(readRenderMode({ paths })).resolves.toBe('plugin')
-
-    const updated = await updateGlobalSettings({ renderer: 'native' }, { paths })
-    expect(updated.settings.find(setting => setting.key === 'renderer')).toMatchObject({ value: 'native' })
-    expect(JSON.parse(await readFile(paths.pluginSettingsFile, 'utf8'))).toEqual({ renderer: 'native' })
-    // The renderer is a plugin concern; Claude Code's own settings stay untouched.
-    await expect(readFile(paths.settingsFile, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' })
     await expect(readRenderMode({ paths })).resolves.toBe('native')
 
+    const updated = await updateGlobalSettings({ renderer: 'plugin' }, { paths })
+    expect(updated.settings.find(setting => setting.key === 'renderer')).toMatchObject({ value: 'plugin' })
+    expect(JSON.parse(await readFile(paths.pluginSettingsFile, 'utf8'))).toEqual({ renderer: 'plugin' })
+    // The renderer is a plugin concern; Claude Code's own settings stay untouched.
+    await expect(readFile(paths.settingsFile, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' })
+    await expect(readRenderMode({ paths })).resolves.toBe('plugin')
+
     // Choosing the default clears the key rather than pinning today's default.
-    await updateGlobalSettings({ renderer: 'plugin' }, { paths })
+    await updateGlobalSettings({ renderer: 'native' }, { paths })
     expect(JSON.parse(await readFile(paths.pluginSettingsFile, 'utf8'))).toEqual({})
     await expect(updateGlobalSettings({ renderer: 'Native' }, { paths })).rejects.toThrow('Invalid value')
   })
@@ -147,15 +147,15 @@ describe('Claude Code global settings registry', () => {
     await expect(readDefaultPermissionMode({ paths })).resolves.toBe('auto')
   })
 
-  it('falls back to the plugin transcript for a malformed or absent renderer value', async () => {
+  it('falls back to the default for a malformed or absent renderer value', async () => {
     const paths = await fixture()
     await mkdir(join(paths.root, 'dsh'), { recursive: true })
     await writeFile(paths.pluginSettingsFile, JSON.stringify({ renderer: 'holographic' }))
-    expect((await readGlobalSettings({ paths })).settings.find(setting => setting.key === 'renderer')).toMatchObject({ value: 'plugin' })
-    await expect(readRenderMode({ paths })).resolves.toBe('plugin')
+    expect((await readGlobalSettings({ paths })).settings.find(setting => setting.key === 'renderer')).toMatchObject({ value: 'native' })
+    await expect(readRenderMode({ paths })).resolves.toBe('native')
 
     await writeFile(paths.pluginSettingsFile, 'not json')
-    await expect(readRenderMode({ paths })).resolves.toBe('plugin')
+    await expect(readRenderMode({ paths })).resolves.toBe('native')
   })
 
   it('reports each setting\'s default beside its value, so the page can mark changed rows', async () => {
