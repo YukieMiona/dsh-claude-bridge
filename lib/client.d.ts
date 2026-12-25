@@ -545,7 +545,7 @@ declare const en: {
   readonly sideQuestionDescription: "Ask a question that stays out of the conversation. Claude keeps working";
   readonly sideQuestionHint: "<question>";
   readonly sideQuestionUsage: "Write the question after /btw.";
-  readonly sideQuestionNoAttachments: "/btw takes text only. Remove the image or the file first.";
+  readonly commandNoAttachments: "/{name} takes text only. Remove the image or the file first.";
   readonly reviewCommentAdd: "Add line comment";
   readonly reviewCommentPlaceholder: "Request changes";
   readonly reviewCommentSubmit: "Comment";
