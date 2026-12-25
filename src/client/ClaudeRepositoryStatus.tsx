@@ -42,6 +42,7 @@ export interface ClaudeRepositoryStatusProps extends ClaudeRepositoryStatusInjec
 /** Refusals that would otherwise have lost commits, in the language of the page.
  *  Any other failure shows what the Host said. */
 const REFUSALS: ReadonlyMap<string | undefined, ClaudeCodeSettingsKey> = new Map([
+  ['remote-ahead', 'repositoryRemoteAhead'],
   ['unpushed-commits', 'cleanupUnpushed'],
 ] as const)
 
