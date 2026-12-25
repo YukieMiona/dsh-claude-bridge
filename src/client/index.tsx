@@ -170,10 +170,9 @@ export function apply(ctx: Context): void {
     description: () => t('sideQuestionDescription'),
     hint: () => t('sideQuestionHint'),
     usage: () => t('sideQuestionUsage'),
-    noAttachments: () => t('sideQuestionNoAttachments'),
     failed: () => t('askFailed'),
     ask: askSideQuestion,
-  })), 'dsh-claude: Claude slash source')
+  }, name => t('commandNoAttachments', { name }))), 'dsh-claude: Claude slash source')
   // ponytail: the group title is fixed at registration, so a language switch
   // needs a reload to relabel it; subscribe to the locale if anyone minds.
   ctx.effect(() => ctx.inputTriggers.registerSource(createClaudePromptSource(t('promptSource'))), 'dsh-claude: Claude prompt source')

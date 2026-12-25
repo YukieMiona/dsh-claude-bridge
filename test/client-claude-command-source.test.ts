@@ -51,11 +51,12 @@ function aside(ask: (sessionId: string, question: string) => Promise<void> = asy
     description: () => 'Ask beside the conversation',
     hint: () => '<question>',
     usage: () => 'Write the question after /btw.',
-    noAttachments: () => 'Text only.',
     failed: () => 'Not asked.',
     ask,
   }
 }
+
+const textOnly = (name: string): string => `/${name} takes text only.`
 
 describe('Claude client slash source', () => {
   describe('/btw goes to the side, not into the conversation', () => {
@@ -64,7 +65,7 @@ describe('Claude client slash source', () => {
     /** What DSH does with a line and Enter: the claim gets the draft after its token. */
     async function enter(line: string, ask: (sessionId: string, question: string) => Promise<void>, attachments = 0) {
       const { ctx, send } = context()
-      const match = await createClaudeCommandSource(ctx, store(), aside(ask)).matchEnter?.(session, line, signal, { attachments })
+      const match = await createClaudeCommandSource(ctx, store(), aside(ask), textOnly).matchEnter?.(session, line, signal, { attachments })
       if (match === undefined || match === 'handled' || !('claim' in match)) throw new Error('sent as a message')
       const typed = match.claim.token.trimEnd()
       expect(line.startsWith(typed)).toBe(true)
@@ -91,11 +92,11 @@ describe('Claude client slash source', () => {
       await expect(enter('/btw', ask)).resolves.toEqual({ kind: 'error', text: 'Write the question after /btw.' })
       expect(ask).not.toHaveBeenCalled()
       await expect(enter('/btw which port?', ask)).resolves.toEqual({ kind: 'error', text: 'Not asked.' })
-      await expect(enter('/btw what is this?', ask, 1)).rejects.toThrow('Text only.')
+      await expect(enter('/btw what is this?', ask, 1)).rejects.toThrow('/btw takes text only.')
     })
 
     it('is in the menu, and leaves a longer name alone', async () => {
-      const source = createClaudeCommandSource(context().ctx, store(), aside())
+      const source = createClaudeCommandSource(context().ctx, store(), aside(), textOnly)
       await expect(source.candidates(session, { query: 'BT', position: 'leading', signal })).resolves.toEqual([
         { name: 'btw', description: 'Ask beside the conversation', hint: '<question>' },
       ])
@@ -106,7 +107,7 @@ describe('Claude client slash source', () => {
   })
 
   it('filters owned commands by the case-insensitive public-name query', async () => {
-    const source = createClaudeCommandSource(context().ctx, store(), aside())
+    const source = createClaudeCommandSource(context().ctx, store(), aside(), textOnly)
     const session = { sessionId: 'session-1' } as never
     const signal = new AbortController().signal
 
@@ -129,7 +130,7 @@ describe('Claude client slash source', () => {
       position: 'embedded',
       signal,
     })).resolves.toEqual([])
-    await expect(createClaudeCommandSource(context().ctx, store({ ...projection, owned: false }), aside()).candidates(
+    await expect(createClaudeCommandSource(context().ctx, store({ ...projection, owned: false }), aside(), textOnly).candidates(
       { sessionId: 'session-2' } as never,
       { query: '', position: 'leading', signal },
     )).resolves.toEqual([])
@@ -180,13 +181,27 @@ describe('Claude client slash source', () => {
     await conversationFiber.dispose()
   })
 
+  it('refuses a command with an attachment, because it sends the text only', async () => {
+    const { ctx, send } = context()
+    const source = createClaudeCommandSource(ctx, store(), aside(), textOnly)
+    const session = { sessionId: 'session-1' } as never
+    const signal = new AbortController().signal
+
+    for (const line of ['/cloudflare', '/cloudflare what is in this picture?', '/ci-deploy sat']) {
+      await expect(source.matchEnter?.(session, line, signal, { attachments: 1 })).rejects.toThrow('takes text only.')
+      await expect(source.matchEnter?.(session, line, signal, { attachments: 0 })).resolves.toMatchObject({ claim: {} })
+    }
+    await expect(source.matchEnter?.(session, '/home/me/a.png is broken', signal, { attachments: 1 })).resolves.toBeUndefined()
+    expect(send).not.toHaveBeenCalled()
+  })
+
   it('claims bare Enter and submits without reading the input-trigger action context', async () => {
     const { ctx, send } = context()
-    const source = createClaudeCommandSource(ctx, store(), aside())
+    const source = createClaudeCommandSource(ctx, store(), aside(), textOnly)
     const session = { sessionId: 'session-1' } as never
-    const bare = await source.matchEnter?.(session, '/ci-deploy', new AbortController().signal)
-    const argued = await source.matchEnter?.(session, '/ci-deploy sat', new AbortController().signal)
-    const miss = await source.matchEnter?.(session, '/native-command', new AbortController().signal)
+    const bare = await source.matchEnter?.(session, '/ci-deploy', new AbortController().signal, { attachments: 0 })
+    const argued = await source.matchEnter?.(session, '/ci-deploy sat', new AbortController().signal, { attachments: 0 })
+    const miss = await source.matchEnter?.(session, '/native-command', new AbortController().signal, { attachments: 0 })
 
     expect(bare).toMatchObject({ claim: { token: '/ci-deploy ', hint: '<env>' } })
     expect(argued).toMatchObject({ claim: { token: '/ci-deploy ', hint: '<env>' } })
