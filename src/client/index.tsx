@@ -761,11 +761,10 @@ ${error.stack ?? ''}`
           return []
         }
         const result = await page({ address: { kind: 'session', sessionId }, maxMessages }, hostCallSignal())
-        return result.ok ? result.value.records : []
+        if (!result.ok) throw new Error('The Host gave no page of the session.')
+        return result.value.records
       },
     })
-    // A send or a new session moves the list; the next use reads again.
-    ctx.effect(() => sessions.list.subscribe(() => { history.markStale() }), 'dsh-claude: prompt history staleness')
     // The Host's own rule (dsh-api-session-controller client/directories.ts):
     // the projected workingDirectory first; the list row's cwd is often unset.
     const cwdOf = (sessionId: string): string | undefined => {
@@ -778,15 +777,15 @@ ${error.stack ?? ''}`
     }
     const setDraft = (sessionId: string, text: string): void => { inputOf(sessionId)?.setDraft(text) }
     const search = createOverlayChannel()
-    const loadHistory = (sessionId: string): Promise<readonly string[]> => {
+    const readHistory = (sessionId: string): AsyncIterable<readonly string[]> | undefined => {
       const cwd = cwdOf(sessionId)
-      return cwd === undefined ? Promise.resolve([]) : history.load(cwd, sessionId)
+      return cwd === undefined ? undefined : history.read(cwd, sessionId)
     }
     ctx.slots.inject('shell.overlay', () => ctx.slots.register({
       name: 'shell.overlay',
       id: 'claude-history-search',
       locale: namespace,
-    }, () => <ClaudeHistorySearch t={t} channel={search} load={loadHistory} setDraft={setDraft} />))
+    }, () => <ClaudeHistorySearch t={t} channel={search} read={readHistory} setDraft={setDraft} />))
     const pending = (ctx.get('uiSession') as { pendingInteractions?: { getSnapshot(): ReadonlyMap<string, unknown> } } | undefined)?.pendingInteractions
     const owns = (sessionId: string): boolean => projections.source(sessionId).getSnapshot().owned
     const draft = (sessionId: string) => {

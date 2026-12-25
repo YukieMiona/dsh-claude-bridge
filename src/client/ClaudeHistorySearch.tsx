@@ -6,14 +6,14 @@ import type { ClaudeCodeSettingsKey } from './locales.ts'
 export interface ClaudeHistorySearchInjected {
   t: (key: ClaudeCodeSettingsKey) => string
   channel: OverlayChannel
-  /** This session's prompt history, newest first. */
-  load: (sessionId: string) => Promise<readonly string[]>
+  /** This session's prompt history, longer with each step. */
+  read: (sessionId: string) => AsyncIterable<readonly string[]> | undefined
   /** Put the prompt in the composer without sending it. */
   setDraft: (sessionId: string, text: string) => void
 }
 
 /** Ctrl+R: search the prompt history of this working directory. */
-export function ClaudeHistorySearch({ t, channel, load, setDraft }: ClaudeHistorySearchInjected) {
+export function ClaudeHistorySearch({ t, channel, read, setDraft }: ClaudeHistorySearchInjected) {
   const sessionId = useOverlayOpen(channel)
   const [entries, setEntries] = useState<readonly string[]>([])
   const [query, setQuery] = useState('')
@@ -22,9 +22,15 @@ export function ClaudeHistorySearch({ t, channel, load, setDraft }: ClaudeHistor
     setEntries([])
     if (sessionId === undefined) return
     let live = true
-    void load(sessionId).then(list => { if (live) setEntries(list) })
+    void (async () => {
+      for await (const list of read(sessionId) ?? []) {
+        // Closed: read no further.
+        if (!live) return
+        setEntries(list)
+      }
+    })()
     return () => { live = false }
-  }, [sessionId, load])
+  }, [sessionId, read])
   const items = useMemo(() => searchHistory(entries, query), [entries, query])
   if (sessionId === undefined) return null
   const close = (): void => {
