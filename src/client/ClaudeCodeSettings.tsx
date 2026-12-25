@@ -297,7 +297,8 @@ function usePluginConfig(form: PluginConfigForm | undefined): ReturnType<PluginC
 /** Schema defaults of config fields whose saved value can equal the default. */
 const CONFIG_DEFAULTS: Partial<Record<keyof PluginConfigValue, unknown>> = { model: 'default', keeper: true }
 
-export function ClaudeCodeSettings({ t, pluginConfig, openPluginPage }: ClaudeCodeSettingsInjected) {
+/** `close` comes from the Host's settings window. */
+export function ClaudeCodeSettings({ t, pluginConfig, openPluginPage, close }: ClaudeCodeSettingsInjected & { close?: () => void }) {
   const [tab, setTab] = useState<SettingsTab>('conversation')
   const [report, setReport] = useState<DoctorReport>()
   const [error, setError] = useState<RequestFailure>()
@@ -694,7 +695,7 @@ export function ClaudeCodeSettings({ t, pluginConfig, openPluginPage }: ClaudeCo
         {error === undefined ? null : <CleanFailure text={failureText('error', error)} detail={error.detail} action={{ label: t('retry'), onClick: () => { void refresh() } }} />}
       </CleanGroup>
       {openPluginPage === undefined ? null : (
-        <CleanGroup label={t('pluginUpdate')} aside={<Button size="sm" variant="outline" onClick={openPluginPage}>{t('openPluginPage')}</Button>}>{null}</CleanGroup>
+        <CleanGroup label={t('pluginUpdate')} aside={<Button size="sm" variant="outline" onClick={() => { close?.(); openPluginPage() }}>{t('openPluginPage')}</Button>}>{null}</CleanGroup>
       )}
     </>
   )
