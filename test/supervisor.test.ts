@@ -4582,6 +4582,28 @@ describe('Claude native renderer mirroring', () => {
       await runtime.dispose()
     })
 
+    const started = { type: 'stream_event', event: { type: 'message_start', message: {} } } as unknown as SDKMessage
+    const said = (text: string) => ({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text }] } }) as SDKMessage
+    const refused = { type: 'user', message: { role: 'user', content: [{ type: 'text', text: 'Stop hook feedback:\nRewrite the same reply.\n[dsh-claude replace-reply]' }] } } as SDKMessage
+
+    it.each([
+      ['a Stop hook refuses the reply after it', [delta('A longer draft of the plan.'), said('A longer draft of the plan.'), refused]],
+      ['Claude Code retries the response after it', [delta('<bro')]],
+    ])('leaves the answer whole when %s', async (_case, dropped) => {
+      const { runtime, collected, query, uuid } = await start()
+      for (const message of [started, delta('A task was stopped.'), said('A task was stopped.'), result('A task was stopped.')]) query.push(message)
+      for (const message of [started, ...dropped]) query.push(message)
+      for (const message of [started, delta('Here is the plan.'), said('Here is the plan.')]) query.push(message)
+      query.push({ ...result('Here is the plan.') as object, user_message_uuid: uuid } as SDKMessage)
+
+      const events = await collected
+      expect(events).toContainEqual({ type: 'segment-complete', text: 'A task was stopped.' })
+      expect(events.at(-1)).toEqual({ type: 'complete', text: 'Here is the plan.' })
+      const retracted = events.flatMap(event => (event.type === 'live-reset' && event.retracted !== undefined ? [event.retracted] : []))
+      expect(retracted).toEqual([dropped.length === 1 ? 4 : 27])
+      await runtime.dispose()
+    })
+
     it('stays as progress when Claude goes on to the answer', async () => {
       const { runtime, collected, query, uuid } = await start()
       query.push(delta('A task was stopped.'))

@@ -3610,8 +3610,10 @@ export class ClaudeSupervisor {
       throw new ClaudeProtocolError(`${message.title}: ${JSON.stringify(message.detail).slice(0, 1_000)}`)
     }
     active.sawActivity = true
-    if ((message.kind === 'text-delta' || message.kind === 'assistant-text' || message.kind === 'thinking' || message.kind === 'tool-call')
-      && message.parentToolUseId === undefined) await this.#settleUnattributed(active)
+    // From the start of its next request on: the marks to cut that request back
+    // to (`request`) are taken there.
+    if ((message.kind === 'text-delta' || message.kind === 'assistant-text' || message.kind === 'thinking' || message.kind === 'tool-call'
+      || (message.kind === 'request-timing' && message.phase === 'start')) && message.parentToolUseId === undefined) await this.#settleUnattributed(active)
 
     switch (message.kind) {
       case 'text-delta':
@@ -4256,6 +4258,7 @@ export class ClaudeSupervisor {
     if (held === undefined || held.settled) return
     const { text: _shown, ...rest } = held.result
     active.unattributedResult = { result: rest, settled: true }
+    active.request = undefined
     await this.#completeProgressSegment(active, held.result)
   }
 
