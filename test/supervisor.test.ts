@@ -4533,6 +4533,71 @@ describe('Claude native renderer mirroring', () => {
     await runtime.dispose()
   })
 
+  describe('an answer whose result names no prompt', () => {
+    const namesPrompts = { ...init() as object, capabilities: ['msg_lifecycle_v1'] } as SDKMessage
+    const ended = (uuid: string | undefined) => ({ type: 'command_lifecycle', command_uuid: uuid, state: 'completed', session_id: 'claude-session-1' }) as unknown as SDKMessage
+    const task = (type: 'task_started' | 'task_notification') => ({
+      type: 'system', subtype: type, task_id: 'task-1', task_type: 'local_bash', description: 'Build', status: 'completed', summary: 'built', session_id: 'claude-session-1',
+    }) as SDKMessage
+    /** All text that streams onto the page. */
+    const streamed = (events: readonly ClaudeTurnStreamEvent[]) => events.flatMap(event => (event.type === 'live-text' ? [event.text] : []))
+    const start = async () => {
+      const transport = factory()
+      const runtime = nativeRows(transport.create)
+      const collected = collect(await runtime.runTurn({ agent: fakeAgent().agent, prompt: 'tidy the root' }))
+      const query = transport.queries[0]!
+      const input = query.input[Symbol.asyncIterator]()
+      const prompt = (await input.next()).value as { uuid?: string }
+      query.push(namesPrompts)
+      return { runtime, collected, query, input, uuid: prompt.uuid }
+    }
+
+    it('is drawn once, and closes the turn', async () => {
+      const { runtime, collected, query, uuid } = await start()
+      query.push(delta('Here is the plan.'))
+      query.push(result('Here is the plan.'))
+      query.push(ended(uuid))
+
+      const events = await collected
+      expect(streamed(events)).toEqual(['Here is the plan.'])
+      expect(events.filter(event => event.type === 'live-reset')).toEqual([])
+      expect(events).toContainEqual({ type: 'blocks', blocks: [{ type: 'text', text: 'Here is the plan.' }] })
+      expect(events.at(-1)).toEqual({ type: 'complete', text: 'Here is the plan.' })
+      await runtime.dispose()
+    })
+
+    it('is drawn once when the turn then waits for a background task', async () => {
+      const { runtime, collected, query, input, uuid } = await start()
+      query.push(task('task_started'))
+      query.push({ type: 'system', subtype: 'background_tasks_changed', tasks: [{ task_id: 'task-1', task_type: 'local_bash', description: 'Build' }], session_id: 'claude-session-1' } as SDKMessage)
+      query.push(delta('Here is the plan.'))
+      query.push(result('Here is the plan.'))
+      query.push(ended(uuid))
+      query.push(task('task_notification'))
+      const report = (await input.next()).value as { uuid?: string }
+      query.push(delta('It is built.'))
+      query.push({ ...result('It is built.') as object, user_message_uuid: report.uuid } as SDKMessage)
+
+      expect(streamed(await collected)).toEqual(['Here is the plan.', 'It is built.'])
+      await runtime.dispose()
+    })
+
+    it('stays as progress when Claude goes on to the answer', async () => {
+      const { runtime, collected, query, uuid } = await start()
+      query.push(delta('A task was stopped.'))
+      query.push(result('A task was stopped.'))
+      query.push(delta('Here is the plan.'))
+      query.push({ ...result('Here is the plan.') as object, user_message_uuid: uuid } as SDKMessage)
+      query.push(ended(uuid))
+
+      const events = await collected
+      expect(streamed(events)).toEqual(['A task was stopped.', 'Here is the plan.'])
+      expect(events).toContainEqual({ type: 'segment-complete', text: 'A task was stopped.' })
+      expect(events.at(-1)).toEqual({ type: 'complete', text: 'Here is the plan.' })
+      await runtime.dispose()
+    })
+  })
+
   // The rows a real turn writes, with the step the Host closes around them,
   // must load through the Host installed on this machine (issue #57).
   it.runIf(existsSync(HOST_ENTRY))('writes rows that the installed Host loads', async () => {

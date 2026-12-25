@@ -414,10 +414,10 @@ interface ActiveTurn {
   loopTurn?: boolean
   /** When a `rate_limit_event` rejected this turn, the epoch ms the quota resets. */
   rateLimitResetAt?: number
-  /** A result that named no prompt and was shown as progress while this turn
-   *  waited for its own. Kept so the turn can still end on it if the prompt
-   *  finishes without ever being named. */
-  unattributedResult?: Extract<NormalizedSdkMessage, { kind: 'result' }>
+  /** A result that named no prompt while this turn waited for its own. The
+   *  turn ends on it when the prompt finishes without ever being named. Once
+   *  Claude goes on instead, it is settled as progress and holds no text. */
+  unattributedResult?: { result: Extract<NormalizedSdkMessage, { kind: 'result' }>; settled: boolean } | undefined
   /** Whether this turn sent Claude a prompt of its own. False for a turn that
    *  only draws a scheduler-fired turn: that turn's result is then its answer. */
   promptSent?: boolean
@@ -3435,7 +3435,9 @@ export class ClaudeSupervisor {
       const open = entry.active
       if (open !== undefined && open.unattributedResult !== undefined && open.ownedPromptUuids.has(message.commandUuid) && open.phase === 'primary') {
         this.#logger?.warn(`dsh-claude: prompt ${message.commandUuid} finished without a named result in ${entry.sessionId}; closing the turn`)
-        await this.#completeTurn(entry, open, open.unattributedResult)
+        const { result } = open.unattributedResult
+        open.unattributedResult = undefined
+        await this.#completeTurn(entry, open, result)
       }
       return
     }
@@ -3505,6 +3507,7 @@ export class ClaudeSupervisor {
       if (message.sessionId !== entry.claudeSessionId) {
         throw new ClaudeProtocolError(`Claude Code result session ${message.sessionId} does not match ${entry.claudeSessionId}`)
       }
+      await this.#settleUnattributed(active)
       // The CLI does not pass on a cross-session message's text, so the
       // transcript at least says this answer went to another session.
       if (message.origin === 'peer') {
@@ -3546,9 +3549,8 @@ export class ClaudeSupervisor {
       // the prompt every answer belongs to, so a result naming none is not
       // the answer to the prompt this turn sent.
       if (message.userMessageUuid === undefined && entry.namesPrompts && active.promptSent === true && active.phase === 'primary' && !foldedAnswer) {
-        this.#logger?.warn(`dsh-claude: a result naming no prompt arrived while ${active.promptUuid} is unanswered in ${entry.sessionId}; shown as progress`)
-        active.unattributedResult = message
-        await this.#completeProgressSegment(active, message)
+        this.#logger?.warn(`dsh-claude: a result naming no prompt arrived while ${active.promptUuid} is unanswered in ${entry.sessionId}; kept until Claude goes on or the prompt ends`)
+        active.unattributedResult = { result: message, settled: false }
         return
       }
       if (active.phase === 'waiting-tasks') {
@@ -3608,6 +3610,8 @@ export class ClaudeSupervisor {
       throw new ClaudeProtocolError(`${message.title}: ${JSON.stringify(message.detail).slice(0, 1_000)}`)
     }
     active.sawActivity = true
+    if ((message.kind === 'text-delta' || message.kind === 'assistant-text' || message.kind === 'thinking' || message.kind === 'tool-call')
+      && message.parentToolUseId === undefined) await this.#settleUnattributed(active)
 
     switch (message.kind) {
       case 'text-delta':
@@ -4242,6 +4246,17 @@ export class ClaudeSupervisor {
       ...prompt,
       ...(result.usage.outputTokens === undefined ? {} : { outputTokens: result.usage.outputTokens }),
     }
+  }
+
+  /** Claude goes on after a result that named no prompt: what that result
+   *  said was progress. Its text is on the page then, so a turn that still
+   *  ends on this result must not say it again. */
+  async #settleUnattributed(active: ActiveTurn): Promise<void> {
+    const held = active.unattributedResult
+    if (held === undefined || held.settled) return
+    const { text: _shown, ...rest } = held.result
+    active.unattributedResult = { result: rest, settled: true }
+    await this.#completeProgressSegment(active, held.result)
   }
 
   async #completeProgressSegment(
