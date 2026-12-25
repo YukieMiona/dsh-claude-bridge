@@ -824,6 +824,11 @@ describe('inputs Claude receives through the adapter after a restart', { timeout
     if (legacy) {
       const { sessionId, model, midTurn, promptUuids } = kept!.record
       writeFileSync(join(kept!.dir, 'adopt.json'), JSON.stringify({ sessionId, model, midTurn, promptUuids }))
+      // Nor did that plugin keep the ids in its sidecar.
+      const sidecar = join(root, 'sidecar', `${Buffer.from('kept-session').toString('base64url')}.json`)
+      const { received, ...older } = JSON.parse(readFileSync(sidecar, 'utf8')) as { received?: { messageIds: string[] } }
+      expect(received?.messageIds).toEqual(['deploy-x'])
+      writeFileSync(sidecar, JSON.stringify(older))
     }
     // The restart takes a moment: messages typed after it are newer than the record.
     await sleep(30)

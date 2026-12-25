@@ -7,6 +7,7 @@ import type { Options, Query, SDKMessage, SDKUserMessage } from '@anthropic-ai/c
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { AsyncQueue } from '../src/async-queue.ts'
+import { turnInputs } from '../src/prompt-sources.ts'
 import { mountClaudeSteering } from '../src/steering.ts'
 import { ClaudeSupervisor, type ClaudeQueryFactory, type ClaudeTurnStreamEvent } from '../src/supervisor.ts'
 import { WorkflowTranscripts } from '../src/workflow-transcripts.ts'
@@ -61,10 +62,10 @@ afterEach(async () => {
   await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })))
 })
 
-/** One DSH session on the plugin, with the steering bridge mounted. */
-function open() {
-  const root = join(tmpdir(), `dsh-claude-prepare-${randomUUID()}`)
-  roots.push(root)
+/** One DSH session on the plugin, with the steering bridge mounted. The same
+ *  `root` again is the next Host process. */
+function open(root = join(tmpdir(), `dsh-claude-prepare-${randomUUID()}`)) {
+  if (!roots.includes(root)) roots.push(root)
   const queries: FakeQuery[] = []
   const create: ClaudeQueryFactory = ({ prompt, options }) => {
     const query = new FakeQuery(prompt as AsyncIterable<SDKUserMessage>, options)
@@ -123,7 +124,7 @@ function open() {
     host.endTurn()
     return query
   }
-  return { host, supervisor, sidecar, queries, startTurn, send, steer, idleClaude }
+  return { root, host, supervisor, sidecar, queries, startTurn, send, steer, idleClaude }
 }
 
 /** How a turn ended, with its closing text. */
@@ -282,5 +283,75 @@ describe('a Stop while a background command runs', () => {
     expect(session.queries).toHaveLength(1)
     query.push(result('went on', query.sent[2]!.uuid))
     expect(await next.events).toBe('completed: went on')
+  })
+})
+
+describe('a restart that leaves no keeper record, with no answer in view', () => {
+  const started = (promptUuid: string) => ({
+    type: 'command_lifecycle', command_uuid: promptUuid, state: 'started', session_id: 'claude-1',
+  }) as unknown as SDKMessage
+  const failed = (promptUuid: string) => ({
+    type: 'result', subtype: 'error_during_execution', is_error: true, session_id: 'claude-1', errors: ['API Error 429 rate limit'],
+    total_cost_usd: 0, usage: { input_tokens: 1, output_tokens: 1 }, user_message_uuid: promptUuid,
+  }) as unknown as SDKMessage
+  const resumeNotice = () => ({
+    id: randomUUID(), role: 'user', content: [{ type: 'text', text: 'the Host restarted' }], source: { kind: 'session-auto-resume' },
+  }) as unknown as UserMessage
+
+  /** One turn as the adapter asks for it: every message after the last answer. */
+  const run = (session: ReturnType<typeof open>, view: UserMessage[]) => {
+    session.host.agent.followup(view.at(-1)!)
+    session.host.startTurn()
+    const parts = turnInputs(view).map(message => ({
+      id: message.id as string,
+      prompt: textOf(message as UserMessage)!,
+      ...((message.source as { kind?: string }).kind === 'session-auto-resume' ? { autoResume: true as const } : {}),
+    }))
+    return drain(session.supervisor.runTurn({
+      agent: session.host.agent, messageId: parts.at(-1)!.id, model: 'default',
+      inputs: { parts, compose: fresh => fresh.map(part => part.prompt).join(' | ') },
+    }))
+  }
+
+  it('sends only the notice of the restart when Claude had the prompt', async () => {
+    const first = open()
+    const prompt = pageMessage('publish the release')
+    void run(first, [prompt])
+    await vi.waitFor(() => { expect(first.queries[0]?.read).toEqual(['publish the release']) })
+    first.queries[0]!.push(init())
+    first.queries[0]!.push(started(first.queries[0]!.sent[0]!.uuid!))
+    await allRead(first.queries[0]!)
+    await settle()
+
+    const second = open(first.root)
+    void run(second, [prompt, resumeNotice()])
+    await vi.waitFor(() => { expect(second.queries[0]?.read).toEqual(['the Host restarted']) })
+    expect(second.queries[0]!.options.resume).toBe('claude-1')
+  })
+
+  it.each([
+    ['the turn starts Claude', false],
+    ['Claude started before the turn', true],
+  ] as const)('sends only the new prompt after turns that failed, when %s', async (_name, early) => {
+    const first = open()
+    const view: UserMessage[] = []
+    for (const [at, text] of ['one', 'two'].entries()) {
+      view.push(pageMessage(text))
+      const turn = run(first, view)
+      await vi.waitFor(() => { expect(first.queries[0]?.sent).toHaveLength(at + 1) })
+      const query = first.queries[0]!
+      if (at === 0) query.push(init())
+      query.push(started(query.sent[at]!.uuid!))
+      query.push(failed(query.sent[at]!.uuid!))
+      await turn
+      first.host.endTurn({ kind: 'error' })
+    }
+    await first.supervisor.dispose()
+
+    const second = open(first.root)
+    if (early) expect(await second.supervisor.warm(second.host.agent, 'default')).toBe(true)
+    view.push(pageMessage('three'))
+    void run(second, view)
+    await vi.waitFor(() => { expect(second.queries[0]?.read).toEqual(['three']) })
   })
 })

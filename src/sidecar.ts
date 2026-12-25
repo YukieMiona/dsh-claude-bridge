@@ -48,6 +48,9 @@ const TRIMMED_ACTIVITIES = 9_000
 const TEXT_FLUSH_MS = 150
 /** A suggestion is one short prompt; anything longer is not worth ghosting. */
 const MAX_PROMPT_SUGGESTION_CHARS = 1_000
+/** Only messages after the last answer are ever looked up, so the newest ids
+ *  are enough: one turn takes at most 64 steered messages. */
+const MAX_RECEIVED_MESSAGES = 128
 
 export interface ClaudeSidecarProjection {
   readonly schemaVersion: typeof SIDECAR_SCHEMA_VERSION
@@ -62,6 +65,14 @@ export interface ClaudeSidecarProjection {
   /** Claude Code's guess at the user's next prompt, offered as ghost text in
    *  the composer until the next turn starts. */
   readonly promptSuggestion?: string
+  /** The DSH messages that Claude session has, oldest first. A Host that ended
+   *  without a keeper record leaves no other trace of them. */
+  readonly received?: ClaudeReceivedMessages
+}
+
+export interface ClaudeReceivedMessages {
+  readonly claudeSessionId: string
+  readonly messageIds: readonly string[]
 }
 
 /** Change notification published to live subscribers after each accepted write.
@@ -123,6 +134,14 @@ function binding(value: unknown): ClaudeSessionBoundEvent | undefined {
     cwd: input.cwd,
     ...(input.cliVersion === undefined ? {} : { cliVersion: input.cliVersion }),
   }
+}
+
+/** An unreadable list counts as none: its messages then go to Claude again. */
+function received(value: unknown): ClaudeReceivedMessages | undefined {
+  const input = record(value)
+  if (input === undefined || !string(input.claudeSessionId, 512) || !Array.isArray(input.messageIds)
+    || !input.messageIds.every(id => string(id, 512))) return undefined
+  return { claudeSessionId: input.claudeSessionId, messageIds: input.messageIds.slice(-MAX_RECEIVED_MESSAGES) }
 }
 
 // Keyed by the type so a new kind cannot be written without being readable:
@@ -227,6 +246,7 @@ function parseProjection(value: unknown, split: boolean): ClaudeSidecarProjectio
   const parsedBinding = input.binding === undefined ? undefined : binding(input.binding)
   const parsedTasks = input.tasks === undefined ? undefined : tasks(input.tasks)
   const parsedRewind = input.rewind === undefined ? undefined : rewind(input.rewind)
+  const parsedReceived = received(input.received)
   if (input.permissionMode !== undefined && !isClaudePermissionMode(input.permissionMode)) {
     throw new Error('dsh-claude: invalid sidecar permission mode')
   }
@@ -247,6 +267,7 @@ function parseProjection(value: unknown, split: boolean): ClaudeSidecarProjectio
     ...(parsedRewind === undefined ? {} : { rewind: parsedRewind }),
     ...(input.permissionMode === undefined ? {} : { permissionMode: input.permissionMode }),
     ...(input.promptSuggestion === undefined ? {} : { promptSuggestion: input.promptSuggestion }),
+    ...(parsedReceived === undefined ? {} : { received: parsedReceived }),
   }
 }
 
@@ -740,6 +761,12 @@ export class ClaudeSidecarRepository {
       ...current,
       activities: mergeActivities(current.activities, [normalized]),
     }), false, { kind: 'activity', activity: normalized }, timing)
+  }
+
+  /** Keep which DSH messages a Claude session has. */
+  writeReceived(sessionId: string, claudeSessionId: string, messageIds: readonly string[]): Promise<ClaudeSidecarProjection> {
+    const value = received({ claudeSessionId, messageIds })
+    return this.#update(sessionId, current => (value === undefined ? current : { ...current, received: value }), true)
   }
 
   /** Record the mode the selector picked. No delta: the projection carries

@@ -51,7 +51,7 @@ import { PlanFeedbackGate } from './plan-feedback.ts'
 import { createUserQuestionBridge } from './user-question.ts'
 import type { ClaudeRegionBlockedError, RegionGate, RegionWatch } from './region-gate.ts'
 import { rewoundMessageIds } from './rewind.ts'
-import { ClaudeSidecarRepository } from './sidecar.ts'
+import { ClaudeSidecarRepository, type ClaudeSidecarProjection } from './sidecar.ts'
 import { claudePermissionMode, type ClaudePermissionMode, type ClaudePermissionSelector } from './permission-mode.ts'
 import { normalizeSdkMessage, type NormalizedSdkMessage } from './sdk-messages.ts'
 import { NativeToolRows, type NativeRowsSupport, type ProseBlock } from './native-tool-rows.ts'
@@ -1017,6 +1017,7 @@ export class ClaudeSupervisor {
    *  record said so, or a turn chose not to send them to that conversation.
    *  An id counts as received only by the conversation it is listed under.
    *  The same conversation resumed (--resume) has them; a new one does not.
+   *  Kept in the sidecar too, for a Host that ends without a keeper record.
    *  Bounded, oldest out. */
   readonly #received = new Map<string, Set<string>>()
   /** DSH sessions whose Claude this Host took over mid-turn from a keeper,
@@ -1413,7 +1414,7 @@ export class ClaudeSupervisor {
       // A record without ids (a plugin before 2026-12-13) cannot tell whether
       // its Claude started the cut-short turn. Its parts go again: a part sent
       // twice is recoverable, a part never sent is lost (L3, F4).
-      if (record.messageIds !== undefined && record.claudeSessionId !== undefined) this.#receive(record.claudeSessionId, record.messageIds)
+      if (record.messageIds !== undefined && record.claudeSessionId !== undefined) this.#receive(record.sessionId, record.claudeSessionId, record.messageIds)
       removeAdoptRecord(dir)
     }
   }
@@ -1893,18 +1894,29 @@ export class ClaudeSupervisor {
   }
 
   /** Note that the Claude session `conversation` has these DSH messages. */
-  #receive(conversation: string | undefined, ids: Iterable<string>): void {
+  #receive(sessionId: string, conversation: string | undefined, ids: Iterable<string>): void {
     if (conversation === undefined) return
+    let added = false
     let received = this.#received.get(conversation)
     if (received === undefined) {
       this.#received.set(conversation, received = new Set())
       if (this.#received.size > MAX_STEERED_MESSAGE_IDS) this.#received.delete(this.#received.keys().next().value!)
     }
     for (const id of ids) {
-      received.delete(id)
+      if (!received.delete(id)) added = true
       received.add(id)
       if (received.size > MAX_STEERED_MESSAGE_IDS) received.delete(received.values().next().value!)
     }
+    if (!added) return
+    void this.#sidecar.writeReceived(sessionId, conversation, [...received]).catch((error: unknown) => {
+      this.#logger?.warn(`dsh-claude: could not keep which messages Claude has in ${sessionId}: ${error instanceof Error ? error.message : String(error)}`)
+    })
+  }
+
+  /** What the bound Claude session has, as an earlier Host kept it: all that
+   *  is left when that Host ended without a keeper record. */
+  #restoreReceived(sessionId: string, { binding, received }: ClaudeSidecarProjection): void {
+    if (received !== undefined && received.claudeSessionId === binding?.claudeSessionId) this.#receive(sessionId, received.claudeSessionId, received.messageIds)
   }
 
   /** The CLI took the prompt `uuid` (it started or answered its turn), so
@@ -1917,12 +1929,12 @@ export class ClaudeSupervisor {
     if (ids === undefined || entry.claudeSessionId === undefined) return
     entry.pendingIds.delete(uuid)
     entry.initUnsure.delete(uuid)
-    this.#receive(entry.claudeSessionId, ids)
+    this.#receive(entry.sessionId, entry.claudeSessionId, ids)
   }
 
   /** A keeper's record: what its Claude holds, bound to its Claude session. */
   #restoreKept(entry: SupervisorEntry, record: KeeperAdoptRecord, writtenAt: number): void {
-    if (record.messageIds !== undefined) this.#receive(record.claudeSessionId ?? this.#conversationOf(entry), record.messageIds)
+    if (record.messageIds !== undefined) this.#receive(entry.sessionId, record.claudeSessionId ?? this.#conversationOf(entry), record.messageIds)
     else if (record.midTurn) this.#legacyKept.set(entry.sessionId, writtenAt)
     for (const pending of record.pendingIds ?? []) entry.pendingIds.set(pending.uuid, pending.ids)
     if (record.midTurn) {
@@ -2223,6 +2235,7 @@ export class ClaudeSupervisor {
         const projection = await this.#sidecar.read(sessionId)
         timing.initialReadMs = performance.now() - reading
         const conversation = projection.rewind?.pending === undefined ? projection.binding?.claudeSessionId : undefined
+        this.#restoreReceived(sessionId, projection)
         const received = conversation === undefined ? undefined : this.#received.get(conversation)
         if (received !== undefined && parts.every(part => part.id !== undefined && (received.has(part.id) || this.#handledFollowups.has(part.id)))) {
           return this.#closedTurn(sessionId, ALREADY_SENT_TO_CLAUDE)
@@ -2296,7 +2309,7 @@ export class ClaudeSupervisor {
       fresh.push(part)
     }
     if (droppedResume) this.#keptMidTurn.delete(sessionId)
-    this.#receive(conversation, legacy)
+    this.#receive(sessionId, conversation, legacy)
     // The ids this turn does not send: the conversation has them, or must
     // not get them (a label, the auto-resume of a turn it goes on with). An
     // id this process holds unacknowledged is not one: only the CLI's
@@ -2311,7 +2324,7 @@ export class ClaudeSupervisor {
     const drawOnly = fresh.length === 0 && (entry.adoption !== undefined || tookOverMidTurn)
     const idle = entry
     const closeAsSent = (): AsyncIterable<ClaudeTurnStreamEvent> => {
-      this.#receive(conversation, notSent)
+      this.#receive(sessionId, conversation, notSent)
       // A taken-over keeper waits for its first turn to read its output:
       // let the pump go on, and let the idle reaper end it later (S11).
       idle.releasePump?.()
@@ -2577,7 +2590,7 @@ export class ClaudeSupervisor {
     // the earlier Host sent.
     if (drawOnly) for (const uuid of keptPromptUuids) active.ownedPromptUuids.add(uuid)
     if (drawOnly || active.aborted) {
-      this.#receive(conversation, notSent)
+      this.#receive(sessionId, conversation, notSent)
       return active.output
     }
     // Composed only now: review comments and runtime context go with a
@@ -2604,7 +2617,7 @@ export class ClaudeSupervisor {
     active.promptSent = true
     active.ownedPromptUuids.add(promptUuid)
     entry.sentPrompts.add(promptUuid)
-    this.#receive(conversation, notSent)
+    this.#receive(sessionId, conversation, notSent)
     const sentIds = fresh.flatMap(part => (part.id === undefined ? [] : [part.id]))
     if (sentIds.length > 0) entry.pendingIds.set(promptUuid, sentIds)
     // A draw-only turn has no prompt. Do not attribute replayed output to new input.
@@ -3082,6 +3095,7 @@ export class ClaudeSupervisor {
     const projection = await this.#sidecar.importLegacy(sessionId, agent.session.snapshotEvents())
     if (timing) timing.legacyImportMs = (timing.legacyImportMs ?? 0) + (performance.now() - importing)
     if (signalAborted(signal) || signalAborted(cancellationSignal)) throw abortFailure()
+    this.#restoreReceived(sessionId, projection)
     const binding = projection.binding
     // A rewound session resumes at the kept turn's chain anchor, or drops its
     // binding entirely when the rewind discarded every turn. The truncating
