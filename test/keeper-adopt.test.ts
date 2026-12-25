@@ -16,6 +16,8 @@ import { readKeeperInfo } from '../src/keeper-client.ts'
 import { ClaudeRegionBlockedError, RegionGate } from '../src/region-gate.ts'
 import { detachedKeepers, KeeperClaudeProcess } from '../src/keeper-spawn.ts'
 import { ClaudeSidecarRepository } from '../src/sidecar.ts'
+import { mountClaudeSteering } from '../src/steering.ts'
+import { HeldSidecar } from './fixtures/held-sidecar.ts'
 import { HostProcess, pageMessage, textOf } from './fixtures/host-queue.ts'
 import { closeTraceServers, proxyServer, traceServer } from './region-trace.ts'
 import { ClaudeSupervisor, MAX_STEERED_PROMPTS_PER_TURN, type ClaudeQueryFactory, type ClaudeTurnStreamEvent } from '../src/supervisor.ts'
@@ -118,6 +120,7 @@ function harness(root: string, hostStopping = false, harnessOptions: HarnessOpti
     }),
   } as unknown as Agent
   const warnings: string[] = []
+  const sidecar = new HeldSidecar({ root: join(root, 'sidecar') })
   const supervisor = new ClaudeSupervisor({
     runtime: { spawn: () => { throw new Error('the keeper path must not use the Host runtime') } },
     ...(harnessOptions.regionGate === undefined ? {} : { regionGate: harnessOptions.regionGate }),
@@ -135,13 +138,13 @@ function harness(root: string, hostStopping = false, harnessOptions: HarnessOpti
       ...(harnessOptions.scheduledTurnAdoptionTimeoutMs === undefined ? {} : { scheduledTurnAdoptionTimeoutMs: harnessOptions.scheduledTurnAdoptionTimeoutMs }),
     },
     queryFactory: create,
-    sidecar: new ClaudeSidecarRepository({ root: join(root, 'sidecar') }),
+    sidecar,
     resolveAgent: id => (id === 'kept-session' ? agent : undefined),
     hostStopping: () => hostStopping,
     logger: { warn: message => { warnings.push(message) } },
   })
   supervisors.push(supervisor)
-  return { supervisor, queries, agent, followups, warnings, events }
+  return { supervisor, queries, agent, followups, warnings, events, sidecar }
 }
 
 function fixtureRoot(): string {
@@ -302,6 +305,33 @@ describe('Claude across a Host restart', { timeout: 20_000 }, () => {
     expect(JSON.stringify(second.queries[0]!.sent.map(item => item.message.content))).toContain('beta please')
     expect(second.queries[0]!.sent).toHaveLength(1)
     expect(secondHost.waiting).toEqual([])
+  })
+
+  it('gives a message back that was steered before the prompt of the turn reached Claude', async () => {
+    const root = fixtureRoot()
+    const first = harness(root)
+    const firstHost = new HostProcess([], { agent: first.agent }).open()
+    const noFiles = { imageLimits: { maxImagesPerMessage: 4 }, readImage: vi.fn(), fileHostPath: vi.fn() } as never
+    mountClaudeSteering(firstHost.ctx, first.supervisor, noFiles, () => false, message => { throw new Error(message) })
+    firstHost.agent.followup(pageMessage('work on it'))
+    const alpha = firstHost.startTurn()!
+    const held = first.sidecar.hold()
+    const turn = first.supervisor.runTurn({ agent: first.agent, prompt: 'work on it', messageId: alpha.id as string, model: 'default' }).then(drain).catch(() => undefined)
+    await held.reached
+    firstHost.agent.inbox.append('next-step', pageMessage('beta please'))
+    await new Promise(resolve => setTimeout(resolve, 50))
+    firstHost.stop()
+    const unloading = first.supervisor.dispose()
+    held.release()
+    await unloading
+    await turn
+    expect(first.queries[0]!.sent).toEqual([])
+
+    const second = harness(root)
+    const secondHost = new HostProcess(firstHost.log, { agent: second.agent }).open()
+    await second.supervisor.adoptKeepers(async () => second.agent, join(root, 'keepers'))
+    // Claude is idle, so no turn is asked for in front of the message.
+    expect(secondHost.waiting).toEqual(['beta please'])
   })
 
   it('attaches to a kept Claude and draws its turn while the region is unknown', async () => {
@@ -923,6 +953,67 @@ describe('inputs Claude receives through the adapter after a restart', { timeout
     })
   })
 
+  it.each([
+    ['DSH stops', 'a later prompt', true, true],
+    ['DSH stops', 'the first prompt', true, false],
+    ['the plugin unloads', 'a later prompt', false, true],
+    ['the plugin unloads', 'the first prompt', false, false],
+  ] as const)('when %s before %s of a session reached Claude, sends it once after the restart', async (_end, _prompt, stopping, answeredBefore) => {
+    const root = fixtureRoot()
+    const log = sessionLog()
+    const first = harness(root, stopping, { events: log.events })
+    const history: unknown[] = []
+    if (answeredBefore) {
+      history.push(log.say('q-1', 'q'))
+      const answered = collect(adapterFor(first).stream(request(history)))
+      await until(() => first.queries[0]?.sent.length === 1)
+      first.queries[0]!.push(init)
+      first.queries[0]!.push(result('a', first.queries[0]!.sent[0]!.uuid!))
+      await answered
+      history.push(reply('a-1', 'a'))
+    }
+    history.push(log.say('deploy-x', 'deploy X'))
+    const held = first.sidecar.hold()
+    const abort = new AbortController()
+    const turn = collect(adapterFor(first).stream(request(history, abort.signal))).catch(() => undefined)
+    await held.reached
+    if (stopping) abort.abort({ kind: 'disposed' })
+    const unloading = first.supervisor.dispose()
+    held.release()
+    await unloading
+    await turn
+
+    const second = harness(root, false, { events: log.events })
+    await second.supervisor.adoptKeepers(async () => second.agent, join(root, 'keepers'))
+    await sleep(300)
+    // Claude is idle: a turn that waits for its work would never end.
+    expect(second.followups).toEqual([])
+    history.push(log.say('resume-1', AUTO_TEXT, 'session-auto-resume'))
+    const resumed = collect(adapterFor(second).stream(request(history)))
+    await until(() => second.queries[0]!.sent.length === 1)
+    second.queries[0]!.push(init)
+    second.queries[0]!.push(result('deployed', second.queries[0]!.sent[0]!.uuid!))
+    expect(JSON.stringify(await resumed)).toContain('deployed')
+    // The same Claude, which gets the prompt for the first time now.
+    expect(second.queries).toHaveLength(1)
+    expect([first, second].flatMap(everythingSent).filter(text => text.includes('deploy X'))).toHaveLength(1)
+  })
+
+  it('does not count a turn as kept before its prompt reached Claude, so the idle restart waits for it', async () => {
+    const root = fixtureRoot()
+    const first = harness(root)
+    const held = first.sidecar.hold()
+    const turn = first.supervisor.runTurn({ agent: first.agent, prompt: 'work on it', model: 'default' })
+    await held.reached
+    const [snapshot] = first.supervisor.snapshots()
+    held.release()
+    await turn
+    expect(snapshot).toMatchObject({ state: 'running' })
+    expect(snapshot!.keptTurn).toBeUndefined()
+    expect(first.supervisor.snapshots()[0]!.keptTurn).toBe(true)
+    await first.supervisor.disposeSession('kept-session')
+  })
+
   it('draws the kept turn of a first prompt while the region is unknown', async () => {
     const root = fixtureRoot()
     const { promptUuid, log, DEPLOY } = await keptDeployX(root, false)
@@ -937,6 +1028,42 @@ describe('inputs Claude receives through the adapter after a restart', { timeout
     second.queries[0]!.push(result('done after the restart', promptUuid))
     expect(JSON.stringify(await drawn)).toContain('done after the restart')
     expect(everythingSent(second)).toEqual([])
+  })
+
+  it.each([
+    ['the adoption pass waits for the kept Claude', 'adoption'],
+    ['a user turn that takes it over waits for the kept Claude', 'takeover'],
+    ['a user turn that takes it over is prepared', 'prepared'],
+  ] as const)('leaves a kept Claude as working when the plugin unloads while %s', async (_moment, moment) => {
+    const root = fixtureRoot()
+    const { promptUuid, log, Q, A, DEPLOY } = await keptDeployX(root, false)
+    let ready = (): void => {}
+    const second = harness(root, false, {
+      events: log.events,
+      onQuery: query => {
+        if (moment === 'prepared') return
+        const answer = query.initializationResult.getMockImplementation()!
+        query.initializationResult.mockImplementation(async () => {
+          await new Promise<void>(resolve => { ready = resolve })
+          return answer()
+        })
+      },
+    })
+    const held = second.sidecar.hold()
+    const NEW = log.say('n-1', 'and also Y')
+    const working = moment === 'adoption'
+      ? second.supervisor.adoptKeepers(async () => second.agent, join(root, 'keepers'))
+      : collect(adapterFor(second).stream(request([Q, A, DEPLOY, NEW]))).catch(() => undefined)
+    if (moment === 'prepared') await held.reached
+    else await until(() => second.queries[0]?.initializationResult.mock.calls.length === 1 && second.supervisor.snapshots().length === 1)
+    const unloading = second.supervisor.dispose()
+    ready()
+    held.release()
+    await unloading
+    await working
+    expect(everythingSent(second)).toEqual([])
+    const [left] = detachedKeepers(join(root, 'keepers'))
+    expect(left!.record).toMatchObject({ midTurn: true, messageIds: ['deploy-x'], promptUuids: [promptUuid] })
   })
 
   it('S9: keeps a queued review comment through a draw-only turn, for the next real prompt', async () => {

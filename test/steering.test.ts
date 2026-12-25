@@ -58,7 +58,7 @@ function mount(
   }
   const dispose = mountClaudeSteering(
     ctx as never,
-    supervisor as never,
+    { turnPrepared: () => undefined, ...supervisor } as never,
     attachments as never,
     () => native,
     message => { warnings.push(message) },
@@ -186,7 +186,7 @@ describe('steering bridge', () => {
     const warnings: string[] = []
     mountClaudeSteering(
       { on: (_event: string, handler: typeof listener) => { listener = handler; return () => {} } } as never,
-      { canSteer: () => true, deliverSteering } as never,
+      { canSteer: () => true, turnPrepared: () => undefined, deliverSteering } as never,
       { imageLimits: { maxImagesPerMessage: 4 }, readImage: vi.fn(), fileHostPath: vi.fn() } as never,
       () => false,
       message => { warnings.push(message) },

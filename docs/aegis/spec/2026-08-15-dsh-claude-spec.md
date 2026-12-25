@@ -170,6 +170,13 @@ stays binding metadata, never a replacement launch cwd or permission root. See
 [the SDK session reference](https://code.claude.com/docs/en/agent-sdk/sessions)
 and the pinned SDK's `SDKSystemMessage` documentation.
 
+A turn is `preparing` from its admission until its prompt is written, or until it draws a turn that Claude already runs. The worktree snapshot can make this take seconds. In this phase Claude has nothing of the turn:
+
+- a steered message waits in the DSH queue and follows the prompt of the turn
+- a result does not end the turn
+- a Stop sends no prompt; it interrupts Claude only when Claude runs a turn of its own
+- the keeper record does not count the turn as work, so the next Host opens no turn for it and sends the prompt
+
 A crash before the request is accepted may fail normally. A crash after any Claude activity or permission/tool evidence marks the run `outcome-unknown` and requires a new human prompt.
 
 ### 3.3 Prompt mapping
