@@ -12,10 +12,11 @@
  *  sends a wider slice of session text than a title to another provider.
  *
  *  The turn loads no settings file, so that no hook, plugin or rule of the
- *  user runs in it. It takes the endpoint and the credentials that a
- *  conversation ends up with: those of the process environment, with those of
- *  the user settings over them. Without them the session text would go to
- *  another provider than the one the user set up.
+ *  user runs in it. It takes the endpoint, the credentials and the proxy that
+ *  a conversation ends up with: the process environment without the
+ *  credentials of the Host, with those of the user settings over it. Without
+ *  them the session text would go to another provider than the one the user
+ *  set up; with a credential of the Host it would go to that account.
  *
  *  Behind a gateway the `haiku` alias can name a routing group that also
  *  serves other upstreams. So the recap then asks for magpie's subscription
@@ -29,6 +30,7 @@ import { RECAP_RECORD_TYPE, type RecapRouteChoice } from './constants.ts'
 import { redactText } from './events.ts'
 import { attemptController, goRoute } from './go-route.ts'
 import { SESSION_TITLE_GO_MODEL, SESSION_TITLE_MODEL } from './session-title.ts'
+import { scrubClaudeSpawnEnv } from './spawn.ts'
 import { SCHEDULED_TURN_ALREADY_SHOWN } from './supervisor.ts'
 
 /** Lines the plugin writes in place of an answer; they report no work. */
@@ -59,10 +61,17 @@ export interface RecapRoute {
  *  `auto/` group ids may pick another provider. */
 export const GATEWAY_RECAP_MODEL = 'claude/claude-haiku-5-5'
 
-/** Variables that pick the endpoint or the credentials of a Claude Code turn. */
-const ROUTE_VARIABLE = /^(?:ANTHROPIC_|AWS_|GOOGLE_|VERTEX_|CLOUD_ML_REGION$|CLAUDE_CODE_(?:USE_|SKIP_\w+_AUTH$|OAUTH_TOKEN$))/u
+/** Variables that pick the endpoint, the credentials or the proxy of a Claude Code turn. */
+const ROUTE_VARIABLE = /^(?:ANTHROPIC_|AWS_|AZURE_|GOOGLE_|VERTEX_|CLOUD_ML_REGION$|CLAUDE_CODE_(?:USE_|SKIP_\w+_AUTH$|OAUTH_TOKEN$)|(?:HTTPS?|NO)_PROXY$|(?:https?|no)_proxy$)/u
 /** Those of them that put another model behind an alias. */
 const MODEL_VARIABLE = /^ANTHROPIC_(?:MODEL$|SMALL_FAST_MODEL|DEFAULT_)/u
+
+/** Whether the turn goes to a gateway: not to the API itself, nor to a cloud
+ *  provider, which Claude Code takes first. */
+function throughGateway(env: Readonly<Record<string, string | undefined>>): boolean {
+  if (['BEDROCK', 'VERTEX', 'FOUNDRY'].some(name => env[`CLAUDE_CODE_USE_${name}`])) return false
+  return Boolean(env.ANTHROPIC_BASE_URL) && !/^https:\/\/api\.anthropic\.com(?:[:/]|$)/u.test(env.ANTHROPIC_BASE_URL!)
+}
 
 /** The routes tried in order: the user's own Claude setup, after the OpenCode Go
  *  route when that is the choice and its key is set up here. */
@@ -72,13 +81,13 @@ export function recapRoutes(
   base: NodeJS.ProcessEnv = process.env,
 ): RecapRoute[] {
   const settings = Object.entries(userSettingsEnv(settingsFile)).filter(([name]) => ROUTE_VARIABLE.test(name))
-  const env: Record<string, string | undefined> = { ...base, ...Object.fromEntries(settings), OPENVIKING_MEMORY_ENABLED: '0' }
-  const go = choice === 'opencode-go' ? goRoute(SESSION_TITLE_GO_MODEL, env) : undefined
+  const env: Record<string, string | undefined> = { ...scrubClaudeSpawnEnv(base), ...Object.fromEntries(settings), OPENVIKING_MEMORY_ENABLED: '0' }
+  const go = choice === 'opencode-go' ? goRoute(SESSION_TITLE_GO_MODEL, base) : undefined
   if (choice === 'opencode-go' && go === undefined) {
     console.warn('dsh-claude: recaps are set to OpenCode Go, but CLAUDE_GO_KEY_FILE gives no key; Claude writes this one')
   }
   const first = go === undefined ? [] : [go]
-  if (!env.ANTHROPIC_BASE_URL) return [...first, { model: AWAY_RECAP_MODEL, env }]
+  if (!throughGateway(env)) return [...first, { model: AWAY_RECAP_MODEL, env }]
   const pinned = Object.fromEntries(Object.entries(env).filter(([name]) => !MODEL_VARIABLE.test(name)))
   return [...first, { model: GATEWAY_RECAP_MODEL, env: pinned }]
 }
