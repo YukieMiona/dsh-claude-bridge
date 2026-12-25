@@ -456,7 +456,7 @@ each record.
 
 The initial global field is `outputStyle`. Read its current value from `~/.claude/settings.json`, enumerate built-in styles plus bounded names from `~/.claude/output-styles/*.md`, and update only that field while preserving all unknown settings. Selecting Default removes the override. Serialize updates, reject malformed or unlisted values, limit settings/style/request sizes, and replace the settings file atomically with user-only permissions. Never return style prompt bodies or unrelated settings. Output-style changes apply only to newly created Claude sessions.
 
-Plugin updates must install the registry's validated latest version explicitly rather than relying on the profile's existing semver range, then verify both the profile dependency and installed package manifests before reporting success. When the public Desktop actions service is available, a verified update schedules a controlled Desktop restart so both Host and Client reload the installed package; other Hosts require a manual restart. Linked, ambiguous, and unsupported sources remain non-updatable.
+DSH updates this plugin on its own page "Plugins". The plugin has no route that installs packages. Its settings open that page through the optional service `pluginNavigation`.
 
 ## 6. Failure and Recovery
 
@@ -490,7 +490,6 @@ Plugin updates must install the registry's validated latest version explicitly r
 ### 8.1 Automated
 
 - executable resolution and version parsing
-- exact-version plugin updates, post-install manifest verification, and no-op update rejection
 - global-settings registry validation, bounded output-style discovery, atomic merge writes, malformed input, and concurrent updates
 - newest-direct-message resolution for text-only, pure-image, interleaved text/image, and multiple-image input
 - attachment media/count/byte/pixel/dimension limits, verified reads, bounded errors, and cancellation

@@ -92,11 +92,11 @@ const config = {
 let root: Root | undefined
 let host: HTMLElement | undefined
 
-async function render(): Promise<HTMLElement> {
+async function render(openPluginPage?: () => void, close?: () => void): Promise<HTMLElement> {
   host = document.createElement('div')
   document.body.appendChild(host)
   root = createRoot(host)
-  await act(async () => { root!.render(<ClaudeCodeSettings t={t as never} pluginConfig={config} />) })
+  await act(async () => { root!.render(<ClaudeCodeSettings t={t as never} pluginConfig={config} openPluginPage={openPluginPage} {...(close === undefined ? {} : { close })} />) })
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
   return host
 }
@@ -139,6 +139,22 @@ describe('settings page layouts', () => {
     await act(async () => { (page.querySelector('#dshc-settings-tab-runtime') as HTMLElement).click() })
     expect(page.querySelector('[role=alert]')?.textContent).toContain('https://code.claude.com/docs/en/terminal-guide')
     read.mockImplementation(real)
+  })
+
+  it('closes the settings window and opens the page of the Host that updates the plugin, and shows no button without that page', async () => {
+    const steps: string[] = []
+    const open = (): void => { steps.push('open') }
+    const button = async (page: HTMLElement): Promise<HTMLElement | undefined> => {
+      await act(async () => { (page.querySelector('#dshc-settings-tab-runtime') as HTMLElement).click() })
+      return [...page.querySelectorAll('button')].find(node => node.textContent === en.openPluginPage)
+    }
+    const page = await render(open, () => { steps.push('close') })
+    const shown = await button(page)
+    await act(async () => { shown!.click() })
+    expect(steps).toEqual(['close', 'open'])
+    act(() => { root!.unmount() })
+    page.remove()
+    expect(await button(await render())).toBeUndefined()
   })
 
   it('marks the rows that reload the plugin with the reload clock, not a description', async () => {
