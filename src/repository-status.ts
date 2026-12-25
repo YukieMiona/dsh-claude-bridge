@@ -850,7 +850,7 @@ export class RepositoryStatusService {
     const known = this.#diffs.get(cwd)
     if (key !== undefined && known?.key === key && known.expiresAt > Date.now()) return known.value
     const startedAt = Date.now()
-    const value = await this.#diff(cwd, git, base, signal)
+    const value = await this.#diff(root, git, base, signal)
     // A diff cut short by the clock is worth another try; one that is
     // truncated for what the checkout holds comes out the same again.
     const cutShort = signal?.aborted === true || Date.now() - startedAt >= GIT_TIMEOUT_MS
@@ -859,14 +859,16 @@ export class RepositoryStatusService {
     return value
   }
 
-  async #diff(cwd: string, git: string, base: string, signal?: AbortSignal): Promise<RepositoryDiffStatus | undefined> {
+  /** Read from the root: in a folder below it, Git lists only the new files of
+   *  that folder, and names them from there. */
+  async #diff(root: string, git: string, base: string, signal?: AbortSignal): Promise<RepositoryDiffStatus | undefined> {
     try {
-      const numstat = await run(this.#runtime, git, ['diff', '--no-ext-diff', '--numstat', base, '--'], cwd, GIT_TIMEOUT_MS)
+      const numstat = await run(this.#runtime, git, ['diff', '--no-ext-diff', '--numstat', base, '--'], root, GIT_TIMEOUT_MS)
       if (numstat.exitCode !== 0 || numstat.lossy) return undefined
       const summary = parseDiffNumstat(numstat.stdout)
-      const patch = await run(this.#runtime, git, [...await diffFuncnameArgs(), 'diff', '--no-ext-diff', '--no-color', '--unified=3', base, '--'], cwd, GIT_TIMEOUT_MS, MAX_RAW_DIFF_BYTES)
+      const patch = await run(this.#runtime, git, [...await diffFuncnameArgs(), 'diff', '--no-ext-diff', '--no-color', '--unified=3', base, '--'], root, GIT_TIMEOUT_MS, MAX_RAW_DIFF_BYTES)
       if (patch.exitCode !== 0) return { ...summary, truncated: true }
-      const untracked = await this.#untrackedDiff(cwd, git, signal)
+      const untracked = await this.#untrackedDiff(root, git, signal)
       const packed = packPatchByFile(`${patch.stdout}${untracked.patch}`)
       return {
         additions: summary.additions + untracked.additions,
@@ -881,8 +883,8 @@ export class RepositoryStatusService {
     }
   }
 
-  async #untrackedDiff(cwd: string, git: string, signal?: AbortSignal): Promise<{ additions: number; files: number; patch: string; truncated: boolean }> {
-    const listed = await run(this.#runtime, git, ['ls-files', '--others', '--exclude-standard', '-z'], cwd, GIT_TIMEOUT_MS)
+  async #untrackedDiff(root: string, git: string, signal?: AbortSignal): Promise<{ additions: number; files: number; patch: string; truncated: boolean }> {
+    const listed = await run(this.#runtime, git, ['ls-files', '--others', '--exclude-standard', '-z'], root, GIT_TIMEOUT_MS)
     if (listed.exitCode !== 0 || listed.lossy) return { additions: 0, files: 0, patch: '', truncated: listed.lossy }
     const paths = listed.stdout.split('\0').filter(path => path.length > 0)
     let additions = 0
@@ -893,7 +895,7 @@ export class RepositoryStatusService {
       if (signal?.aborted === true) return { additions, files: paths.length, patch, truncated: true }
       const result = await run(this.#runtime, git, [
         'diff', '--no-ext-diff', '--no-color', '--unified=3', '--numstat', '--patch', '--no-index', '--', '/dev/null', path,
-      ], cwd, GIT_TIMEOUT_MS, MAX_DIFF_BYTES)
+      ], root, GIT_TIMEOUT_MS, MAX_DIFF_BYTES)
       if (result.exitCode !== 0 && result.exitCode !== 1) {
         truncated = true
         continue

@@ -408,6 +408,24 @@ describe('a pull request while GitHub does not answer', () => {
   })
 })
 
+describe('new files around a session in a folder below the root', () => {
+  it('are all listed, by the names that the expander reads', async () => {
+    const repo = await world(['one'])
+    const path = String(repo.checkouts.get('one'))
+    const folder = join(path, 'folder')
+    await mkdir(folder)
+    await writeFile(join(path, 'above.txt'), 'above\n')
+    await writeFile(join(folder, 'below.txt'), 'below\n')
+    const { diff } = await repo.service.inspect(folder)
+    expect(diff?.files).toBe(2)
+    const names = [...(diff?.patch ?? '').matchAll(/^diff --git a\/.+ b\/(.+)$/gmu)].map(match => String(match[1]))
+    expect(names).toEqual(['above.txt', 'folder/below.txt'])
+    expect(await Promise.all(names.map(name => repo.service.fileLines(folder, name, 1, 1)))).toEqual([
+      { lines: ['above'], total: 1 }, { lines: ['below'], total: 1 },
+    ])
+  })
+})
+
 describe('conflicts', () => {
   it('names the files from the folder of the session', async () => {
     const repo = await world(['one'])
