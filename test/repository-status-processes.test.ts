@@ -461,6 +461,23 @@ describe('names outside ASCII', () => {
   })
 })
 
+describe('a tool that is installed later', () => {
+  it.each(['git', 'gh'])('is found without a restart: %s', async tool => {
+    const repo = await world(['one'])
+    const path = String(repo.checkouts.get('one'))
+    repo.pulls.set('one', [{ number: 1, state: 'OPEN' }])
+    let installed = false
+    const resolveExecutable = async (name: string): Promise<string> => {
+      if (name === tool && !installed) throw new Error('not found')
+      return name
+    }
+    const service = new RepositoryStatusService({ ...repo.runtime, resolveExecutable }, 0)
+    expect((await service.inspect(path)).pullRequest).toBeUndefined()
+    installed = true
+    expect(await service.inspect(path)).toMatchObject({ status: 'ready', pullRequest: { number: 1 } })
+  })
+})
+
 describe('conflicts', () => {
   it('names the files from the folder of the session', async () => {
     const repo = await world(['one'])

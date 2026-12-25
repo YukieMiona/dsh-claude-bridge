@@ -1,5 +1,6 @@
 import type { SubprocessHandle, SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import { githubAvatarUrl } from './github-url.ts'
+import { memoizeExecutable } from './http.ts'
 import { parseGitHubRemote } from './repository-status.ts'
 import { toolPathEnv } from './spawn.ts'
 
@@ -236,11 +237,14 @@ export function boundedLogTail(value: string): string {
 
 export class PullRequestFeedbackService {
   readonly #runtime: FeedbackRuntime
-  #gitExecutable?: Promise<string>
-  #ghExecutable?: Promise<string>
+  readonly #git: () => Promise<string>
+  readonly #gh: () => Promise<string>
 
   constructor(runtime: FeedbackRuntime) {
     this.#runtime = runtime
+    this.#git = memoizeExecutable(signal => runtime.resolveExecutable('git', toolPathEnv(), signal), GIT_TIMEOUT_MS)
+    const gh = memoizeExecutable(signal => runtime.resolveExecutable('gh', toolPathEnv(), signal), GIT_TIMEOUT_MS)
+    this.#gh = () => gh().catch(() => { throw new PullRequestFeedbackError('gh-unavailable', 'GitHub CLI is unavailable.') })
   }
 
   async threads(cwd: string, pullNumber: number): Promise<readonly PullRequestReviewThread[]> {
@@ -377,18 +381,6 @@ export class PullRequestFeedbackService {
       throw new PullRequestFeedbackError('no-github-remote', 'The repository has no GitHub origin remote.')
     }
     return { owner, name }
-  }
-
-  #git(): Promise<string> {
-    this.#gitExecutable ??= this.#runtime.resolveExecutable('git', toolPathEnv())
-    return this.#gitExecutable
-  }
-
-  #gh(): Promise<string> {
-    this.#ghExecutable ??= this.#runtime.resolveExecutable('gh', toolPathEnv()).catch(() => {
-      throw new PullRequestFeedbackError('gh-unavailable', 'GitHub CLI is unavailable.')
-    })
-    return this.#ghExecutable
   }
 
   #run(executable: string, args: readonly string[], cwd: string, timeoutMs: number, input?: string): Promise<CommandResult> {

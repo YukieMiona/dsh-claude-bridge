@@ -407,6 +407,24 @@ describe('repository pull request merge', () => {
     expect(invalidated).toHaveBeenCalledWith('C:/repo')
   })
 
+  it.each(['git', 'gh'])('finds %s when it is installed after a failed action', async tool => {
+    const refused = tool === 'gh' ? [...previewResults(), ...previewResults()] : []
+    const fake = runtime([...refused, ...previewResults(), ...previewResults(), { stdout: '' }])
+    let installed = false
+    fake.resolveExecutable.mockImplementation(async (name: string) => {
+      if (name === tool && !installed) throw new Error('not found')
+      return `C:/bin/${name}.exe`
+    })
+    const service = new RepositoryActionService(fake, async () => 'claude', vi.fn())
+    const merge = async () => {
+      const { fingerprint } = await service.preview('C:/repo')
+      return await service.execute('C:/repo', { action: 'merge-pr', fingerprint, message: '', includeUnstaged: false, mergeMethod: 'squash' })
+    }
+    await expect(merge()).rejects.toThrow(tool === 'gh' ? 'GitHub CLI is unavailable.' : 'not found')
+    installed = true
+    await expect(merge()).resolves.toMatchObject({ pushed: true })
+  })
+
   it('merges as an administrator when asked, bypassing branch protection', async () => {
     const fake = runtime([...previewResults(), ...previewResults(), { stdout: '' }])
     const service = new RepositoryActionService(fake, async () => 'claude', vi.fn())

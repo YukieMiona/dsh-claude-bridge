@@ -2,6 +2,7 @@ import { lstat, readFile, realpath, stat } from 'node:fs/promises'
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import type { SubprocessHandle, SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import { diffFuncnameArgs } from './diff-funcname.ts'
+import { memoizeExecutable } from './http.ts'
 import { toolPathEnv } from './spawn.ts'
 
 const MAX_OUTPUT_BYTES = 64 * 1024
@@ -538,13 +539,16 @@ export class RepositoryStatusService {
   /** Answers of Git that hold while the files in `key` do, by checkout and question. */
   readonly #facts = new Map<string, Map<string, { expiresAt: number; key: string; value: unknown }>>()
   readonly #places = new Map<string, { expiresAt: number; key: string; value: CheckoutPlace }>()
-  #gitExecutable?: Promise<string>
-  #ghExecutable?: Promise<string | undefined>
+  readonly #git: () => Promise<string>
+  readonly #gh: () => Promise<string | undefined>
   readonly #roots = new Map<string, Promise<string | undefined>>()
 
   constructor(runtime: RepositoryRuntime, cacheTtlMs = CACHE_TTL_MS) {
     this.#runtime = runtime
     this.#cacheTtlMs = cacheTtlMs
+    this.#git = memoizeExecutable(signal => runtime.resolveExecutable('git', toolPathEnv(), signal), GIT_TIMEOUT_MS)
+    const gh = memoizeExecutable(signal => runtime.resolveExecutable('gh', toolPathEnv(), signal), GIT_TIMEOUT_MS)
+    this.#gh = () => gh().catch(() => undefined)
   }
 
   /** `signal` bounds the scan itself, not just the caller's patience: the
@@ -746,16 +750,6 @@ export class RepositoryStatusService {
     const all = content.split(/\r?\n/u)
     if (all.at(-1) === '') all.pop()
     return { lines: all.slice(from - 1, to), total: all.length }
-  }
-
-  async #git(): Promise<string> {
-    this.#gitExecutable ??= this.#runtime.resolveExecutable('git', toolPathEnv())
-    return this.#gitExecutable
-  }
-
-  async #gh(): Promise<string | undefined> {
-    this.#ghExecutable ??= this.#runtime.resolveExecutable('gh', toolPathEnv()).catch(() => undefined)
-    return this.#ghExecutable
   }
 
   async #inspect(cwd: string, signal?: AbortSignal): Promise<RepositoryStatus> {

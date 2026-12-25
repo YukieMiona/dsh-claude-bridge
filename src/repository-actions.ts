@@ -3,6 +3,7 @@ import { realpath } from 'node:fs/promises'
 import { basename, join, relative, sep } from 'node:path'
 import type { SubprocessHandle, SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import { diffFuncnameArgs } from './diff-funcname.ts'
+import { memoizeExecutable } from './http.ts'
 import { detectRepositoryOperation } from './repository-status.ts'
 import { toolPathEnv } from './spawn.ts'
 
@@ -321,12 +322,15 @@ export class RepositoryActionService {
   readonly #runtime: RepositoryActionRuntime
   readonly #locateClaude: () => Promise<string>
   readonly #invalidate: (cwd: string) => void
-  #gitExecutable?: Promise<string>
-  #ghExecutable?: Promise<string>
+  readonly #git: () => Promise<string>
+  readonly #gh: () => Promise<string>
   #pending: Promise<unknown> = Promise.resolve()
 
   constructor(runtime: RepositoryActionRuntime, locateClaude: () => Promise<string>, invalidate: (cwd: string) => void = () => {}) {
     this.#runtime = runtime
+    this.#git = memoizeExecutable(signal => runtime.resolveExecutable('git', toolPathEnv(), signal), GIT_TIMEOUT_MS)
+    const gh = memoizeExecutable(signal => runtime.resolveExecutable('gh', toolPathEnv(), signal), GIT_TIMEOUT_MS)
+    this.#gh = () => gh().catch(() => { throw new RepositoryActionError('gh-unavailable', 'GitHub CLI is unavailable.') })
     this.#locateClaude = locateClaude
     this.#invalidate = invalidate
   }
@@ -691,16 +695,6 @@ export class RepositoryActionService {
     const upstream = await this.#run(git, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{upstream}'], cwd, GIT_TIMEOUT_MS)
     const args = upstream.exitCode === 0 ? ['push', ...(forceWithLease ? ['--force-with-lease'] : [])] : ['push', '--set-upstream', 'origin', branch]
     await this.#mustRun(git, args, cwd, REMOTE_TIMEOUT_MS, 'push-failed', 'Git push failed.')
-  }
-
-  #git(): Promise<string> {
-    this.#gitExecutable ??= this.#runtime.resolveExecutable('git', toolPathEnv())
-    return this.#gitExecutable
-  }
-
-  #gh(): Promise<string> {
-    this.#ghExecutable ??= this.#runtime.resolveExecutable('gh', toolPathEnv()).catch(() => { throw new RepositoryActionError('gh-unavailable', 'GitHub CLI is unavailable.') })
-    return this.#ghExecutable
   }
 
   async #mustRun(executable: string, args: readonly string[], cwd: string, timeoutMs: number, code: string, message: string): Promise<CommandResult> {
