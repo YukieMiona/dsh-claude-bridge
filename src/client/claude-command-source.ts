@@ -21,8 +21,6 @@ export interface SideQuestionCommand {
   readonly hint: () => string
   /** What to say when the question is missing. */
   readonly usage: () => string
-  /** What to say when an image or a file is attached. */
-  readonly noAttachments: () => string
   readonly failed: () => string
   readonly ask: (sessionId: string, question: string) => Promise<void>
 }
@@ -87,7 +85,13 @@ function pickCommand(ctx: ClientContext, store: ClaudeProjectionStore, pick: Inp
 
 /** Build a client-owned slash source. It never calls command.execute, so
  * Claude Skill submission creates only the ordinary user-message turn. */
-export function createClaudeCommandSource(ctx: ClientContext, store: ClaudeProjectionStore, aside: SideQuestionCommand): InputTriggerSource {
+export function createClaudeCommandSource(
+  ctx: ClientContext,
+  store: ClaudeProjectionStore,
+  aside: SideQuestionCommand,
+  /** What to say when an image or a file is attached to a command. */
+  noAttachments: (typedName: string) => string,
+): InputTriggerSource {
   return {
     trigger: '/',
     name: SOURCE_NAME,
@@ -117,7 +121,8 @@ export function createClaudeCommandSource(ctx: ClientContext, store: ClaudeProje
       const typedName = typedNameOf(line)
       const command = findCommand(store, session, typedName, aside)
       if (command === undefined) return undefined
-      if (command.publicName === SIDE_QUESTION_NAME && envelope.attachments > 0) throw new Error(aside.noAttachments())
+      // A claimed command sends its text only. DSH shows this and keeps the draft.
+      if (envelope.attachments > 0) throw new Error(noAttachments(typedName))
       return { claim: claimFor(ctx, session, command, aside, typedName) }
     },
     lexicon(session) {
