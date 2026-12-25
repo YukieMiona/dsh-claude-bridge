@@ -697,6 +697,8 @@ describe('merged cleanup', () => {
       { stdout: '' },
       { stdout: '' },
       { stdout: '' },
+      { stdout: '0\n' },
+      { stdout: '' },
       { stdout: '' },
     ])
     const service = new RepositorySetupService(fake, { leasePath, worktreeRoot })
@@ -716,6 +718,7 @@ describe('merged cleanup', () => {
       { stdout: `${root}/.git\n${root}/.git\n` },
       { stdout: `${root}\n` },
       { stdout: 'feature/done\n' },
+      { stdout: '0\n' },
       { stdout: '' },
       { stdout: '' },
       { stdout: '' },
@@ -743,13 +746,12 @@ describe('merged cleanup', () => {
     await mkdir(result.path, { recursive: true })
     // Local commits nobody else has: refused, nothing removed.
     const unpushed = runtime([{ stdout: '' }, { stdout: '2\n' }])
-    await expect(service(unpushed).cleanupMerged(result.path, undefined, undefined, true))
+    await expect(service(unpushed).cleanupMerged(result.path))
       .rejects.toMatchObject<Partial<RepositorySetupError>>({ code: 'unpushed-commits' })
-    expect(unpushed.spawn.mock.calls.map(call => call[0].argv)).toContainEqual(['/bin/git', 'rev-list', '--count', result.branch, '--not', '--remotes'])
     expect(unpushed.spawn.mock.calls.some(call => call[0].argv.includes('remove'))).toBe(false)
     // Pushed (or never committed): the worktree and branch go, no base needed.
     const pushed = runtime([{ stdout: '' }, { stdout: '0\n' }, { stdout: '' }, { stdout: '' }])
-    await expect(service(pushed).cleanupMerged(result.path, undefined, undefined, true))
+    await expect(service(pushed).cleanupMerged(result.path))
       .resolves.toEqual({ mode: 'worktree', root, branch: result.branch })
   })
 
@@ -761,6 +763,7 @@ describe('merged cleanup', () => {
       { stdout: '' },
       { stdout: `${root}/.git/worktrees/item-size-filter\n${root}/.git\n` },
       { stdout: 'feat/item-size-filter\n' },
+      { stdout: '0\n' },
       { stdout: '' },
       { stdout: '' },
     ])
@@ -782,6 +785,7 @@ describe('merged cleanup', () => {
       { stdout: `${root}/.git\n${root}/.git\n` },
       { stdout: `${root}\n` },
       { stdout: 'main\n' },
+      { stdout: '0\n' },
       { stdout: '' },
       { stdout: '' },
     ])

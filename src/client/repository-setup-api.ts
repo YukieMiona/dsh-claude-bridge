@@ -127,16 +127,16 @@ export async function bindRepositoryLease(leaseId: string, sessionId: string): P
 }
 
 /** `branch` names the merged branch when the checkout is no longer on it (a
- *  linked pull request whose clone is back on base). Without a pull request
- *  there is no base, and `requirePushed` has the Host refuse a branch whose
- *  commits are on no remote. */
-export async function cleanupMergedRepository(path: string, baseBranch?: string, branch?: string, requirePushed?: boolean): Promise<RepositoryCleanupResult> {
+ *  linked pull request whose clone is back on base). `pullRequestHead` is the
+ *  last commit of the merged pull request: the Host refuses a branch with a
+ *  commit that is neither in it nor on a remote. */
+export async function cleanupMergedRepository(path: string, baseBranch?: string, branch?: string, pullRequestHead?: string): Promise<RepositoryCleanupResult> {
   const body = await pluginWrite<Record<string, unknown>>(`${CLAUDE_REPOSITORY_SETUP_PATH}/cleanup`, 'remote', undefined, {
     json: {
       path,
       ...(baseBranch === undefined ? {} : { baseBranch }),
       ...(branch === undefined ? {} : { branch }),
-      ...(requirePushed === true ? { requirePushed: true } : {}),
+      ...(pullRequestHead === undefined ? {} : { pullRequestHead }),
     },
   })
   if ((body.mode !== 'worktree' && body.mode !== 'checkout') || typeof body.root !== 'string' || typeof body.branch !== 'string') {

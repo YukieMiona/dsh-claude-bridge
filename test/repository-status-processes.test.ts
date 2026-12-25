@@ -60,6 +60,7 @@ async function world(branches: readonly string[]) {
     mergedAt: pull.mergedAt ?? null,
     baseRefName: DEFAULT_BRANCH,
     headRefName: branch,
+    headRefOid: String(pull.number).padStart(40, '0'),
     isCrossRepository: pull.isCrossRepository === true,
     author: pull.author ?? { __typename: 'User', login: 'someone' },
   })
@@ -76,12 +77,15 @@ async function world(branches: readonly string[]) {
       })
     }
     const fields = new Map(args.filter(arg => arg.includes('=')).map(arg => [arg.slice(0, arg.indexOf('=')), arg.slice(arg.indexOf('=') + 1)]))
+    const query = fields.get('query') ?? ''
     const answer: Record<string, unknown> = { defaultBranchRef: { name: DEFAULT_BRANCH } }
-    for (const [, alias, variable] of (fields.get('query') ?? '').matchAll(/(\w+)\s*:\s*pullRequests\(headRefName:\s*\$(\w+)/gu)) {
+    for (const [, alias, variable] of query.matchAll(/(\w+)\s*:\s*pullRequests\(headRefName:\s*\$(\w+)/gu)) {
       const branch = fields.get(String(variable)) ?? ''
       answer[String(alias)] = {
         nodes: (pulls.get(branch) ?? []).map(pull => ({
           ...node(branch, pull),
+          // GitHub answers with the fields of the query only.
+          ...(query.includes('headRefOid') ? {} : { headRefOid: undefined }),
           statusCheckRollup: pull.checks === undefined ? null : {
             state: pull.moreChecks ?? 'SUCCESS',
             contexts: { pageInfo: { hasNextPage: pull.moreChecks !== undefined }, nodes: pull.checks },
@@ -363,7 +367,7 @@ describe('pull requests of a sweep', () => {
     repo.pulls.set(DEFAULT_BRANCH, [{ number: 3, state: 'MERGED', mergedAt: '2026-01-02T03:04:05Z' }])
     const statuses = await repo.sweep()
     expect(statuses.get('reopened')?.pullRequest).toMatchObject({ number: 8, state: 'open' })
-    expect(statuses.get('settled')?.pullRequest).toMatchObject({ number: 7, state: 'closed' })
+    expect(statuses.get('settled')?.pullRequest).toMatchObject({ number: 7, state: 'closed', headCommit: '7'.padStart(40, '0') })
     expect(statuses.get('forked')?.pullRequest).toBeUndefined()
     expect(statuses.get('bot')?.pullRequest).toMatchObject({ number: 4, author: 'app/dependabot' })
     expect((await repo.service.inspect(repo.root)).pullRequest).toBeUndefined()
