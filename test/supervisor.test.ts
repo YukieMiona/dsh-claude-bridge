@@ -14,6 +14,7 @@ import type {
   SDKUserMessage,
 } from '@anthropic-ai/claude-agent-sdk'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import type { SubprocessHandle } from '@deepseek-ai/dsh-subprocess'
 import { ToolCallId, createAssistantMessage, createToolResultMessage, createUserMessage, type Message, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import { ClaudeCodeAdapter } from '../src/adapter.ts'
@@ -21,6 +22,7 @@ import { STEP_GATE_TIMEOUT_MS, proxyToolDefinitions } from '../src/native-steps.
 import { hostLogLoader } from '../src/native-tool-rows.ts'
 import { AsyncQueue } from '../src/async-queue.ts'
 import { latestClaudeModels, resetClaudeModels } from '../src/model-catalog.ts'
+import { EMPTY_REWIND_STATE, planRewind } from '../src/rewind.ts'
 import { ClaudeSidecarRepository } from '../src/sidecar.ts'
 import { WorkflowTranscripts } from '../src/workflow-transcripts.ts'
 import { deriveTeam } from '../src/client/team.ts'
@@ -5860,6 +5862,46 @@ describe('inputs a turn sends, bound to the Claude session that received them', 
     const third = await runtime.runTurn({ agent: owner.agent, inputs: inputs([{ id: 'm-2', prompt: 'new' }]) })
     expect(await collect(third)).toEqual([{ type: 'complete', text: ALREADY_SENT_TO_CLAUDE, visible: true }])
     expect(transport.queries).toHaveLength(1)
+    await runtime.dispose()
+  })
+
+  it.each([
+    ['the first prompt of a session', false],
+    ['a later prompt', true],
+  ] as const)('does not send %s again that was stopped before Claude had it and then rewound', async (_prompt, answeredBefore) => {
+    const root = join(tmpdir(), `dsh-claude-supervisor-${randomUUID()}`)
+    sidecarRoots.push(root)
+    let stop: AbortController | undefined
+    const sidecar = new HookedSidecar(root, activity => { if (activity.phase === 'started') stop?.abort() })
+    const transport = factory()
+    const owner = fakeAgent()
+    const runtime = supervisor(transport.create, 4, 60_000, sidecar)
+    if (answeredBefore) {
+      const first = await runtime.runTurn({ agent: owner.agent, inputs: inputs([{ id: 'h-1', prompt: 'hi' }]) })
+      transport.queries[0]!.push(init())
+      transport.queries[0]!.push(result('hello'))
+      await collect(first)
+    }
+    const events = owner.events as unknown as SessionEvent[]
+    const log = (type: string, data: unknown) => { owner.events.push({ type, data, seq: owner.events.length, time: Date.now() }) }
+    log('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    log('turn/start', { turn: 2 })
+    log('step/start', { turn: 2, step: 1 })
+    log('user/message', { id: DEPLOY.id })
+    const deployed = events.at(-1)!.seq
+    stop = new AbortController()
+    await collect(await runtime.runTurn({ agent: owner.agent, inputs: inputs([DEPLOY]), signal: stop.signal })).catch(() => undefined)
+    stop = undefined
+    // What the rewind route does.
+    await sidecar.writeRewind('dsh-session-1', planRewind((await sidecar.read('dsh-session-1')).rewind ?? EMPTY_REWIND_STATE, events, deployed)!, 2)
+    await runtime.disposeSession('dsh-session-1', 'rewind reset')
+    log('user/message', { id: 'd-2' })
+    const again = await runtime.runTurn({ agent: owner.agent, inputs: inputs([DEPLOY, { id: 'd-2', prompt: 'deploy Y' }]) })
+    const query = transport.queries.at(-1)!
+    expect((await reader(query).next()).value?.message.content).toBe('deploy Y')
+    query.push(init())
+    query.push(result('ok'))
+    await collect(again)
     await runtime.dispose()
   })
 

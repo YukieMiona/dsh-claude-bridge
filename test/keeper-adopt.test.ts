@@ -923,6 +923,22 @@ describe('inputs Claude receives through the adapter after a restart', { timeout
     })
   })
 
+  it('draws the kept turn of a first prompt while the region is unknown', async () => {
+    const root = fixtureRoot()
+    const { promptUuid, log, DEPLOY } = await keptDeployX(root, false)
+    // A SOCKS proxy cannot be asked through: every check answers "unknown".
+    const regionGate = new RegionGate({ enabled: () => true, proxy: () => 'socks5://127.0.0.1:9', retryMs: 5 })
+    const second = harness(root, false, { events: log.events, regionGate })
+    await second.supervisor.adoptKeepers(async () => second.agent, join(root, 'keepers'))
+    await until(() => second.followups.length === 1)
+    const LABEL = log.say(second.followups[0]!.id, second.followups[0]!.text)
+    const drawn = collect(adapterFor(second).stream(request([DEPLOY, LABEL])))
+    second.queries[0]!.push(init)
+    second.queries[0]!.push(result('done after the restart', promptUuid))
+    expect(JSON.stringify(await drawn)).toContain('done after the restart')
+    expect(everythingSent(second)).toEqual([])
+  })
+
   it('S9: keeps a queued review comment through a draw-only turn, for the next real prompt', async () => {
     const root = fixtureRoot()
     const { promptUuid, log, Q, A, DEPLOY } = await keptDeployX(root, false)

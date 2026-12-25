@@ -114,10 +114,12 @@ describe('direct prompt resolution', () => {
   it('answers a sentinel wakeup as the prompt, ahead of the older human message', async () => {
     // dsh-sentinel delivers a fired watch as a user message with source kind
     // `sentinel`; reading only `user` would resend the previous prompt.
+    const answer = { id: 'a-1', role: 'assistant', content: [{ type: 'text', text: 'watching' }] }
     await expect(resolveDirectUserPrompt([
       user('watch the build flag'),
+      answer,
       user('[sentinel] watch-1 fired: /tmp/flag changed', 'sentinel'),
-    ], attachmentStore())).resolves.toBe('[sentinel] watch-1 fired: /tmp/flag changed')
+    ] as never, attachmentStore())).resolves.toBe('[sentinel] watch-1 fired: /tmp/flag changed')
   })
 
   it('sends a subagent notice that arrives after an answer, marked as DSH, not the older prompt', async () => {
@@ -1217,7 +1219,14 @@ describe('turnInputs (S3)', () => {
     const plugin = { id: 'p-1', role: 'user', content: [], source: { kind: 'plugin' } }
     expect(turnInputs([s1, done, resume]).map(message => message.id)).toEqual(['r-1'])
     expect(turnInputs([s1, done, plugin])).toEqual([])
-    // A new or compacted context still takes its newest input.
     expect(turnInputs([s1, plugin]).map(message => message.id)).toEqual(['s-1'])
+  })
+
+  it('takes every input when no answer is in view, so a first prompt that Claude did not get is not lost', () => {
+    const first = { id: 'u-1', role: 'user', content: [], source: { kind: 'user' } }
+    const resume = { id: 'r-1', role: 'user', content: [], source: { kind: 'session-auto-resume' } }
+    const next = { id: 'u-2', role: 'user', content: [], source: { kind: 'user' } }
+    expect(turnInputs([first, resume]).map(message => message.id)).toEqual(['u-1', 'r-1'])
+    expect(turnInputs([first, next]).map(message => message.id)).toEqual(['u-1', 'u-2'])
   })
 })

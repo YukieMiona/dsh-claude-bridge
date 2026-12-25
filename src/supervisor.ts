@@ -50,6 +50,7 @@ import { createAutoModeEscalation, createPermissionBridge } from './permission.t
 import { PlanFeedbackGate } from './plan-feedback.ts'
 import { createUserQuestionBridge } from './user-question.ts'
 import type { ClaudeRegionBlockedError, RegionGate, RegionWatch } from './region-gate.ts'
+import { rewoundMessageIds } from './rewind.ts'
 import { ClaudeSidecarRepository } from './sidecar.ts'
 import { claudePermissionMode, type ClaudePermissionMode, type ClaudePermissionSelector } from './permission-mode.ts'
 import { normalizeSdkMessage, type NormalizedSdkMessage } from './sdk-messages.ts'
@@ -2134,7 +2135,7 @@ export class ClaudeSupervisor {
     }
     const turnStarted = latestTurnStarted(request.agent.session.snapshotEvents())
     if (turnStarted !== undefined) this.#admittedTurns.set(sessionId, turnStarted)
-    const parts: readonly ClaudeTurnInput[] = request.inputs?.parts
+    let parts: readonly ClaudeTurnInput[] = request.inputs?.parts
       ?? (request.prompt === undefined ? [] : [{ prompt: request.prompt, ...(request.messageId === undefined ? {} : { id: request.messageId }) }])
     if (issued?.kind === 'scheduled' && (entry?.adoption?.followupId !== request.messageId || entry?.state === 'disposed')) {
       return this.#closedTurn(sessionId)
@@ -2142,8 +2143,15 @@ export class ClaudeSupervisor {
     // A turn sends a new request, also from a process that started long ago.
     // One that only draws what Claude Code already runs sends nothing, and a
     // network that is not up yet must not hide that work.
-    if (issued?.kind !== 'scheduled' || parts.some(part => part.id !== request.messageId)) {
+    const held = (id: string | undefined) => id !== undefined && entry !== undefined && this.#holds(entry, id)
+    if (issued?.kind !== 'scheduled' || parts.some(part => part.id !== request.messageId && !held(part.id))) {
       await withAbort(this.#regionGate?.ensure() ?? Promise.resolve(), cancellationSignal)
+    }
+    // The newest input opened this turn; one before it can be taken back.
+    if (parts.length > 1) {
+      const ranges = (await this.#sidecar.read(sessionId)).rewind?.ranges ?? []
+      const rewound = rewoundMessageIds(ranges, request.agent.session.snapshotEvents())
+      parts = parts.filter(part => part.id === undefined || !rewound.has(part.id))
     }
     let createdForRequest: SupervisorEntry | undefined
     const throwIfUnavailable = async (): Promise<void> => {
