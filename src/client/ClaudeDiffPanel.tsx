@@ -493,6 +493,9 @@ function DiffFileSection({
 
 interface ActionDialogState {
   readonly action: RepositoryActionKind
+  /** The checkout that the dialog was opened for. The panel can fall back to
+   *  another one while the dialog is open, when this one leaves the list. */
+  readonly root: string | undefined
   readonly preview?: RepositoryActionPreview
   readonly loading: boolean
   readonly submitting: boolean
@@ -663,17 +666,17 @@ export function ClaudeDiffPanel({ useClaudeProjection, t, sessionId, closeDetail
   /** What a failed request changes in the dialog. The files can have moved
    *  since the dialog listed them: then it gets the new list, because every
    *  try with the old one is refused. */
-  const failure = useCallback(async (error: unknown, signal?: AbortSignal): Promise<Pick<ActionDialogState, 'preview' | 'error'>> => {
+  const failure = useCallback(async (error: unknown, root: string | undefined, signal?: AbortSignal): Promise<Pick<ActionDialogState, 'preview' | 'error'>> => {
     if (error instanceof RepositoryActionClientError && error.code === 'repository-changed') {
       const preview = await loadRepositoryActionPreview(sessionId, signal, root).catch(() => undefined)
       if (preview !== undefined) return { preview, error: t('diffFilesChanged') }
     }
     return { error: error instanceof Error ? error.message : t('diffActionFailed') }
-  }, [root, sessionId, t])
+  }, [sessionId, t])
   const openAction = useCallback((action: RepositoryActionKind) => {
     actionController.current?.abort()
     setMenuOpen(false)
-    setDialog({ action, loading: true, submitting: false })
+    setDialog({ action, root, loading: true, submitting: false })
     setMessage('')
     setPrTitle('')
     setPrBody('')
@@ -684,10 +687,10 @@ export function ClaudeDiffPanel({ useClaudeProjection, t, sessionId, closeDetail
     void loadRepositoryActionPreview(sessionId, controller.signal, root).then(async preview => {
       setIncludeUnstaged(preview.hasUnstaged || preview.hasUntracked)
       if (action === 'push') {
-        setDialog({ action, preview, loading: false, submitting: false })
+        setDialog({ action, root, preview, loading: false, submitting: false })
         return
       }
-      setDialog({ action, preview, loading: true, submitting: false })
+      setDialog({ action, root, preview, loading: true, submitting: false })
       // The dialog is usable while the text is being written, so the
       // generated text only fills fields nobody has typed into, and lands on
       // whatever state the dialog reached in the meantime.
@@ -708,7 +711,7 @@ export function ClaudeDiffPanel({ useClaudeProjection, t, sessionId, closeDetail
       }
       setDialog(current => (current === undefined ? current : { ...current, loading: false }))
     }).catch(async error => {
-      const failed = await failure(error, controller.signal)
+      const failed = await failure(error, root, controller.signal)
       if (!controller.signal.aborted) setDialog(current => (current === undefined ? current : { ...current, loading: false, ...failed }))
     })
   }, [failure, root, sessionId])
@@ -723,17 +726,17 @@ export function ClaudeDiffPanel({ useClaudeProjection, t, sessionId, closeDetail
         message,
         includeUnstaged,
         ...(dialog.action === 'create-pr' ? { prTitle, prBody, ...(baseBranch.trim() === '' ? {} : { baseBranch }), draft } : {}),
-      }, root)
+      }, dialog.root)
       report(result.pullRequestUrl === undefined
         ? t(dialog.action === 'push' ? 'diffPushCompleted' : 'diffCommitCompleted', { commit: result.commit.slice(0, 8) })
         : t('diffPrCompleted'))
       setDialog(undefined)
     } catch (error) {
       const completedCommit = typeof error === 'object' && error !== null && 'commit' in error && typeof error.commit === 'string' ? error.commit : undefined
-      const failed = await failure(error)
+      const failed = await failure(error, dialog.root)
       setDialog(current => (current === undefined ? current : { ...current, submitting: false, ...failed, ...(completedCommit === undefined ? {} : { commit: completedCommit }) }))
     }
-  }, [baseBranch, dialog, draft, failure, includeUnstaged, message, prBody, prTitle, report, root, sessionId, t])
+  }, [baseBranch, dialog, draft, failure, includeUnstaged, message, prBody, prTitle, report, sessionId, t])
   // Discarding work cannot be undone, so the file count comes from a fresh
   // preview, the reader confirms it in the panel's own dialog, and the revert
   // runs against that exact fingerprint: a tree that moved in between is

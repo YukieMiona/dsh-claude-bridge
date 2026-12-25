@@ -20,7 +20,8 @@ const other = { status: 'ready' as const, cwd: '/b', root: '/b', branch: 'fix', 
 
 let mounted: { root: Root; container: HTMLElement } | undefined
 
-function mount(projection: ClaudeClientProjection, initialRoot?: string): HTMLElement {
+/** `projection` as a function: the next render can see another one. */
+function mount(projection: ClaudeClientProjection | (() => ClaudeClientProjection), initialRoot?: string): HTMLElement {
   const container = document.createElement('div')
   document.body.append(container)
   const root = createRoot(container)
@@ -31,7 +32,7 @@ function mount(projection: ClaudeClientProjection, initialRoot?: string): HTMLEl
       sessionId="session-1"
       closeDetails={vi.fn()}
       {...(initialRoot === undefined ? {} : { initialRoot })}
-      useClaudeProjection={(<S,>(selector: (value: ClaudeClientProjection) => S): S => selector(projection)) as never}
+      useClaudeProjection={(<S,>(selector: (value: ClaudeClientProjection) => S): S => selector(typeof projection === 'function' ? projection() : projection)) as never}
     />)
   })
   return container
@@ -425,6 +426,24 @@ describe('commit action dialogs', () => {
     expect(dialog.querySelector('textarea')?.value).toBe('My own summary')
     await act(async () => { submit.click() })
     expect(execute).toHaveBeenLastCalledWith('session-1', expect.objectContaining({ fingerprint: 'g', message: 'My own summary' }), undefined)
+  })
+
+  it('stays with its own checkout when that one leaves the list', async () => {
+    const api = await import('../src/client/repository-action-api.ts')
+    const preview = vi.spyOn(api, 'loadRepositoryActionPreview').mockResolvedValue(files('src/b.ts', 'f'))
+    vi.spyOn(api, 'generateCommitMessage').mockResolvedValue('Generated summary')
+    const execute = vi.spyOn(api, 'executeRepositoryAction').mockRejectedValue(new api.RepositoryActionClientError('The repository moved', 'repository-changed'))
+    let projection: ClaudeClientProjection = { ...EMPTY_CLAUDE_PROJECTION, owned: true, repository: own, repositories: [{ ...own, cwd: '/b', root: '/b', dirty: true }] }
+    const container = mount(() => projection, '/b')
+    await act(async () => { [...container.querySelectorAll('button')].find(button => button.textContent === en.diffCommit)!.click() })
+    projection = { ...projection, repositories: [] }
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!
+    const input = dialog.querySelector('textarea')!
+    act(() => { input.value = 'My own summary'; Simulate.change(input) })
+    const submit = [...dialog.querySelectorAll('button')].find(button => button.textContent === en.diffCommit)!
+    for (let press = 0; press < 2; press += 1) await act(async () => { submit.click() })
+    expect(execute.mock.calls.map(call => call[2])).toEqual(['/b', '/b'])
+    expect(preview.mock.calls.map(call => call[2])).toEqual(['/b', '/b', '/b'])
   })
 
   it('keeps a manually written message when the suggestion arrives later', async () => {

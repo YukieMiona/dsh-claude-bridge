@@ -257,6 +257,26 @@ describe('Claude client sidecar projection', () => {
     store.dispose()
   })
 
+  it('shows nothing of a session before its first snapshot', async () => {
+    vi.useFakeTimers()
+    const first = carrier()
+    const { store } = projectionStore([first])
+    const source = store.source('session/a')
+    const stop = source.subscribe(() => {})
+    await flush()
+    first.push('session/a', { type: 'activity', activity: { turn: 1, step: 1, ordinal: 4, kind: 'status' }, seq: 3 })
+    await flush()
+    await vi.advanceTimersByTimeAsync(FRAME_MS)
+    expect(source.getSnapshot()).toBe(EMPTY_CLAUDE_PROJECTION)
+    first.push('session/a', { ...valid, type: 'snapshot', seq: 4 })
+    await flush()
+    await vi.advanceTimersByTimeAsync(FRAME_MS)
+    expect(source.getSnapshot().activities).toEqual(valid.activities)
+    stop()
+    first.close()
+    store.dispose()
+  })
+
   it.each([
     ['a change', { type: 'activity', activity: { turn: 1, step: 1, ordinal: 3, kind: 'status' }, seq: 9 }],
     ['an append to prose it never got', { type: 'text', turn: 1, step: 2, ordinal: 0, append: 'tail', seq: 9 }],

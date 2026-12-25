@@ -368,6 +368,10 @@ export function createClaudeProjectionSource(
   /** The Host's revision and count as of the last snapshot; see `resumeToken`. */
   let snapshotRevision: number | undefined
   let snapshotSeq: number | undefined
+  /** Whether a snapshot ever arrived. Changes that outrun the first one are
+   *  kept but not shown: without it they read as a session with no plan, no
+   *  repository and no owner. */
+  let known = false
   let owned = false
   let commands: readonly ClaudeCommandView[] = []
   let tasks: ClaudeTasksEvent | undefined
@@ -508,7 +512,7 @@ export function createClaudeProjectionSource(
   }
 
   const schedulePublish = (): void => {
-    if (disposed || frame !== undefined || listeners.size === 0) return
+    if (disposed || !known || frame !== undefined || listeners.size === 0) return
     const raf = (globalThis as { requestAnimationFrame?: (callback: () => void) => number }).requestAnimationFrame
     if (typeof raf === 'function') {
       usedAnimationFrame = true
@@ -616,6 +620,7 @@ export function createClaudeProjectionSource(
       switch (event.type) {
         case 'snapshot': {
           const next = parseClaudeClientProjection(event)
+          known = true
           seq = nonNegativeInteger(event.seq) ? event.seq : undefined
           snapshotSeq = seq
           snapshotRevision = nonNegativeInteger(next.revision) ? next.revision : undefined
