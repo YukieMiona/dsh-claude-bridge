@@ -220,37 +220,6 @@ describe('repository status service', () => {
     expect(fake.spawn.mock.calls[7]?.[0].argv).toEqual(['/bin/git', 'ls-files', '--others', '--exclude-standard', '-z'])
   })
 
-  it('keeps the last PR and its diff when a later gh probe is temporarily unavailable', async () => {
-    const fake = runtime([
-      { stdout: '/repo\n/repo/.git\n/repo/.git\n' },
-      { stdout: '# branch.head feature/status\n' },
-      { stdout: 'https://github.com/owner/repo.git\n' },
-      branchAnswer({
-        number: 12,
-        title: 'Repository status',
-        url: 'https://github.com/owner/repo/pull/12',
-        state: 'OPEN',
-        isDraft: false,
-        reviewDecision: 'APPROVED',
-        checks: [{ status: 'COMPLETED', conclusion: 'SUCCESS' }],
-        baseRefName: 'master',
-      }),
-      { stdout: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n' },
-      { stdout: '2\t1\tsrc/file.ts\n' },
-      { stdout: 'diff --git a/src/file.ts b/src/file.ts\n@@ -1 +1 @@\n-old\n+new\n' },
-      { stdout: '' },
-      { stdout: '/repo\n/repo/.git\n/repo/.git\n' },
-      { stdout: '# branch.head feature/status\n' },
-      { stdout: 'https://github.com/owner/repo.git\n' },
-      { stdout: '', exitCode: 1 },
-    ])
-    const service = new RepositoryStatusService(fake, 0)
-    const first = await service.inspect('/repo')
-    const second = await service.inspect('/repo')
-    expect(second.pullRequest).toEqual(first.pullRequest)
-    expect(second.diff).toEqual(first.diff)
-  })
-
   it('keeps every file that fits and names the ones that do not', () => {
     const small = (path: string) => `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n-old\n+new\n`
     const huge = `diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml\n--- a/pnpm-lock.yaml\n+++ b/pnpm-lock.yaml\n@@ -1 +1 @@\n${'-x\n+y\n'.repeat(200)}`

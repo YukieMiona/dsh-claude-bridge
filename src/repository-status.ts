@@ -717,18 +717,9 @@ export class RepositoryStatusService {
   #stabilize(cwd: string, next: RepositoryStatus): RepositoryStatus {
     const previous = this.#lastReady.get(cwd)
     if (next.status !== 'ready') return previous ?? next
-    const sameCheckout = previous?.status === 'ready'
-      && previous.root === next.root
-      && previous.branch === next.branch
-    const stable = sameCheckout
-      ? {
-          ...next,
-          ...(next.pullRequest === undefined && previous.pullRequest !== undefined ? { pullRequest: previous.pullRequest } : {}),
-          ...(next.pullRequest === undefined && previous.pullRequest !== undefined && previous.diff !== undefined
-            ? { diff: previous.diff }
-            : next.diff === undefined && previous.diff !== undefined ? { diff: previous.diff } : {}),
-        }
-      : next
+    const sameCheckout = previous?.root === next.root && previous?.branch === next.branch
+    // Only a diff that Git could not give is filled in: a new one is what the checkout holds now.
+    const stable = sameCheckout && next.diff === undefined && previous?.diff !== undefined ? { ...next, diff: previous.diff } : next
     this.#lastReady.set(cwd, stable)
     return stable
   }
@@ -798,9 +789,13 @@ export class RepositoryStatusService {
         const result = await answer(this.#runtime, git, ['remote', 'get-url', 'origin'], cwd, GIT_TIMEOUT_MS)
         return result.exitCode === 0 ? parseGitHubRemote(result.stdout) : undefined
       }).catch(() => undefined)
-      const pullRequest = branch === undefined || remote === undefined
+      const asked = branch === undefined || remote === undefined
         ? undefined
         : await this.#pullRequest(cwd, remote, branch, startedAt)
+      // GitHub can be out of reach for a while: the pull request it last named
+      // stays, and the diff goes on against the base of that one.
+      const last = this.#lastReady.get(cwd)
+      const pullRequest = asked ?? (last?.root === root && last.branch === branch ? last.pullRequest : undefined)
       // Without a pull request the branch is measured against origin's
       // default branch (refs/remotes/origin/HEAD), so committed work stays
       // visible before it is pushed; a checkout without that ref falls back

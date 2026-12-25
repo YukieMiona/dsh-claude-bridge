@@ -93,8 +93,8 @@ async function world(branches: readonly string[]) {
   }
 
   const started: (readonly string[])[] = []
-  /** Set to hold every answer of GitHub back until it resolves. */
-  const network: { gate: Promise<void> } = { gate: Promise.resolve() }
+  /** Set `gate` to hold every answer of GitHub back until it resolves, and `down` to get none. */
+  const network: { gate: Promise<void>; down: boolean } = { gate: Promise.resolve(), down: false }
   const spawn = (spec: SubprocessSpawnSpec): SubprocessHandle => {
     const [executable = '', ...args] = spec.argv
     started.push([executable, ...args])
@@ -106,7 +106,7 @@ async function world(branches: readonly string[]) {
           await new Promise(resolve => { setTimeout(resolve, 20) })
           stdout = answer ?? ''
           return { exitCode: answer === undefined ? 1 : 0, signal: null }
-        })(github(args))
+        })(network.down ? undefined : github(args))
       : new Promise<{ exitCode: number; signal: null }>(resolve => {
           execFile(executable, args, { cwd: spec.cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }, (error, output) => {
             stdout = output
@@ -381,6 +381,30 @@ describe('pull requests of a sweep', () => {
     expect([...statuses].map(([branch, status]) => [branch, status.pullRequest?.checks])).toEqual([
       ['none', 'none'], ['passing', 'passing'], ['pending', 'pending'], ['failing', 'failing'], ['failing-later', 'failing'],
     ])
+  })
+})
+
+describe('a pull request while GitHub does not answer', () => {
+  it('stays, and the diff against its base goes on', async () => {
+    const repo = await world(['one'])
+    const path = String(repo.checkouts.get('one'))
+    // The base is not the default branch of the remote, so only the pull request names it.
+    repo.git(repo.root, 'update-ref', 'refs/remotes/origin/next', DEFAULT_BRANCH)
+    repo.git(repo.root, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/next')
+    repo.git(path, 'update-ref', 'refs/remotes/origin/next', 'HEAD')
+    repo.pulls.set('one', [{ number: 1, state: 'OPEN' }])
+    const before = await repo.service.inspect(path)
+    expect(before).toMatchObject({ pullRequest: { number: 1 }, diff: { additions: 1, files: 1 } })
+    repo.network.down = true
+    for (const [index, line] of ['fifth', 'sixth'].entries()) {
+      await appendFile(join(path, 'b.txt'), `${line}\n`)
+      const status = await repo.service.inspect(path)
+      expect(status.pullRequest).toEqual(before.pullRequest)
+      expect(status.diff).toMatchObject({ additions: index + 2, files: 2, patch: expect.stringContaining(`+${line}\n`) })
+      expect(status.diff?.patch).toContain('+one\n')
+    }
+    repo.git(path, 'checkout', '-q', '-b', 'second')
+    expect((await repo.service.inspect(path)).pullRequest).toBeUndefined()
   })
 })
 
