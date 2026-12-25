@@ -27,7 +27,8 @@ export interface ProxySources {
   readonly systemProxy?: ProxyEnv | undefined
 }
 
-function settingsEnv(file: string): Env {
+/** The `env` block of Claude Code's user settings. */
+export function userSettingsEnv(file = join(process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), '.claude'), 'settings.json')): Env {
   try {
     const env = (JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/u, '')) as { env?: unknown } | null)?.env
     if (env === null || typeof env !== 'object') return {}
@@ -44,7 +45,7 @@ export function claudeProxyVariables(sources: ProxySources = {}): Readonly<Recor
     ...host,
     // The system proxy reaches a child only when the Host names none (system-proxy.ts).
     ...(hasProxyEnv(host) ? undefined : sources.systemProxy),
-    ...settingsEnv(sources.settingsFile ?? join(process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), '.claude'), 'settings.json')),
+    ...userSettingsEnv(sources.settingsFile),
   }
   return Object.fromEntries([...PROXY_NAMES, ...NO_PROXY_NAMES].flatMap(name => {
     const value = env[name]
