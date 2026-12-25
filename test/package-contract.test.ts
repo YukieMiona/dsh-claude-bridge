@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import * as buildConfigModule from '../tsdown.config.ts'
+import { PLUGIN_PACKAGE_NAME } from '../src/constants.ts'
 
 const root = join(import.meta.dirname, '..')
 
@@ -37,6 +38,11 @@ describe('published package contract', () => {
     ]
     const contents = await Promise.all(paths.map(path => readFile(join(root, path), 'utf8')))
     expect(contents.join('\n')).not.toContain('claude-code-cli')
+  })
+
+  it('has the name under which the settings open it on the Plugins page', async () => {
+    const packageJson = JSON.parse(await readFile(join(root, 'package.json'), 'utf8')) as { name: string }
+    expect(PLUGIN_PACKAGE_NAME).toBe(packageJson.name)
   })
 
   it('declares the public DSH attachment service contract on the Desktop development graph', async () => {

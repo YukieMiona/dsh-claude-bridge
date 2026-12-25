@@ -56,11 +56,12 @@ export const CLAUDE_UNKNOWN_MESSAGE_PREFIX = 'Unknown Claude SDK message: '
  *  read it into Claude at the next model step. */
 export const CLAUDE_STEERING_SERVICE = 'claudeSteering'
 
+/** The name of this package on npm and on DSH's page "Plugins". */
+export const PLUGIN_PACKAGE_NAME = 'dsh-claude-link'
+
 export const CLAUDE_DOCTOR_PATH = '/plugins/dsh-claude/doctor'
 export const CLAUDE_CLIENT_DIAGNOSTICS_PATH = '/plugins/dsh-claude/client-diagnostics'
-export const CLAUDE_UPDATE_CHECK_PATH = '/plugins/dsh-claude/update/check'
 export const CLAUDE_USAGE_PATH = '/plugins/dsh-claude/usage'
-export const CLAUDE_UPDATE_PATH = '/plugins/dsh-claude/update'
 export const CLAUDE_PROJECTION_PATH = '/plugins/dsh-claude/projection'
 export const CLAUDE_GLOBAL_SETTINGS_PATH = '/plugins/dsh-claude/settings/global'
 export const CLAUDE_REPOSITORY_SETUP_PATH = '/plugins/dsh-claude/repository/setup'

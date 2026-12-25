@@ -67,7 +67,6 @@ import { restoreWorktreeTree } from './worktree-snapshot.ts'
 import { linkedRepositoryShown, touchedFilePaths, touchedPullRequests, touchedRepositoryRoots, visitedPaths } from './touched-repositories.ts'
 import { SessionRootLedger } from './session-root-ledger.ts'
 import { ReviewCommentStore } from './review-comments.ts'
-import { registerClaudeUpdateRoutes } from './update-routes.ts'
 import { registerClaudeWarmRoute } from './warm-start-routes.ts'
 import { canonicalClaudeSelection, claudeModelRow, claudeModelsOf, claudeModelValue, ensureClaudeModels, latestClaudeModels, onClaudeLineup, probeClaudeModels, recordGatewayModels } from './model-catalog.ts'
 import { withElectronNodeRunner } from './windows-job-runner.ts'
@@ -888,12 +887,6 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   ctx.inject(['webServer'], webCtx => {
     registerClaudeClientDiagnosticsRoute(webCtx)
     registerClaudeDoctorRoutes(webCtx, subprocess, supervisor, supervisorConfig, () => configValue(config, 'executablePath') || undefined, bootFailure, () => regionGate.ensure())
-    const desktopActions = webCtx.get('desktopActions') as { requestRestart?: () => void } | undefined
-    registerClaudeUpdateRoutes(webCtx, subprocess, {
-      ...(typeof desktopActions?.requestRestart === 'function'
-        ? { requestRestart: desktopActions.requestRestart.bind(desktopActions) }
-        : {}),
-    })
     registerClaudeGlobalSettingsRoute(webCtx, {
       defaultLimits,
       models: () => claudeModelsOf(CLAUDE_CODE_PROVIDER).map(row => ({ value: row.id, label: row.name })),
