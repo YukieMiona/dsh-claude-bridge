@@ -302,7 +302,7 @@ describe('pull requests of a sweep', () => {
     const paths = Array.from({ length: 90 }, (_, index) => `/checkouts/b${index}`)
     let queries = 0
     const spawn = (spec: SubprocessSpawnSpec): SubprocessHandle => {
-      const [executable = '', command = ''] = spec.argv
+      const [executable = '', ...args] = spec.argv
       const cwd = String(spec.cwd)
       const answers: Record<string, string> = {
         'rev-parse': `${cwd}\n${cwd}/.git\n${cwd}/.git\n`,
@@ -311,7 +311,7 @@ describe('pull requests of a sweep', () => {
         api: JSON.stringify({ data: { repository: {} } }),
       }
       if (executable === 'gh') queries += 1
-      const stdout = answers[command]
+      const stdout = answers[args.find(arg => arg in answers) ?? '']
       return {
         collected: {
           stdout: { readFrom: () => ({ text: stdout ?? '', nextOffset: 0, lossy: false }) },
@@ -426,6 +426,41 @@ describe('new files around a session in a folder below the root', () => {
   })
 })
 
+describe('names outside ASCII', () => {
+  it('are shown as they are in the diff', async () => {
+    const repo = await world(['one'])
+    const path = String(repo.checkouts.get('one'))
+    await writeFile(join(path, '说明.txt'), 'one\n')
+    repo.git(path, 'add', '.')
+    repo.git(path, 'commit', '-qm', 'name')
+    await appendFile(join(path, '说明.txt'), 'two\n')
+    await writeFile(join(path, 'größe.txt'), 'x\n')
+    const patch = (await repo.service.inspect(path)).diff?.patch
+    expect(patch).toContain('diff --git a/说明.txt b/说明.txt\n')
+    expect(patch).toContain('diff --git a/größe.txt b/größe.txt\n')
+  })
+
+  it('are shown as they are in the list of conflicts', async () => {
+    const repo = await world(['one'])
+    const path = String(repo.checkouts.get('one'))
+    const folder = join(path, 'folder')
+    await mkdir(folder)
+    const commit = async (text: string): Promise<void> => {
+      await writeFile(join(path, '说明.txt'), `${text}\n`)
+      repo.git(path, 'add', '.')
+      repo.git(path, 'commit', '-qm', text)
+    }
+    await commit('base')
+    repo.git(path, 'checkout', '-qb', 'other')
+    await commit('theirs')
+    repo.git(path, 'checkout', '-q', 'one')
+    await commit('ours')
+    expect(() => repo.git(path, 'merge', 'other')).toThrow()
+    expect((await repo.service.inspect(path)).conflicts).toEqual(['说明.txt'])
+    expect((await repo.service.inspect(folder)).conflicts).toEqual(['../说明.txt'])
+  })
+})
+
 describe('conflicts', () => {
   it('names the files from the folder of the session', async () => {
     const repo = await world(['one'])
@@ -453,6 +488,7 @@ describe('conflicts', () => {
 })
 
 describe('diff of a checkout that changed', () => {
+  const notUtf8 = (path: string): Buffer => Buffer.from(join(path, '\xFF.txt'), 'latin1')
   /** Each step changes the checkout after the last sweep has read it. */
   const steps: readonly (readonly [string, (path: string, git: (cwd: string, ...args: readonly string[]) => string) => Promise<unknown>])[] = [
     ['an edit', path => writeFile(join(path, 'b.txt'), 'first\nsecond\nthird\nFOURTH\n')],
@@ -466,6 +502,14 @@ describe('diff of a checkout that changed', () => {
     ['an edit inside the new directory', path => writeFile(join(path, 'nested', 'c.txt'), 'y\n')],
     ['a quoted path', path => writeFile(join(path, 'ü.txt'), 'x\n')],
     ['an edit of the quoted path', path => writeFile(join(path, 'ü.txt'), 'y\n')],
+    ['a commit of a path that is not UTF-8', async (path, git) => {
+      await writeFile(notUtf8(path), 'x\n')
+      git(path, 'add', '.')
+      git(path, 'commit', '-qm', 'not UTF-8')
+    }],
+    ['an edit of the path that is not UTF-8', path => writeFile(notUtf8(path), 'y\n')],
+    ['a second edit of the path that is not UTF-8', path => writeFile(notUtf8(path), 'z\n')],
+    ['a removal of the path that is not UTF-8', path => rm(notUtf8(path))],
     ['a commit', async (path, git) => {
       await writeFile(join(path, 'committed.txt'), 'x\n')
       git(path, 'add', '.')

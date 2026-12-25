@@ -50,6 +50,8 @@ export function parseWorktreeList(output: string): readonly string[] {
   return paths
 }
 const MAX_TEXT_CHARS = 1_024
+/** Git writes a name outside ASCII as octal escapes unless it is told not to. */
+const PLAIN_NAMES = ['-c', 'core.quotePath=false'] as const
 const MAX_CONFLICT_PATHS = 100
 const PULL_REQUEST_FIELDS = 'number,title,url,state,isDraft,reviewDecision,mergeStateStatus,mergedAt,statusCheckRollup,author,createdAt,baseRefName,headRefName,additions,deletions,changedFiles'
 
@@ -473,7 +475,8 @@ interface CheckoutPlace {
  *  that cannot be told cheaply. The status names HEAD, the index entries and
  *  the changed paths, but not what the changed files hold: each one's inode
  *  times stand for that. An untracked directory or a submodule hides changes
- *  behind one entry, and a quoted path would have to be decoded first. */
+ *  behind one entry. A quoted path would have to be decoded first, and one that
+ *  is not UTF-8 is not the name of the file any more. */
 async function diffKey(root: string, base: string, status: CommandResult): Promise<string | undefined> {
   if (status.lossy) return undefined
   const parts = [base, status.stdout]
@@ -485,7 +488,7 @@ async function diffKey(root: string, base: string, status: CommandResult): Promi
     if (fieldsBeforePath > 1 && fields[2] !== 'N...') return undefined
     // A rename lists the new path, a tab, then the old one.
     const path = fields.slice(fieldsBeforePath).join(' ').split('\t')[0] ?? ''
-    if (path.length === 0 || path.startsWith('"') || path.endsWith('/')) return undefined
+    if (path.length === 0 || path.startsWith('"') || path.includes('\uFFFD') || path.endsWith('/')) return undefined
     parts.push(await stamp(join(root, path), lstat as typeof stat))
   }
   return parts.join('\n')
@@ -769,13 +772,13 @@ export class RepositoryStatusService {
       if (place === undefined) return { status: 'not-repository', cwd: safeCwd }
       const { root, gitDir, commonDir } = place
       // From the root: git names the paths relative to the folder it runs in, and diffKey reads those files.
-      const statusResult = await run(this.#runtime, git, ['status', '--porcelain=v2', '--branch', '--untracked-files=normal'], root, GIT_TIMEOUT_MS)
+      const statusResult = await run(this.#runtime, git, [...PLAIN_NAMES, 'status', '--porcelain=v2', '--branch', '--untracked-files=normal'], root, GIT_TIMEOUT_MS)
       if (statusResult.exitCode !== 0) return { status: 'unavailable', cwd: safeCwd }
       const status = parseGitStatus(statusResult.stdout)
       if (status.conflicts !== undefined && normalizedPath(cwd) !== normalizedPath(root)) {
         // The session is asked to resolve these files, so they are named from its own folder.
         // Those names can be far longer than the ones above: a cut list would read as no conflict.
-        const fromCwd = await run(this.#runtime, git, ['-c', 'status.relativePaths=true', 'status', '--porcelain=v2', '--untracked-files=no'], cwd, GIT_TIMEOUT_MS, MAX_RAW_DIFF_BYTES)
+        const fromCwd = await run(this.#runtime, git, [...PLAIN_NAMES, '-c', 'status.relativePaths=true', 'status', '--porcelain=v2', '--untracked-files=no'], cwd, GIT_TIMEOUT_MS, MAX_RAW_DIFF_BYTES)
         if (fromCwd.exitCode !== 0 || fromCwd.lossy) return { status: 'unavailable', cwd: safeCwd }
         status.conflicts = parseGitStatus(fromCwd.stdout).conflicts ?? []
       }
@@ -866,7 +869,7 @@ export class RepositoryStatusService {
       const numstat = await run(this.#runtime, git, ['diff', '--no-ext-diff', '--numstat', base, '--'], root, GIT_TIMEOUT_MS)
       if (numstat.exitCode !== 0 || numstat.lossy) return undefined
       const summary = parseDiffNumstat(numstat.stdout)
-      const patch = await run(this.#runtime, git, [...await diffFuncnameArgs(), 'diff', '--no-ext-diff', '--no-color', '--unified=3', base, '--'], root, GIT_TIMEOUT_MS, MAX_RAW_DIFF_BYTES)
+      const patch = await run(this.#runtime, git, [...PLAIN_NAMES, ...await diffFuncnameArgs(), 'diff', '--no-ext-diff', '--no-color', '--unified=3', base, '--'], root, GIT_TIMEOUT_MS, MAX_RAW_DIFF_BYTES)
       if (patch.exitCode !== 0) return { ...summary, truncated: true }
       const untracked = await this.#untrackedDiff(root, git, signal)
       const packed = packPatchByFile(`${patch.stdout}${untracked.patch}`)
@@ -894,7 +897,7 @@ export class RepositoryStatusService {
       // The caller is gone or the route budget elapsed: stop spawning.
       if (signal?.aborted === true) return { additions, files: paths.length, patch, truncated: true }
       const result = await run(this.#runtime, git, [
-        'diff', '--no-ext-diff', '--no-color', '--unified=3', '--numstat', '--patch', '--no-index', '--', '/dev/null', path,
+        ...PLAIN_NAMES, 'diff', '--no-ext-diff', '--no-color', '--unified=3', '--numstat', '--patch', '--no-index', '--', '/dev/null', path,
       ], root, GIT_TIMEOUT_MS, MAX_DIFF_BYTES)
       if (result.exitCode !== 0 && result.exitCode !== 1) {
         truncated = true

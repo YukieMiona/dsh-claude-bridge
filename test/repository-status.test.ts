@@ -199,7 +199,7 @@ describe('repository status service', () => {
       stdio: { stdin: 'ignore', stdout: { maxBytes: 65_536 }, stderr: { maxBytes: 65_536 } },
     })
     expect(fake.spawn.mock.calls[1]?.[0].argv).toEqual([
-      '/bin/git', 'status', '--porcelain=v2', '--branch', '--untracked-files=normal',
+      '/bin/git', '-c', 'core.quotePath=false', 'status', '--porcelain=v2', '--branch', '--untracked-files=normal',
     ])
     expect(fake.spawn.mock.calls[3]?.[0].argv).toEqual([
       '/bin/gh', 'api', 'graphql', '-f', 'owner=owner', '-f', 'name=repo', '-f', 'b0=feature/status', '-f', expect.stringMatching(/^query=/u),
@@ -211,6 +211,7 @@ describe('repository status service', () => {
     expect(fake.spawn.mock.calls[6]?.[0]).toMatchObject({
       argv: [
         '/bin/git',
+        '-c', 'core.quotePath=false',
         '-c', expect.stringMatching(/^core\.attributesFile=.+diff-attributes$/u),
         '-c', `diff.dshweb.xfuncname=${DSHWEB_FUNCNAME}`,
         'diff', '--no-ext-diff', '--no-color', '--unified=3', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '--',
@@ -293,7 +294,7 @@ describe('repository status service', () => {
     expect(status.diff?.patch).toContain('diff --git a/new.ts b/new.ts')
     expect(fake.spawn.mock.calls[6]?.[0].argv).toEqual(['/bin/git', 'ls-files', '--others', '--exclude-standard', '-z'])
     expect(fake.spawn.mock.calls[7]?.[0].argv).toEqual([
-      '/bin/git', 'diff', '--no-ext-diff', '--no-color', '--unified=3', '--numstat', '--patch', '--no-index', '--', '/dev/null', 'new.ts',
+      '/bin/git', '-c', 'core.quotePath=false', 'diff', '--no-ext-diff', '--no-color', '--unified=3', '--numstat', '--patch', '--no-index', '--', '/dev/null', 'new.ts',
     ])
   })
 
