@@ -692,10 +692,15 @@ export class RepositorySetupService {
     }
     // `--ignore-missing`: a branch that is gone holds nothing, and a pull
     // request that could not be fetched keeps nothing.
-    const count = await this.#run(git, [
-      'rev-list', '--ignore-missing', '--count', ...refs, '--not', '--remotes', ...(pullRequestHead === undefined ? [] : [pullRequestHead]),
-    ], cwd)
-    if (count.exitCode !== 0 || count.stdout.trim() !== '0') {
+    const allIn = async (kept: readonly string[]) => {
+      const count = await this.#run(git, ['rev-list', '--ignore-missing', '--count', ...refs, '--not', ...kept], cwd)
+      return count.exitCode === 0 && count.stdout.trim() === '0'
+    }
+    const kept = pullRequestHead === undefined ? [] : [pullRequestHead]
+    if (await allIn(kept)) return
+    // This clone still lists a remote branch that was deleted since the last fetch.
+    await this.#fetchRemotes(git, cwd)
+    if (!await allIn(['--remotes', ...kept])) {
       throw new RepositorySetupError('unpushed-commits', 'The branch has commits that are neither in the pull request nor on a remote. Nothing was removed. Push or discard them first.')
     }
   }

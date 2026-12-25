@@ -42,11 +42,13 @@ function runtime() {
     const done = command === 'gh'
       ? Promise.resolve({ exitCode: 0, signal: null }).then(outcome => { stdout = 'https://github.com/owner/repo/pull/7\n'; return outcome })
       : new Promise<{ exitCode: number; signal: null }>(resolve => {
-          execFile(command, args, { cwd: spec.cwd, env: { ...env, ...spec.env }, encoding: 'utf8' }, (error, out, err) => {
+          const child = execFile(command, args, { cwd: spec.cwd, env: { ...env, ...spec.env }, encoding: 'utf8' }, (error, out, err) => {
             stdout = out
             stderr = err
             resolve({ exitCode: error === null ? 0 : typeof error.code === 'number' ? error.code : 1, signal: null })
           })
+          const { stdin } = spec.stdio as { stdin?: 'ignore' | { data: string } }
+          if (typeof stdin === 'object') child.stdin?.end(stdin.data)
         })
     return {
       collected: {
@@ -139,6 +141,53 @@ describe('update branch by rebase', { timeout: 30_000 }, () => {
     expect(subjects(origin, 'feature')).toEqual(['my better work', 'main moves', 'base'])
   })
 
+  it('replaces an amended commit of a branch that came with the clone', async () => {
+    await feature()
+    git(other, 'fetch', '-q')
+    git(home, 'clone', '-q', origin, 'fresh')
+    const fresh = join(home, 'fresh')
+    git(fresh, 'switch', '-q', 'feature')
+    git(fresh, 'commit', '-q', '--amend', '-m', 'my better work')
+    await mainMoves('main.txt', 'main moves')
+    await expect(act(fresh, { action: 'update-branch', baseBranch: 'main' })).resolves.toMatchObject({ pushed: true })
+    expect(subjects(origin, 'feature')).toEqual(['my better work', 'main moves', 'base'])
+  })
+
+  it('refuses to remove a commit of someone else that was pulled and then dropped here', async () => {
+    const before = await feature()
+    git(other, 'config', 'user.email', 'other@example.invalid')
+    const theirs = await someoneElsePushes()
+    git(mine, 'pull', '-q', '--ff-only')
+    git(mine, 'reset', '-q', '--hard', before)
+    await mainMoves('main.txt', 'main moves')
+    await expect(act(mine, { action: 'update-branch', baseBranch: 'main' })).rejects.toMatchObject({ code: 'remote-ahead' })
+    expect(tip(origin, 'feature')).toBe(theirs)
+    expect(tip(mine, 'feature')).toBe(before)
+  })
+
+  it('accepts a commit of someone else that was reworded here', async () => {
+    await feature()
+    git(other, 'config', 'user.email', 'other@example.invalid')
+    await someoneElsePushes()
+    git(mine, 'pull', '-q', '--ff-only')
+    git(mine, 'commit', '-q', '--amend', '-m', 'their work, reworded')
+    await mainMoves('main.txt', 'main moves')
+    await expect(act(mine, { action: 'update-branch', baseBranch: 'main' })).resolves.toMatchObject({ pushed: true })
+    expect(subjects(origin, 'feature')).toEqual(['their work, reworded', 'my work', 'main moves', 'base'])
+  })
+
+  it('goes back to the commits of the remote when the server refuses the push', async () => {
+    const before = await feature()
+    await mainMoves('main.txt', 'main moves')
+    const hook = join(origin, 'hooks', 'pre-receive')
+    await writeFile(hook, '#!/bin/sh\nexit 1\n')
+    await chmod(hook, 0o755)
+    await expect(act(mine, { action: 'update-branch', baseBranch: 'main' })).rejects.toMatchObject({ code: 'push-failed' })
+    expect(tip(mine, 'feature')).toBe(before)
+    await rm(hook)
+    await expect(act(mine, { action: 'update-branch', baseBranch: 'main' })).resolves.toMatchObject({ pushed: true })
+  })
+
   it('still works on a branch so old that Git has dropped its reflog', async () => {
     await feature()
     git(mine, 'reflog', 'expire', '--expire=now', '--all')
@@ -205,6 +254,28 @@ describe('push of a branch that was started from the base branch of the remote',
     expect(tip(origin, 'main')).toBe(main)
     expect(tip(origin, 'feat')).toBe(tip(mine, 'feat'))
     expect(git(mine, 'rev-parse', '--abbrev-ref', 'feat@{upstream}')).toBe('origin/feat')
+  })
+
+  it.each([
+    ['branch.feat.pushRemote', 'fork'],
+    ['remote.pushDefault', 'fork'],
+    ['push.default', 'current'],
+  ])('goes to the fork that %s names', async (name, value) => {
+    const fork = join(home, 'fork.git')
+    git(home, 'clone', '-q', '--bare', origin, fork)
+    git(mine, 'remote', 'add', 'fork', fork)
+    git(mine, 'fetch', '-q', 'fork')
+    git(mine, 'branch', '-q', '--set-upstream-to', 'fork/main')
+    git(mine, 'config', name, value)
+    await expect(act(mine, { action: 'commit-push', message: 'work', includeUnstaged: true })).resolves.toMatchObject({ pushed: true })
+    expect(tip(fork, 'feat')).toBe(tip(mine, 'feat'))
+    expect(branches(origin)).not.toContain('feat')
+  })
+
+  it('goes to the only remote when none is called origin', async () => {
+    git(mine, 'remote', 'rename', 'origin', 'github')
+    await expect(act(mine, { action: 'commit-push', message: 'work', includeUnstaged: true })).resolves.toMatchObject({ pushed: true })
+    expect(tip(origin, 'feat')).toBe(tip(mine, 'feat'))
   })
 
   it('goes there too before a pull request is created', async () => {
@@ -363,6 +434,17 @@ describe('clean up', { timeout: 30_000 }, () => {
     const { path, body, head } = await mergedPullRequest('a worktree of another tool')
     await expect(cleanUp(body)).resolves.toMatchObject({ status: 409, body: { error: 'unpushed-commits' } })
     expect(tip(path, 'HEAD')).toBe(head)
+  })
+
+  it('refuses without a pull request when the remote branch was deleted since the last fetch', async () => {
+    const pushed = await feature()
+    git(mine, 'switch', '-q', 'main')
+    const path = join(home, 'wt')
+    git(mine, 'worktree', 'add', '-q', path, 'feature')
+    git(origin, 'branch', '-D', 'feature')
+    await expect(cleanUp({ path })).resolves.toMatchObject({ status: 409, body: { error: 'unpushed-commits' } })
+    expect(tip(mine, 'feature')).toBe(pushed)
+    expect(existsSync(path)).toBe(true)
   })
 
   it('refuses a name in place of the commit of the pull request', async () => {

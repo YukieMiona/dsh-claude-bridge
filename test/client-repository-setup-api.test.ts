@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { CLAUDE_REPOSITORY_SETUP_PATH } from '../src/constants.ts'
-import { loadRepositoryBranches, parseRepositorySetupEvent, prepareRepository, refreshRepositoryBranches } from '../src/client/repository-setup-api.ts'
+import { cleanupMergedRepository, loadRepositoryBranches, parseRepositorySetupEvent, prepareRepository, refreshRepositoryBranches } from '../src/client/repository-setup-api.ts'
 import { PluginRequestError, __resetPluginTransport, __setPluginFetch } from '../src/client/plugin-transport.ts'
 import { clientBudgetMs } from '../src/plugin-budget.ts'
 
@@ -131,5 +131,12 @@ describe('repository setup progress API', () => {
     expect(error.reason).toBe('cancelled')
     const [, init] = request.mock.calls[0] as unknown as [string, RequestInit]
     expect(init.signal?.aborted).toBe(true)
+  })
+
+  it('asks for the check of unpushed commits when no pull request is known, for a Host from before the plugin update', async () => {
+    const request = serve(async () => new Response(JSON.stringify({ mode: 'worktree', root: '/repo', branch: 'work' }), { status: 200 }))
+    await cleanupMergedRepository('/wt').catch(() => undefined)
+    const [, init] = request.mock.calls[0] as unknown as [string, RequestInit]
+    expect(JSON.parse(String(init.body))).toMatchObject({ path: '/wt', requirePushed: true })
   })
 })

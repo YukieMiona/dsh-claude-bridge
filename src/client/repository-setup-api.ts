@@ -136,7 +136,8 @@ export async function cleanupMergedRepository(path: string, baseBranch?: string,
       path,
       ...(baseBranch === undefined ? {} : { baseBranch }),
       ...(branch === undefined ? {} : { branch }),
-      ...(pullRequestHead === undefined ? {} : { pullRequestHead }),
+      // A Host from before `pullRequestHead` checks for unpushed commits only when asked.
+      ...(pullRequestHead === undefined ? { requirePushed: true } : { pullRequestHead }),
     },
   })
   if ((body.mode !== 'worktree' && body.mode !== 'checkout') || typeof body.root !== 'string' || typeof body.branch !== 'string') {

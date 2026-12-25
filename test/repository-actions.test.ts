@@ -364,6 +364,8 @@ describe('repository action service', () => {
       { stdout: '' },
       { stdout: 'cccccccccccccccccccccccccccccccccccccccc\n' },
       { stdout: '\t\t\n' },
+      // No push remote is set, and origin exists.
+      { stdout: '', exitCode: 1 }, { stdout: '', exitCode: 1 }, { stdout: '', exitCode: 1 }, { stdout: 'origin\n' },
       { stdout: '', stderr: 'fatal: the remote end hung up unexpectedly\n', exitCode: 1 },
     ])
     const service = new RepositoryActionService(fake, async () => 'claude')
