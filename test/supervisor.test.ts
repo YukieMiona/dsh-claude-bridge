@@ -2857,6 +2857,25 @@ describe('Claude supervisor', () => {
       await runtime.dispose()
     })
 
+    it('goes to the turn of its own session as soon as that turn has a slot', async () => {
+      const transport = factory()
+      const runtime = supervisor(transport.create, 1)
+      const { agent } = fakeAgent('one')
+      const first = await runtime.runTurn({ agent: fakeAgent('two', '/workspace/two').agent, prompt: 'work' })
+      const turn = runtime.runTurn({ agent, prompt: 'wait for a slot' })
+      await pause(10)
+      const asked = runtime.sideQuestion(agent, 'opus', undefined, 'which port?', never())
+      await pause(10)
+      transport.queries[0]!.push(init('two-claude-session', '/workspace/two'))
+      transport.queries[0]!.push(result('two', 'two-claude-session'))
+      await collect(first)
+      await turn
+      expect(await asked).toBe('re: which port?')
+      expect(runtime.snapshots()).toEqual([expect.objectContaining({ sessionId: 'one', state: 'running' })])
+      expect(transport.queries).toHaveLength(2)
+      await runtime.dispose()
+    })
+
     it('waits for the answer of another session, and does not end it', async () => {
       const transport = factory()
       const runtime = supervisor(transport.create, 1)

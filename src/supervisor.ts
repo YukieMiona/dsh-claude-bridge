@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { ALREADY_SENT_TO_CLAUDE, FOREIGN_TURN_LABEL, REATTACHED_TURN_LABEL, TASK_REACTION_LABEL } from './turn-labels.ts'
 import { readFile } from 'node:fs/promises'
+import { setTimeout as delay } from 'node:timers/promises'
 import {
   query as claudeQuery,
   type EffortLevel,
@@ -103,6 +104,8 @@ const SIDECAR_DRAIN_TIMEOUT_MS = 3_000
 export const CLAUDE_METADATA_TIMEOUT_MS = 15_000
 /** A side question waits for a whole answer of the model. */
 export const CLAUDE_SIDE_QUESTION_TIMEOUT_MS = 180_000
+/** How often a side question without a slot looks for one. */
+const SIDE_QUESTION_LOOK_AGAIN_MS = 500
 /** Why a process can end while its session goes on. The reasons that end the
  *  session, the region check and a failure of Claude Code are not here. */
 const ENDS_THAT_SPARE_A_QUESTION: ReadonlySet<string | undefined> = new Set([
@@ -1056,8 +1059,6 @@ export class ClaudeSupervisor {
   /** Prevent a capacity change between a failed attempt and parking the head
    *  from becoming a lost wake-up. */
   #admissionRevision = 0
-  /** Side questions that wait for a slot. */
-  readonly #capacityWaiters = new Set<() => void>()
   #blockedAdmissionRevision: number | undefined
 
   constructor(dependencies: {
@@ -2665,10 +2666,7 @@ export class ClaudeSupervisor {
       } finally {
         entry.asides -= 1
         entry.lastUsedAt = Date.now()
-        if (entry.active === undefined && entry.state === 'idle') {
-          this.#armIdleTimer(entry)
-          this.#notifyCapacityChange()
-        }
+        if (entry.active === undefined && entry.state === 'idle') this.#armIdleTimer(entry)
       }
     }
   }
@@ -2683,7 +2681,6 @@ export class ClaudeSupervisor {
     while (true) {
       const live = this.#hasLiveEntry(agent) ? this.#entries.get(sessionId) : undefined
       if (live !== undefined && !rerouted(live)) return live
-      const revision = this.#admissionRevision
       try {
         return await this.#admitMetadata(agent, async cancellation => {
           // Closed while it waited for the gate: start nothing for it.
@@ -2702,19 +2699,10 @@ export class ClaudeSupervisor {
         // then goes to the process of that turn.
         if (error instanceof ClaudeMetadataDeferredError || error instanceof ClaudeTurnBusyError) continue
         if (!(error instanceof ClaudeProcessLimitError)) throw error
-        if (this.#admissionRevision === revision) await this.#nextCapacityChange(signal)
+        // Every slot is in use, or a turn waits for one. A look costs little,
+        // and no event tells of each way in which that can change.
+        await delay(SIDE_QUESTION_LOOK_AGAIN_MS, undefined, { signal, ref: false })
       }
-    }
-  }
-
-  async #nextCapacityChange(signal: AbortSignal): Promise<void> {
-    let wake: () => void = () => undefined
-    const changed = new Promise<void>(resolve => { wake = resolve })
-    this.#capacityWaiters.add(wake)
-    try {
-      await withAbort(changed, signal)
-    } finally {
-      this.#capacityWaiters.delete(wake)
     }
   }
 
@@ -3035,10 +3023,6 @@ export class ClaudeSupervisor {
     this.#admissionRevision += 1
     this.#blockedAdmissionRevision = undefined
     this.#scheduleTurnAdmissions()
-    // After the turns: a side question takes what they leave.
-    const waiting = [...this.#capacityWaiters]
-    this.#capacityWaiters.clear()
-    for (const wake of waiting) wake()
   }
 
   #scheduleLimitReconciliation(): void {
