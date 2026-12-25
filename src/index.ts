@@ -31,7 +31,7 @@ import { claudeBridgeDiagnostics, registerClaudeDoctorRoutes, type ClaudeBridgeD
 import { registerClaudeProjectionRoute } from './projection-routes.ts'
 import { RepositoryStatusService, type RepositoryStatus } from './repository-status.ts'
 import { redactText, type ClaudeActivityEvent } from './events.ts'
-import { comparablePath, RepositorySetupService } from './repository-setup.ts'
+import { RepositorySetupService } from './repository-setup.ts'
 import { summarizeBranchSlug } from './branch-name.ts'
 import { summarizeSessionTitle } from './session-title.ts'
 import { answerTimelineReport } from './timeline-report.ts'
@@ -67,6 +67,7 @@ import { restoreWorktreeTree } from './worktree-snapshot.ts'
 import { linkedRepositoryShown, touchedFilePaths, touchedPullRequests, touchedRepositoryRoots, visitedPaths } from './touched-repositories.ts'
 import { SessionRootLedger } from './session-root-ledger.ts'
 import { ReviewCommentStore } from './review-comments.ts'
+import { archiveWorktreeSessions } from './worktree-sessions.ts'
 import { registerClaudeWarmRoute } from './warm-start-routes.ts'
 import { canonicalClaudeSelection, claudeModelRow, claudeModelsOf, claudeModelValue, ensureClaudeModels, latestClaudeModels, onClaudeLineup, probeClaudeModels, recordGatewayModels } from './model-catalog.ts'
 import { withElectronNodeRunner } from './windows-job-runner.ts'
@@ -734,21 +735,13 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   ) => void
   injectWorkspaceRegistry(['workspaceRegistry'], sweepCtx => {
     // Deleting a workspace only drops its registration: the Host keeps every
-    // session log, and rebuilds the workspace from those headers on the next
-    // boot. Archiving the sessions that lived in the worktree is what makes
-    // the deletion stick. Resolved per sweep rather than injected so a Host
-    // without the service still gets worktree cleanup.
+    // session and lists it without a group. The sessions that lived in the
+    // worktree go to the archive with it, where a person can take them back.
+    // Resolved per sweep rather than injected so a Host without the service
+    // still gets worktree cleanup.
     const archiveSessions = async (worktreePath: string): Promise<void> => {
-      const persistence = sweepCtx.get('sessionPersistence') as {
-        list(): Promise<readonly { readonly id?: unknown; readonly cwd?: unknown }[]>
-      } | undefined
-      if (persistence === undefined) return
-      const target = comparablePath(worktreePath)
-      for (const header of await persistence.list()) {
-        if (typeof header.id !== 'string' || typeof header.cwd !== 'string') continue
-        if (comparablePath(header.cwd) !== target) continue
-        await sweepCtx.workspaceRegistry.archiveSession(header.id).catch(() => undefined)
-      }
+      const persistence = sweepCtx.get('sessionPersistence')
+      if (persistence !== undefined) await archiveWorktreeSessions(worktreePath, persistence, sweepCtx.workspaceRegistry)
     }
     const sweep = (): void => {
       try {
