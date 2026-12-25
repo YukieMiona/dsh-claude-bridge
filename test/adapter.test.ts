@@ -328,6 +328,9 @@ describe('direct prompt resolution', () => {
   })
 })
 
+/** For a test of what the Host gets when this plugin draws the transcript. */
+const pluginRenderer = async () => 'plugin' as const
+
 describe('DSH stream mapping', () => {
   it('sends settled prose without a text delta, so the Host does not time it as a first token', async () => {
     // Seen live: DSH showed 106 913 tok/s, because a delta stamped as the
@@ -337,7 +340,7 @@ describe('DSH stream mapping', () => {
       { type: 'text-delta', text: 'ne.' },
       { type: 'answer', text: 'Done.' },
       { type: 'complete', text: 'Done.' },
-    ]), { currentInitiator: () => agent, get: () => agent }, attachmentStore(), claudePreset)
+    ]), { currentInitiator: () => agent, get: () => agent }, attachmentStore(), claudePreset, undefined, pluginRenderer)
     const chunks = []
     for await (const chunk of adapter.stream(options())) chunks.push(chunk)
     expect(chunks.some(chunk => chunk.type === 'text-delta' || chunk.type === 'reasoning-delta')).toBe(false)
@@ -387,7 +390,7 @@ describe('DSH stream mapping', () => {
       { type: 'text-delta', text: 'lo' },
       { type: 'usage', usage: { inputTokens: 4, outputTokens: 2, cacheReadTokens: 1 } },
       { type: 'complete', text: 'hello' },
-    ]), { currentInitiator: () => agent, get: () => agent }, attachmentStore(), claudePreset)
+    ]), { currentInitiator: () => agent, get: () => agent }, attachmentStore(), claudePreset, undefined, pluginRenderer)
     const chunks = []
     for await (const chunk of adapter.stream(options())) chunks.push(chunk)
     expect(chunks).toEqual([
@@ -405,7 +408,7 @@ describe('DSH stream mapping', () => {
       { type: 'usage', usage: { inputTokens: 4, outputTokens: 2 } },
       { type: 'answer', text: 'Done: renamed it.' },
       { type: 'complete', text: 'Reading the file. Done: renamed it.' },
-    ]), { currentInitiator: () => agent, get: () => agent }, attachmentStore(), claudePreset)
+    ]), { currentInitiator: () => agent, get: () => agent }, attachmentStore(), claudePreset, undefined, pluginRenderer)
     const chunks = []
     for await (const chunk of adapter.stream(options())) chunks.push(chunk)
     expect(chunks).toEqual([
@@ -425,7 +428,7 @@ describe('DSH stream mapping', () => {
       { type: 'text-delta', text: 'All tasks completed.' },
       { type: 'usage', usage: { inputTokens: 8, outputTokens: 4 } },
       { type: 'complete', text: 'All tasks completed.' },
-    ]), { currentInitiator: () => agent, get: () => agent }, attachmentStore(), claudePreset)
+    ]), { currentInitiator: () => agent, get: () => agent }, attachmentStore(), claudePreset, undefined, pluginRenderer)
     const chunks = []
     for await (const chunk of adapter.stream(options())) chunks.push(chunk)
     expect(chunks).toEqual([
@@ -461,7 +464,7 @@ describe('DSH stream mapping', () => {
     const adapter = new ClaudeCodeAdapter(supervisorEvents([{ type: 'text-delta', text: 'partial' }], abort), {
       currentInitiator: () => agent,
       get: () => agent,
-    }, attachmentStore(), claudePreset)
+    }, attachmentStore(), claudePreset, undefined, pluginRenderer)
     const chunks = []
     for await (const chunk of adapter.stream(options())) chunks.push(chunk)
     expect(chunks).toEqual([
@@ -820,7 +823,7 @@ describe('DSH stream mapping under the native renderer', () => {
       { type: 'text-delta', text: 'Done.' },
       { type: 'answer', text: 'Done.' },
       { type: 'complete', text: 'Done.' },
-    ]), { currentInitiator: () => agent, get: () => agent }, attachmentStore(), claudePreset)
+    ]), { currentInitiator: () => agent, get: () => agent }, attachmentStore(), claudePreset, undefined, pluginRenderer)
     const chunks = []
     for await (const chunk of adapter.stream(options())) chunks.push(chunk)
     expect(chunks).toEqual([
@@ -1076,7 +1079,7 @@ describe('DSH stream mapping under the native renderer', () => {
     const adapter = new ClaudeCodeAdapter(supervisorEvents([
       { type: 'live-text', text: 'x' },
       { type: 'complete', text: '' },
-    ]), { currentInitiator: () => agent, get: () => agent }, attachmentStore(), claudePreset)
+    ]), { currentInitiator: () => agent, get: () => agent }, attachmentStore(), claudePreset, undefined, pluginRenderer)
     const chunks = []
     for await (const chunk of adapter.stream(options())) chunks.push(chunk)
     expect(chunks.some(chunk => chunk.type === 'text-delta')).toBe(false)
