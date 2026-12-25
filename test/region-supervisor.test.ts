@@ -19,6 +19,7 @@ class FakeQuery extends AsyncQueue<SDKMessage> {
   ended = false
   readonly interrupt = vi.fn(async () => undefined)
   readonly setPermissionMode = vi.fn(async () => undefined)
+  readonly askSideQuestion = vi.fn(async (question: string) => ({ response: `re: ${question}`, synthetic: false }))
   readonly initializationResult = vi.fn(async () => ({
     commands: [], agents: [], output_style: 'default', available_output_styles: [], models: [], account: {},
   }))
@@ -174,6 +175,22 @@ describe('the region check in front of the supervisor', () => {
     expect(made.queries).toHaveLength(2)
     expect(first.ended).toBe(true)
     expect([first.sent.length, second.sent.length]).toEqual([2, 1])
+  })
+
+  it('sends a side question only from a supported region, and through the proxy of now', async () => {
+    let proxy: string | undefined
+    const made = await harness({ proxy: () => proxy, keptMs: 0, recheckMs: 60_000 })
+    const agent = fakeAgent('one')
+    const first = await finishedTurn(made, agent)
+    const ask = (question: string) => made.supervisor.sideQuestion(agent, 'default', undefined, question, new AbortController().signal)
+    expect(await ask('one')).toBe('re: one')
+    proxy = (await proxyServer(made.trace.port)).address
+    expect(await ask('two')).toBe('re: two')
+    expect(made.queries).toHaveLength(2)
+    expect(first.ended).toBe(true)
+    made.trace.answer = () => 'CN'
+    await expect(ask('three')).rejects.toThrow(ClaudeRegionBlockedError)
+    expect(made.queries.flatMap(query => query.askSideQuestion.mock.calls.map(call => call[0]))).toEqual(['one', 'two'])
   })
 
   it('stays on its process when the proxy changes with the check switched off', async () => {

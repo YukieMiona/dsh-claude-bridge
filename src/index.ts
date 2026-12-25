@@ -46,6 +46,7 @@ import { JiraService } from './jira.ts'
 import { registerJiraRoute } from './jira-routes.ts'
 import { AskService } from './ask.ts'
 import { registerAskRoute } from './ask-routes.ts'
+import { registerSideQuestionRoute, SideQuestionStore } from './side-question.ts'
 import { registerReviewCommentRoute } from './review-comment-routes.ts'
 import { registerPlanFeedbackRoute } from './plan-feedback-routes.ts'
 import { registerClaudeClientDiagnosticsRoute } from './client-diagnostics-routes.ts'
@@ -994,6 +995,14 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       const agent = webCtx.agents.get(sessionId as never)
       return agent !== undefined && webCtx.agentPresets.composedPreset(agent.ctx) === CLAUDE_CODE_PRESET_ID
     }
+    const sideQuestions = new SideQuestionStore(async (sessionId, question, signal) => {
+      const agent = claudeAgent(sessionId)
+      const next = agent?.model?.current()
+      if (agent === undefined || next === undefined || !isClaudeProvider(next.provider)) throw new Error('The Claude session is unavailable.')
+      return supervisor.sideQuestion(agent, next.model, thinkingModeFor(next.reasoningEffort), question, signal)
+    })
+    webCtx.on('agent/disposed', ({ agent }) => { sideQuestions.close(agent.id as string) })
+    registerSideQuestionRoute(webCtx, sideQuestions, ownsClaudeSession)
     registerReviewCommentRoute(webCtx, reviewComments, ownsClaudeSession)
     registerPlanFeedbackRoute(webCtx, supervisor.planFeedback, ownsClaudeSession)
     registerClaudeBackgroundTaskRoute(webCtx, { background: (sessionId, toolUseId) => supervisor.backgroundToolCall(sessionId, toolUseId) })
@@ -1007,7 +1016,10 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       busy: sessionId => supervisor.snapshots().some(item => (
         item.sessionId === sessionId && (item.state === 'running' || item.state === 'interrupting')
       )),
-      reset: sessionId => supervisor.disposeSession(sessionId, 'rewind reset'),
+      reset: sessionId => {
+        sideQuestions.close(sessionId)
+        return supervisor.disposeSession(sessionId, 'rewind reset')
+      },
       restoreFiles: async (sessionId, tree) => {
         const agent = webCtx.agents.get(sessionId as never)
         const cwd = agent?.session.header.cwd
@@ -1090,7 +1102,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       const view = supervisor.loopView(sessionId)
       const sends = scheduledSends.list(sessionId)
       return sends.length === 0 ? view : { ...(view ?? { jobs: [] }), sends }
-    })
+    }, sideQuestions)
     // A session the Host has not loaded takes a send if Claude Code ran it; the
     // send wakes it when due. Resuming here would outlast the route's budget.
     registerScheduledSendRoute(webCtx, scheduledSends, sessionId =>

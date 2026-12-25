@@ -11,6 +11,7 @@ import type { RepositoryStatus } from './repository-status.ts'
 import type { ReviewComment } from './review-comments.ts'
 import type { ClaudePermissionModeView, ClaudePermissionSelector } from './permission-mode.ts'
 import type { ClaudeLoopView } from './loop-schedule.ts'
+import type { SideQuestionStore, SideQuestionView } from './side-question.ts'
 
 const MAX_SESSION_ID_CHARS = 1_024
 /** Slow-moving metadata refresh and stream heartbeat cadence; deliberately off
@@ -222,9 +223,17 @@ export function registerClaudeProjectionRoute(
   presetSettled: (listener: (sessionId: string) => void) => () => void = () => () => undefined,
   /** Read from memory, so it rides the first snapshot line and every sweep. */
   loopForSession: (sessionId: string) => ClaudeLoopView | undefined = () => undefined,
+  /** Read as each line is written, and pushed as it changes: a probe that
+   *  started before the answer must not write the older state over it. */
+  sideQuestions: Pick<SideQuestionStore, 'get' | 'subscribe'> = { get: () => undefined, subscribe: () => () => undefined },
 ): void {
   const info = (message: string): void => {
     ctx.logger?.info?.(message)
+  }
+
+  const sideQuestionOf = (sessionId: string): { sideQuestion?: SideQuestionView } => {
+    const value = sideQuestions.get(sessionId)
+    return value === undefined ? {} : { sideQuestion: value }
   }
 
   /** Everything the host already knows, without touching the repository. */
@@ -350,6 +359,10 @@ export function registerClaudeProjectionRoute(
         reviewComments: meta.reviewComments,
       })
     }
+    const writeSideQuestion = (sessionId: string): void => {
+      const value = sideQuestions.get(sessionId)
+      writeLine({ type: 'sideQuestion', session: sessionId, ...(value === undefined ? {} : { value }) })
+    }
     /** Sessions whose snapshot could not be read, and whether another attempt
      *  runs. The page judges no hole in the count of a session before its
      *  snapshot, so the interval below tries again until it is out. */
@@ -379,8 +392,9 @@ export function registerClaudeProjectionRoute(
       if (current) {
         writeLine({ type: 'resume', session: sessionId, seq })
         writeMeta(sessionId, meta)
+        writeSideQuestion(sessionId)
       } else {
-        writeLine({ type: 'snapshot', session: sessionId, seq, ...envelope(projection, meta, 'recent') })
+        writeLine({ type: 'snapshot', session: sessionId, seq, ...envelope(projection, meta, 'recent'), ...sideQuestionOf(sessionId) })
       }
       const writeIfNew = (next: ProjectionMeta): void => {
         if (closed || JSON.stringify(next) === JSON.stringify(metas.get(sessionId))) return
@@ -439,6 +453,9 @@ export function registerClaudeProjectionRoute(
     // the composer draws; waiting for the sweep left the Host's up for seconds.
     unsubscribes.push(presetSettled((sessionId) => {
       if (sessionIds.includes(sessionId)) void refreshMeta(sessionId).catch(() => undefined)
+    }))
+    unsubscribes.push(sideQuestions.subscribe(sessionId => {
+      if (sessionIds.includes(sessionId)) writeSideQuestion(sessionId)
     }))
     // Per-session, in parallel: a wedged repository probe costs its own lane
     // its first paint, not everyone else's.
@@ -516,7 +533,7 @@ export function registerClaudeProjectionRoute(
       info(`dsh-claude: projection poll for ${target.sessionId.slice(0, 64)}`)
       try {
         const projection = await sidecar.read(target.sessionId)
-        const body = envelope(projection, await assembleMeta(target.sessionId, projection.activities))
+        const body = { ...envelope(projection, await assembleMeta(target.sessionId, projection.activities)), ...sideQuestionOf(target.sessionId) }
         res.writeHead(200, {
           'content-type': 'application/json; charset=utf-8',
           'cache-control': 'no-store',

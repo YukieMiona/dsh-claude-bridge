@@ -46,6 +46,8 @@ import { ClaudeAgentPresetLabel, type ClaudeAgentPresetLabelInjected } from './C
 import { AgentPresetRoster, type AgentPresetRosterApi } from './agent-preset-roster.ts'
 import { ClaudeProjectionStore, type ClaudeProjectionSource } from './projection.ts'
 import { createClaudeCommandSource } from './claude-command-source.ts'
+import { askSideQuestion, closeSideQuestion } from './side-question.ts'
+import { ClaudeSideQuestion, type ClaudeSideQuestionInjected } from './ClaudeSideQuestion.tsx'
 import { ClaudePromptSaveAction, type ClaudePromptSaveActionInjected } from './ClaudePromptSaveAction.tsx'
 import { ClaudePermissionSelect, type ClaudePermissionSelectInjected } from './ClaudePermissionSelect.tsx'
 import { setClaudePermissionMode } from './permission-mode-api.ts'
@@ -164,7 +166,14 @@ export function apply(ctx: Context): void {
   const projections = new ClaudeProjectionStore({
     report: (kind, detail) => { diagnostics.report(kind, detail) },
   })
-  ctx.effect(() => ctx.inputTriggers.registerSource(createClaudeCommandSource(ctx, projections)), 'dsh-claude: Claude slash source')
+  ctx.effect(() => ctx.inputTriggers.registerSource(createClaudeCommandSource(ctx, projections, {
+    description: () => t('sideQuestionDescription'),
+    hint: () => t('sideQuestionHint'),
+    usage: () => t('sideQuestionUsage'),
+    noAttachments: () => t('sideQuestionNoAttachments'),
+    failed: () => t('askFailed'),
+    ask: askSideQuestion,
+  })), 'dsh-claude: Claude slash source')
   // ponytail: the group title is fixed at registration, so a language switch
   // needs a reload to relabel it; subscribe to the locale if anyone minds.
   ctx.effect(() => ctx.inputTriggers.registerSource(createClaudePromptSource(t('promptSource'))), 'dsh-claude: Claude prompt source')
@@ -634,6 +643,13 @@ ${error.stack ?? ''}`
       }),
     }),
   }, ClaudeCompactCard))
+  ctx.slots.inject('conversation.input.dock', () => ctx.slots.register({
+    name: 'conversation.input.dock',
+    id: 'claude-side-question',
+    order: 1.2,
+    locale: namespace,
+    inject: (): ClaudeSideQuestionInjected => ({ t, close: closeSideQuestion }),
+  }, ClaudeSideQuestion))
   // Selection toolbar over assistant replies (copy / ask a follow-up). Root
   // scoped: it resolves the on-screen session itself and only arms inside
   // sessions this plugin owns.

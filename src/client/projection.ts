@@ -4,6 +4,7 @@ import type { ClaudeCommandView } from '../command-bridge.ts'
 import type { RepositoryStatus } from '../repository-status.ts'
 import type { ReviewComment } from '../review-comments.ts'
 import type { ClaudeLoopView } from '../loop-schedule.ts'
+import type { SideQuestionView } from '../side-question.ts'
 import { CLAUDE_HISTORY_PATH, CLAUDE_PROJECTION_PATH, MAX_EXTRA_REPOSITORIES, isClaudeRenderMode } from '../constants.ts'
 import { MAX_MULTIPLEX_SESSIONS } from '../plugin-budget.ts'
 import { MAX_REWIND_RANGES, type ClaudeRewindRange } from '../rewind.ts'
@@ -33,6 +34,8 @@ export interface ClaudeClientProjection {
   readonly permissionSelector?: ClaudePermissionSelector
   /** What Claude Code has scheduled for this session (/loop wakeups, crons). */
   readonly loop?: ClaudeLoopView
+  /** The last `/btw` of the session, until the person closes it. */
+  readonly sideQuestion?: SideQuestionView
   /** Client-derived per-step activity slices with stable identities for
    *  untouched steps, so streaming re-renders only the active step. */
   readonly byStep?: ReadonlyMap<string, readonly ClaudeActivityEvent[]>
@@ -247,6 +250,11 @@ export function parseClaudeClientProjection(value: unknown): ClaudeClientProject
           || typeof job.recurring !== 'boolean' || !text(job.schedule) || !text(job.human) || !time(job.nextAt)
       })) throw new Error('invalid Claude loop projection')
   }
+  if (input.sideQuestion !== undefined) {
+    const view = record(input.sideQuestion)
+    const text = (value: unknown): boolean => value === undefined || typeof value === 'string'
+    if (view === undefined || typeof view.question !== 'string' || !text(view.answer) || !text(view.error)) throw new Error('invalid Claude side question projection')
+  }
   if (input.rewind !== undefined) {
     const ranges = record(input.rewind)?.ranges
     if (!Array.isArray(ranges) || ranges.length > MAX_REWIND_RANGES) throw new Error('invalid Claude rewind projection')
@@ -370,6 +378,7 @@ export function createClaudeProjectionSource(
   let permissionMode: ClaudePermissionModeView | undefined
   let permissionSelector: ClaudePermissionSelector | undefined
   let loop: ClaudeLoopView | undefined
+  let sideQuestion: SideQuestionView | undefined
   const byStep = new Map<string, ClaudeActivityEvent[]>()
   const stepOrder: { turn: number; step: number; key: string }[] = []
   /** Streaming prose still being revealed: full arrived text plus shown chars. */
@@ -456,6 +465,7 @@ export function createClaudeProjectionSource(
       ...(permissionMode === undefined ? {} : { permissionMode }),
       ...(permissionSelector === undefined ? {} : { permissionSelector }),
       ...(loop === undefined ? {} : { loop }),
+      ...(sideQuestion === undefined ? {} : { sideQuestion }),
       byStep: new Map(byStep),
     }
     for (const listener of [...listeners]) listener()
@@ -620,6 +630,7 @@ export function createClaudeProjectionSource(
           permissionMode = next.permissionMode
           permissionSelector = next.permissionSelector
           loop = next.loop
+          sideQuestion = next.sideQuestion
           // A trimmed snapshot restates only the newest turns. Older turns
           // already held stay: they are not restated, and fetching them again
           // on every reconnect is the cost the trimming exists to avoid.
@@ -689,6 +700,11 @@ export function createClaudeProjectionSource(
           // this round; the last known mode stays rather than flickering off.
           if (event.permissionMode !== undefined) permissionMode = event.permissionMode as ClaudePermissionModeView
           permissionSelector = event.permissionSelector as ClaudePermissionSelector | undefined
+          revision += 1
+          break
+        case 'sideQuestion':
+          validateEnvelopeFragment({ sideQuestion: event.value })
+          sideQuestion = event.value as SideQuestionView | undefined
           revision += 1
           break
         default:

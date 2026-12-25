@@ -134,7 +134,7 @@ export function popupPlacement(rect: SelectionRect, side: PopupSide, viewportWid
   return { bottom, left, width, maxHeight: Math.max(120, Math.min(cap, viewportHeight - bottom - 8)) }
 }
 
-function CopyIcon() {
+export function CopyIcon() {
   return (
     <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
       <rect x="5.5" y="5.5" width="8" height="8" rx="1.5" />
@@ -152,7 +152,7 @@ function AskIcon() {
   )
 }
 
-function CheckIcon() {
+export function CheckIcon() {
   return (
     <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
       <path d="m3.5 8.5 3 3 6-7" />

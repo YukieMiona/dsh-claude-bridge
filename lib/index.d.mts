@@ -959,6 +959,11 @@ declare class ClaudeSupervisor {
    *  gate is held until the process exists, not until it is ready.
    *  @returns whether a process was started. */
   warm(agent: Agent, model: string, thinkingMode?: ClaudeThinkingMode): Promise<boolean>;
+  /** Ask Claude Code a question beside the conversation (`/btw`). It answers
+   *  from the context of the session, without tools, also while a turn runs.
+   *  Neither the question nor the answer enters the session.
+   *  @returns undefined when Claude Code gave no answer. */
+  sideQuestion(agent: Agent, model: string, thinkingMode: ClaudeThinkingMode | undefined, question: string, signal: AbortSignal): Promise<string | undefined>;
   limitsChanged(): void;
   disposeSession(sessionId: string, reason?: string): Promise<void>;
   dispose(): Promise<void>;

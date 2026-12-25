@@ -4,6 +4,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { ClaudeSidecarRepository } from '../src/sidecar.ts'
 import { CLAUDE_HISTORY_PATH, CLAUDE_PROJECTION_PATH } from '../src/constants.ts'
 import { registerClaudeProjectionRoute } from '../src/projection-routes.ts'
+import { SideQuestionStore } from '../src/side-question.ts'
 
 type Handler = (req: IncomingMessage, res: ServerResponse) => Promise<void>
 
@@ -318,6 +319,41 @@ describe('Claude sidecar projection route', () => {
     expect(unsubscribed).toEqual(['session/a', 'session-b'])
   })
 
+  it('pushes a side question as it changes, and gives it to a page that comes back', async () => {
+    const ctx = context()
+    const sidecar = {
+      read: async () => ({ schemaVersion: 1 as const, revision: 0, activities: [] }),
+      sequence: () => 0,
+      subscribe: () => () => undefined,
+    } as unknown as ClaudeSidecarRepository
+    let answer: (text: string) => void = () => undefined
+    const sideQuestions = new SideQuestionStore(() => new Promise(resolve => { answer = resolve }))
+    registerClaudeProjectionRoute(ctx, sidecar, () => true, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, sideQuestions)
+    const open = async () => {
+      const res = response()
+      const pending = ctx.handler(request(multi('session')), res)
+      await settled()
+      return { res, leave: async () => { for (const callback of res.closeHandlers) callback(); await pending } }
+    }
+    const first = await open()
+    expect(lines(first.res)[0]).not.toHaveProperty('sideQuestion')
+    sideQuestions.ask('elsewhere', 'not for this page')
+    sideQuestions.ask('session', 'which port?')
+    answer('3080')
+    await settled()
+    sideQuestions.close('session')
+    expect(lines(first.res).filter(line => (line as { type: string }).type === 'sideQuestion')).toEqual([
+      { type: 'sideQuestion', session: 'session', value: { question: 'which port?' } },
+      { type: 'sideQuestion', session: 'session', value: { question: 'which port?', answer: '3080' } },
+      { type: 'sideQuestion', session: 'session' },
+    ])
+    await first.leave()
+    sideQuestions.ask('session', 'and now?')
+    const second = await open()
+    expect(lines(second.res)[0]).toMatchObject({ type: 'snapshot', sideQuestion: { question: 'and now?' } })
+    await second.leave()
+  })
+
   it('pushes ownership the moment a preset switch settles, without waiting for the sweep', async () => {
     const ctx = context()
     const sidecar = {
@@ -389,7 +425,7 @@ describe('Claude sidecar projection route', () => {
     // changed without a delta. fresh: nothing offered.
     const pending = ctx.handler(request(`${multi('held', 'moved', 'written', 'fresh')}&have=held:7:4,moved:9:5,written:2:2,stranger:1:1`), res)
     await settled()
-    const byLane = new Map(lines(res).filter(line => line.type !== 'meta').map(line => [line.session, line]))
+    const byLane = new Map(lines(res).filter(line => line.type !== 'meta' && line.type !== 'sideQuestion').map(line => [line.session, line]))
     expect(byLane.get('held')).toEqual({ type: 'resume', session: 'held', seq: 4 })
     expect(byLane.get('moved')).toMatchObject({ type: 'snapshot', seq: 6, revision: 9 })
     expect(byLane.get('written')).toMatchObject({ type: 'snapshot', seq: 2, revision: 3 })
@@ -397,6 +433,8 @@ describe('Claude sidecar projection route', () => {
     expect(byLane.has('stranger')).toBe(false)
     // A resumed lane still gets its metadata, which the snapshot would have carried.
     expect(lines(res)).toContainEqual(expect.objectContaining({ type: 'meta', session: 'held', owned: true }))
+    // And its side question, or the news that there is none any more.
+    expect(lines(res)).toContainEqual({ type: 'sideQuestion', session: 'held' })
     for (const callback of res.closeHandlers) callback()
     await pending
   })

@@ -28,6 +28,7 @@ describe('a failure that asks for the /login of the terminal', () => {
   it.each([
     ['Not logged in · Please run /login', '(Not logged in)'],
     ['OAuth token has expired. Please run /login', '(OAuth token has expired)'],
+    ['(API error: Not logged in · Please run /login)', '. (API error: Not logged in)'],
   ])('keeps the reason and drops the advice that does not work in DSH: %s', (reported, reason) => {
     const help = signInHelp(reported, '/opt/claude')
     expect(help).toContain('open a terminal, type /opt/claude auth login and press Enter')
