@@ -25,6 +25,7 @@ import { cachedExists, sessionFileAddress, type FileMentionSource } from './file
 import { ClaudeCodeSettings, startClientSettings, type ClaudeCodeSettingsInjected, type PluginConfigForm } from './ClaudeCodeSettings.tsx'
 import { ClaudeQuotaAlert, type ClaudeQuotaAlertInjected } from './ClaudeQuotaAlert.tsx'
 import { hostCallSignal } from './plugin-transport.ts'
+import { PLUGIN_PACKAGE_NAME } from '../constants.ts'
 import { ClaudePlanHeaderAction, type ClaudePlanHeaderActionInjected } from './ClaudePlanHeaderAction.tsx'
 import { ClaudeRepositoryLine, ClaudeRepositoryStatus, type ClaudeRepositoryStatusInjected } from './ClaudeRepositoryStatus.tsx'
 import { ClaudeWorkingDock, type ClaudeWorkingDockInjected } from './ClaudeWorkingDock.tsx'
@@ -972,12 +973,19 @@ ${error.stack ?? ''}`
     // Below the Agent presets of the Host (20), above Claude Style (22).
     order: 21,
     label: () => t('nav'),
-    inject: (): ClaudeCodeSettingsInjected => ({ t, pluginConfig: pluginConfigForm(ctx) }),
+    inject: (): ClaudeCodeSettingsInjected => ({ t, pluginConfig: pluginConfigForm(ctx), openPluginPage: pluginPageOpener(ctx) }),
   }, ClaudeCodeSettings))
 }
 
 /** The profile entry id of this plugin (the server's `name`). */
 const PLUGIN_CONFIG_ENTRY = 'llm-claude'
+
+/** Opens this plugin on DSH's page "Plugins". Undefined where that page is off. */
+function pluginPageOpener(ctx: Context): (() => void) | undefined {
+  const navigation = ctx.get('pluginNavigation') as { openBundle?: (packageName: string) => void } | undefined
+  if (typeof navigation?.openBundle !== 'function') return undefined
+  return () => { navigation.openBundle?.(PLUGIN_PACKAGE_NAME) }
+}
 
 /** The plugin's own profile entry (`llm-claude`) as a Host config form, or
  *  undefined where the Host serves no config forms. Not in `inject`, so a

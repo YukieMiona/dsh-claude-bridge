@@ -1,6 +1,6 @@
 import { Fragment, useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { Button, Checkbox, IconChevronRightOutlineRegular, Input, Modal, RiskConfirmation } from '@deepseek-ai/dsh-client-ui-primitives'
-import { CLAUDE_DOCTOR_PATH, CLAUDE_GLOBAL_SETTINGS_PATH, CLAUDE_UPDATE_CHECK_PATH, CLAUDE_UPDATE_PATH, CLAUDE_USAGE_PATH, DEFAULT_BRIDGED_DSH_TOOLS, DEFAULT_CLAUDE_PROSE_MODE, PHONE_NOTICE_DEFAULT_DELAY, PHONE_NOTICE_DELAYS, RESTART_FIELDS, isClaudeProseMode, type ClaudeProseMode, type PhoneNoticeDelay, type PhoneNoticeResult, type PhoneNoticeStatus } from '../constants.ts'
+import { CLAUDE_DOCTOR_PATH, CLAUDE_GLOBAL_SETTINGS_PATH, CLAUDE_USAGE_PATH, DEFAULT_BRIDGED_DSH_TOOLS, DEFAULT_CLAUDE_PROSE_MODE, PHONE_NOTICE_DEFAULT_DELAY, PHONE_NOTICE_DELAYS, RESTART_FIELDS, isClaudeProseMode, type ClaudeProseMode, type PhoneNoticeDelay, type PhoneNoticeResult, type PhoneNoticeStatus } from '../constants.ts'
 import { deletePhoneNotice, loadPhoneNotice, savePhoneNotice, setPhoneNotice, testPhoneNotice } from './phone-notice-api.ts'
 import type { PlanUsageReport, PlanUsageWindow } from '../plan-usage.ts'
 import { applyClaudeMarkdownTheme } from './markdown-theme.ts'
@@ -25,28 +25,6 @@ interface DoctorReport {
   initialization?: { status: 'failed'; message: string }
   limits: { idleTimeoutMs: number; maxProcesses: number }
   processes: { count: number; active: number }
-}
-
-export interface PluginUpdateStatus {
-  currentVersion: string
-  latestVersion?: string
-  source: 'registry' | 'link' | 'unsupported' | 'unknown'
-  state: 'current' | 'available' | 'linked' | 'unsupported' | 'unavailable' | 'error'
-  canUpdate: boolean
-  restartRequired: boolean
-  message?: string
-}
-
-export function isPluginUpdateStatus(value: unknown): value is PluginUpdateStatus {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
-  const status = value as Record<string, unknown>
-  return typeof status.currentVersion === 'string'
-    && (status.latestVersion === undefined || typeof status.latestVersion === 'string')
-    && ['registry', 'link', 'unsupported', 'unknown'].includes(String(status.source))
-    && ['current', 'available', 'linked', 'unsupported', 'unavailable', 'error'].includes(String(status.state))
-    && typeof status.canUpdate === 'boolean'
-    && typeof status.restartRequired === 'boolean'
-    && (status.message === undefined || typeof status.message === 'string')
 }
 
 export interface GlobalSettingOption {
@@ -289,6 +267,9 @@ export interface ClaudeCodeSettingsInjected {
   t: (key: ClaudeCodeSettingsKey, params?: Record<string, unknown>) => string
   /** Absent where the Host has no config forms (no settings service). */
   pluginConfig?: PluginConfigForm | undefined
+  /** Show this plugin on DSH's page "Plugins", where it is updated. Absent
+   *  where the Host has no such page. */
+  openPluginPage?: (() => void) | undefined
 }
 
 /** Tabs name the thing the user looks at. */
@@ -316,14 +297,11 @@ function usePluginConfig(form: PluginConfigForm | undefined): ReturnType<PluginC
 /** Schema defaults of config fields whose saved value can equal the default. */
 const CONFIG_DEFAULTS: Partial<Record<keyof PluginConfigValue, unknown>> = { model: 'default', keeper: true }
 
-export function ClaudeCodeSettings({ t, pluginConfig }: ClaudeCodeSettingsInjected) {
+export function ClaudeCodeSettings({ t, pluginConfig, openPluginPage }: ClaudeCodeSettingsInjected) {
   const [tab, setTab] = useState<SettingsTab>('conversation')
   const [report, setReport] = useState<DoctorReport>()
   const [error, setError] = useState<RequestFailure>()
   const [busy, setBusy] = useState(false)
-  const [updateStatus, setUpdateStatus] = useState<PluginUpdateStatus>()
-  const [updateError, setUpdateError] = useState<RequestFailure>()
-  const [updateBusy, setUpdateBusy] = useState<'check' | 'update'>()
   const [globalSettings, setGlobalSettings] = useState<GlobalSettingsView>()
   // Making 'skip permissions' the default for new sessions waits for the same risk confirmation as the composer menu.
   const [bypassPending, setBypassPending] = useState(false)
@@ -422,22 +400,6 @@ export function ClaudeCodeSettings({ t, pluginConfig }: ClaudeCodeSettingsInject
   }, [])
   useEffect(() => { void requestGlobalSettings() }, [requestGlobalSettings])
   useEffect(() => { void refresh() }, [refresh])
-
-  const requestUpdate = useCallback(async (action: 'check' | 'update') => {
-    setUpdateBusy(action)
-    setUpdateError(undefined)
-    try {
-      const payload = action === 'check'
-        ? await pluginRead(CLAUDE_UPDATE_CHECK_PATH, 'remote')
-        : await pluginWrite(CLAUDE_UPDATE_PATH, 'remote')
-      if (!isPluginUpdateStatus(payload)) throw new Error('Invalid update response')
-      setUpdateStatus(payload)
-    } catch (cause) {
-      setUpdateError(requestFailure(cause))
-    } finally {
-      setUpdateBusy(undefined)
-    }
-  }, [])
 
   const setConfig = (field: keyof PluginConfigValue, next: unknown): void => {
     setConfigError(undefined)
@@ -731,23 +693,9 @@ export function ClaudeCodeSettings({ t, pluginConfig }: ClaudeCodeSettingsInject
         {report?.executable.status !== 'missing' ? null : <CleanFailure text={configValue?.executablePath ? t('claudePathHelp', { path: configValue.executablePath }) : t('claudeMissingHelp')} />}
         {error === undefined ? null : <CleanFailure text={failureText('error', error)} detail={error.detail} action={{ label: t('retry'), onClick: () => { void refresh() } }} />}
       </CleanGroup>
-      <CleanGroup
-        label={t('pluginUpdate')}
-        aside={<>
-          <Button size="sm" variant="outline" disabled={updateBusy !== undefined} onClick={() => { void requestUpdate('check') }}>{updateBusy === 'check' ? t('checkingUpdates') : t('checkUpdates')}</Button>
-          {updateStatus?.canUpdate === true ? <Button size="sm" variant="primary" disabled={updateBusy !== undefined} onClick={() => { void requestUpdate('update') }}>{updateBusy === 'update' ? t('updatingPlugin') : t('updatePlugin')}</Button> : null}
-        </>}
-      >
-        {updateStatus === undefined ? <CleanRow title={t('updateNotChecked')} /> : <>
-          <CleanValueRow label={t('installedVersion')} value={updateStatus.currentVersion} />
-          <CleanValueRow label={t('installSource')} value={t(`updateSource_${updateStatus.source}`)} />
-          <CleanValueRow label={t('updateStatus')} value={t(`updateState_${updateStatus.state}`)} />
-          {updateStatus.latestVersion === undefined ? null : <CleanValueRow label={t('latestVersion')} value={updateStatus.latestVersion} />}
-        </>}
-        {updateStatus?.message === undefined ? null : <CleanRow title={updateStatus.message} />}
-        {updateStatus?.restartRequired !== true ? null : <CleanRow title={t('restartRequired')} />}
-        {updateError === undefined ? null : <CleanFailure text={failureText('updateError', updateError)} detail={updateError.detail} />}
-      </CleanGroup>
+      {openPluginPage === undefined ? null : (
+        <CleanGroup label={t('pluginUpdate')} aside={<Button size="sm" variant="outline" onClick={openPluginPage}>{t('openPluginPage')}</Button>}>{null}</CleanGroup>
+      )}
     </>
   )
 
