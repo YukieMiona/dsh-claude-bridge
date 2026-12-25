@@ -2890,6 +2890,27 @@ describe('Claude supervisor', () => {
       expect(transport.queries).toHaveLength(1)
     })
 
+    it('can be closed at once, while another session starts', async () => {
+      const unhandled = vi.fn()
+      process.on('unhandledRejection', unhandled)
+      try {
+        const transport = factory()
+        const runtime = supervisor(transport.create)
+        const turn = runtime.runTurn({ agent: fakeAgent('one').agent, prompt: 'work' })
+        const closed = new AbortController()
+        const asked = runtime.sideQuestion(fakeAgent('two', '/workspace/two').agent, 'opus', undefined, 'which port?', closed.signal)
+        closed.abort()
+        await expect(asked).rejects.toThrow('aborted')
+        await turn
+        await pause(20)
+        expect(transport.queries).toHaveLength(1)
+        expect(unhandled).not.toHaveBeenCalled()
+        await runtime.dispose()
+      } finally {
+        process.off('unhandledRejection', unhandled)
+      }
+    })
+
     it('asks the next process when a Stop ends the first one', async () => {
       const transport = factory()
       const runtime = supervisor(transport.create)

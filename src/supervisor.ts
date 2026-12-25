@@ -714,7 +714,12 @@ async function withTimeout<T>(operation: Promise<T>, timeoutMs: number, label: s
 
 async function withAbort<T>(operation: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
   if (signal === undefined) return operation
-  if (signal.aborted) throw abortFailure()
+  if (signal.aborted) {
+    // The operation runs already. Nobody else waits for it, and a rejection
+    // that nobody takes ends the Node process.
+    operation.catch(() => undefined)
+    throw abortFailure()
+  }
   let abortListener: (() => void) | undefined
   try {
     return await Promise.race([
