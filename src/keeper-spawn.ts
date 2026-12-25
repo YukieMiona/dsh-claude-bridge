@@ -284,6 +284,91 @@ export function endedKeeperRecords(root = defaultKeeperRoot()): Array<{ readonly
   return found
 }
 
+/** What the instances of the plugin in one Host process share. A reload runs
+ *  the next instance from new modules, so it is not module state. */
+interface KeptClaudes {
+  /** Loaded instances that take back a Claude left in a keeper. */
+  instances: number
+  /** The directories of the keepers that instances of this process left. */
+  readonly left: Set<string>
+}
+
+const KEPT_CLAUDES = Symbol.for('dsh-claude.kept-claudes')
+
+function keptClaudes(): KeptClaudes {
+  const holder = globalThis as { [KEPT_CLAUDES]?: KeptClaudes }
+  return holder[KEPT_CLAUDES] ??= { instances: 0, left: new Set() }
+}
+
+/** A reload or a changed setting stops the plugin and starts it again within
+ *  this time. The longest measured gap, restarts of the Host included, was 38 s. */
+const RELOAD_GRACE_MS = 60_000
+/** An operation of DSH's plugin manager settles after the plugins that it
+ *  starts have started, and an update starts its next operation at once. */
+const OPERATION_GRACE_MS = 10_000
+
+/** The part of the Host's root context that {@link holdKeptClaudes} needs. */
+export interface PluginOperations {
+  on(event: 'plugin-manager/operation', listener: (operation: { readonly id: string; readonly phase: 'started' | 'settled' | 'unknown' }) => void): () => void
+}
+
+/**
+ * Counts this instance as one that takes back kept Claudes, until its unload
+ * calls the returned function.
+ *
+ * An unload leaves Claude running for the next instance. When the plugin was
+ * removed or switched off, the Host process goes on and no instance comes:
+ * Claude Code would stay with no page to stop it. So the unload looks again
+ * later, and ends what is left when no instance is loaded then.
+ *
+ * An update removes the plugin before it downloads the new version, which has
+ * no time limit. So nothing ends while the plugin manager runs an operation.
+ * DSH before 0.2.2 announces no operations, and has no such update.
+ * @param host - the root context, which outlives the plugin's own.
+ */
+export function holdKeptClaudes(host: PluginOperations): () => void {
+  const kept = keptClaudes()
+  const running = new Set<string>()
+  let graceMs: number | undefined
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const wait = (): void => {
+    clearTimeout(timer)
+    if (graceMs === undefined || running.size > 0) return
+    timer = setTimeout(() => {
+      stopListening()
+      if (kept.instances === 0) endLeftClaudes(kept.left)
+    }, graceMs)
+    // A Host that exits leaves Claude to the next one.
+    timer.unref()
+  }
+  const stopListening = host.on('plugin-manager/operation', ({ id, phase }) => {
+    if (phase === 'started') running.add(id)
+    else running.delete(id)
+    wait()
+  })
+  kept.instances += 1
+  return () => {
+    kept.instances -= 1
+    graceMs = running.size > 0 ? OPERATION_GRACE_MS : RELOAD_GRACE_MS
+    wait()
+  }
+}
+
+/** Ends the Claude of each of these keepers, except where a Host took it over
+ *  since (its adopt record is gone). The records stay: an instance that is
+ *  installed later reads what these Claudes had received. */
+function endLeftClaudes(left: Set<string>): void {
+  for (const { dir } of detachedKeepers()) {
+    if (!left.has(dir)) continue
+    keeperTrace(`${dir}: ended, the plugin was removed or switched off`)
+    attachRunningKeeper(dir).connection.then(connection => {
+      connection.kill()
+      connection.close()
+    }, (error: unknown) => { keeperTrace(`${dir}: could not be ended: ${error instanceof Error ? error.message : String(error)}`) })
+  }
+  left.clear()
+}
+
 /** Line types the SDK's Query.readMessages handles itself and never yields
  *  (claude-agent-sdk 0.3.247). A line it cannot parse is not yielded either. */
 const SDK_INTERNAL_TYPES = new Set(['control_response', 'control_request', 'control_cancel_request', 'keep_alive', 'transcript_mirror'])
@@ -609,6 +694,7 @@ export class KeeperClaudeProcess extends EventEmitter implements ClaudeProcess {
   detach(): void {
     if (this.#exited) return
     this.#detached = true
+    keptClaudes().left.add(this.dir)
     void this.#connection.then(connection => { connection.close() }, () => {})
   }
 

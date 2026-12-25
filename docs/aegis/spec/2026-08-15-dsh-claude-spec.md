@@ -473,7 +473,7 @@ DSH updates this plugin on its own page "Plugins". The plugin has no route that 
 | `/loop` turn rejected by a usage limit and not rescheduled | restart the loop once at the reported `resetsAt` plus 60 s (3.8) |
 | persisted Claude session missing | fail explicitly with option to start a new DSH conversation; no silent context reset |
 | process limit reached | evict enough least-recently-idle entries, those holding a schedule last; if every entry is busy, wait FIFO before prompt submission until capacity changes or the user cancels; metadata reads remain best-effort and do not wait |
-| plugin unload | terminate and await all owned trees |
+| plugin unload | terminate and await all owned trees; leave a Claude in a keeper to the next instance. If the Host process goes on and has no instance 60 s later (10 s after the plugin manager operation that unloaded it), end that Claude. A running plugin manager operation holds this back: an update removes the plugin before it downloads the new version |
 
 ## 7. Compatibility
 

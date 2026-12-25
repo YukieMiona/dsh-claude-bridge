@@ -1,4 +1,4 @@
-import type { Context } from '@deepseek-ai/cordis'
+import { Context } from '@deepseek-ai/cordis'
 import { createDshToolBridge, dshToolCaller, type DshToolRegistry } from './dsh-tool-bridge.ts'
 import { dirname, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -19,7 +19,7 @@ import { CLAUDE_CODE_PRESET_ID, CLAUDE_CODE_PROVIDER, CLAUDE_STEERING_SERVICE, D
 import { initialClaudeProviderRoutes, syncClaudeProviderRoutes, type ClaudeRouteRegistration } from './provider-routes.ts'
 import { CLAUDE_COMMANDS_SERVICE, projectClaudeCommands, type ClaudeAgentCommandService, type ClaudeCommandView } from './command-bridge.ts'
 import { ClaudeSidecarRepository } from './sidecar.ts'
-import { keeperSupported, keeperTrace, pruneKeeperDirs } from './keeper-spawn.ts'
+import { holdKeptClaudes, keeperSupported, keeperTrace, pruneKeeperDirs, type PluginOperations } from './keeper-spawn.ts'
 import { resolveClaudeExecutable } from './executable.ts'
 import { probeNativeToolRows, type NativeRowsSupport } from './native-tool-rows.ts'
 import { CLAUDE_FOREGROUND_BASH_BACKGROUND_MS, ClaudeMetadataDeferredError, ClaudeProcessLimitError, ClaudeSupervisor, ClaudeTurnBusyError, pluginRecordWriter, type ClaudeSteeringOutcome, type ClaudeSteeringService } from './supervisor.ts'
@@ -833,6 +833,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         clearInterval(sweep)
       }
     }, 'dsh-claude: adopt Claude processes left in keepers')
+    ctx.effect(() => holdKeptClaudes(ctx[Context.root] as unknown as PluginOperations), 'dsh-claude: end Claude processes that no instance takes back')
   }
   ctx.effect(() => {
     void scheduledSends.load().then(() => { scheduledSends.start() })
