@@ -17,7 +17,7 @@ import { branchLabel, repositoryLabel } from './branch-label.ts'
 import type { ClaudeCodeSettingsKey } from './locales.ts'
 import type { ClaudeClientProjection } from './projection.ts'
 import { useActionToast } from './action-toast.tsx'
-import { executeRepositoryAction, generateCommitMessage, generatePullRequestText, loadRepositoryActionPreview } from './repository-action-api.ts'
+import { RepositoryActionClientError, executeRepositoryAction, generateCommitMessage, generatePullRequestText, loadRepositoryActionPreview } from './repository-action-api.ts'
 import {
   composeCommentsPrompt,
   loadMentionableUsers,
@@ -660,6 +660,16 @@ export function ClaudeDiffPanel({ useClaudeProjection, t, sessionId, closeDetail
     actionController.current = undefined
     setDialog(undefined)
   }, [dialog?.submitting])
+  /** What a failed request changes in the dialog. The files can have moved
+   *  since the dialog listed them: then it gets the new list, because every
+   *  try with the old one is refused. */
+  const failure = useCallback(async (error: unknown, signal?: AbortSignal): Promise<Pick<ActionDialogState, 'preview' | 'error'>> => {
+    if (error instanceof RepositoryActionClientError && error.code === 'repository-changed') {
+      const preview = await loadRepositoryActionPreview(sessionId, signal, root).catch(() => undefined)
+      if (preview !== undefined) return { preview, error: t('diffFilesChanged') }
+    }
+    return { error: error instanceof Error ? error.message : t('diffActionFailed') }
+  }, [root, sessionId, t])
   const openAction = useCallback((action: RepositoryActionKind) => {
     actionController.current?.abort()
     setMenuOpen(false)
@@ -697,10 +707,11 @@ export function ClaudeDiffPanel({ useClaudeProjection, t, sessionId, closeDetail
         setMessage(current => (current.trim() === '' ? generated : current))
       }
       setDialog(current => (current === undefined ? current : { ...current, loading: false }))
-    }).catch(error => {
-      if (!controller.signal.aborted) setDialog({ action, loading: false, submitting: false, error: error instanceof Error ? error.message : t('diffActionFailed') })
+    }).catch(async error => {
+      const failed = await failure(error, controller.signal)
+      if (!controller.signal.aborted) setDialog(current => (current === undefined ? current : { ...current, loading: false, ...failed }))
     })
-  }, [root, sessionId, t])
+  }, [failure, root, sessionId])
   const confirm = useCallback(async () => {
     if (dialog?.preview === undefined || (dialog.action !== 'push' && message.trim().length === 0)) return
     const { error: _error, ...pending } = dialog
@@ -719,9 +730,10 @@ export function ClaudeDiffPanel({ useClaudeProjection, t, sessionId, closeDetail
       setDialog(undefined)
     } catch (error) {
       const completedCommit = typeof error === 'object' && error !== null && 'commit' in error && typeof error.commit === 'string' ? error.commit : undefined
-      setDialog({ ...dialog, submitting: false, error: error instanceof Error ? error.message : t('diffActionFailed'), ...(completedCommit === undefined ? {} : { commit: completedCommit }) })
+      const failed = await failure(error)
+      setDialog(current => (current === undefined ? current : { ...current, submitting: false, ...failed, ...(completedCommit === undefined ? {} : { commit: completedCommit }) }))
     }
-  }, [baseBranch, dialog, draft, includeUnstaged, message, prBody, prTitle, report, root, sessionId, t])
+  }, [baseBranch, dialog, draft, failure, includeUnstaged, message, prBody, prTitle, report, root, sessionId, t])
   // Discarding work cannot be undone, so the file count comes from a fresh
   // preview, the reader confirms it in the panel's own dialog, and the revert
   // runs against that exact fingerprint: a tree that moved in between is

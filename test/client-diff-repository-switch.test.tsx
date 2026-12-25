@@ -375,6 +375,58 @@ describe('line comments of two checkouts that hold the same file', () => {
 
 describe('commit action dialogs', () => {
   afterEach(() => { vi.restoreAllMocks() })
+  const files = (path: string, fingerprint: string) => ({
+    root: '/a', branch: 'feature', head: 'h', fingerprint, files: [{ path, staged: false, unstaged: true, untracked: false }], patch: '', truncated: false,
+    hasStaged: false, hasUnstaged: true, hasUntracked: false, unpushedCommits: [], unpushedTruncated: false,
+  })
+  const openCommit = async (): Promise<{ dialog: HTMLElement; input: HTMLTextAreaElement; submit: HTMLButtonElement }> => {
+    const container = mount({ ...EMPTY_CLAUDE_PROJECTION, owned: true, repository: { ...own, dirty: true } })
+    await act(async () => { [...container.querySelectorAll('button')].find(button => button.textContent === en.diffCommit)!.click() })
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!
+    return { dialog, input: dialog.querySelector('textarea')!, submit: [...dialog.querySelectorAll('button')].find(button => button.textContent === en.diffCommit)! }
+  }
+
+  it('keeps the files and the typed message when the suggestion fails', async () => {
+    const api = await import('../src/client/repository-action-api.ts')
+    vi.spyOn(api, 'loadRepositoryActionPreview').mockResolvedValue(files('src/own.ts', 'f'))
+    let fail!: (error: Error) => void
+    vi.spyOn(api, 'generateCommitMessage').mockReturnValue(new Promise((_resolve, reject) => { fail = reject }))
+    const execute = vi.spyOn(api, 'executeRepositoryAction').mockResolvedValue({ commit: '1234567890', pushed: false })
+    const { dialog, input, submit } = await openCommit()
+    act(() => { input.value = 'My own summary'; Simulate.change(input) })
+    await act(async () => { fail(new api.RepositoryActionClientError('No answer in time', 'deadline')) })
+    expect(dialog.querySelector('[role="alert"]')?.textContent).toContain('No answer in time')
+    expect(dialog.querySelector('[role="status"]')).toBeNull()
+    expect(dialog.textContent).toContain('src/own.ts')
+    expect(dialog.querySelector('textarea')?.value).toBe('My own summary')
+    expect(submit.disabled).toBe(false)
+    await act(async () => { submit.click() })
+    expect(execute).toHaveBeenCalledWith('session-1', expect.objectContaining({ action: 'commit', fingerprint: 'f', message: 'My own summary' }), undefined)
+  })
+
+  it.each(['suggestion', 'commit'] as const)('lists the files again when they moved before the %s, and keeps the typed message', async refused => {
+    const api = await import('../src/client/repository-action-api.ts')
+    vi.spyOn(api, 'loadRepositoryActionPreview').mockResolvedValueOnce(files('src/own.ts', 'f')).mockResolvedValue(files('src/later.ts', 'g'))
+    const moved = new api.RepositoryActionClientError('The repository moved', 'repository-changed')
+    let settle!: () => void
+    vi.spyOn(api, 'generateCommitMessage').mockReturnValue(new Promise((resolve, reject) => {
+      settle = () => { if (refused === 'suggestion') reject(moved); else resolve('Generated summary') }
+    }))
+    const execute = vi.spyOn(api, 'executeRepositoryAction')
+    if (refused === 'commit') execute.mockRejectedValueOnce(moved)
+    execute.mockResolvedValue({ commit: '1234567890', pushed: false })
+    const { dialog, input, submit } = await openCommit()
+    act(() => { input.value = 'My own summary'; Simulate.change(input) })
+    await act(async () => { settle() })
+    if (refused === 'commit') await act(async () => { submit.click() })
+    expect(dialog.querySelector('[role="alert"]')?.textContent).toBe(en.diffFilesChanged)
+    expect(dialog.textContent).toContain('src/later.ts')
+    expect(dialog.textContent).not.toContain('src/own.ts')
+    expect(dialog.querySelector('textarea')?.value).toBe('My own summary')
+    await act(async () => { submit.click() })
+    expect(execute).toHaveBeenLastCalledWith('session-1', expect.objectContaining({ fingerprint: 'g', message: 'My own summary' }), undefined)
+  })
+
   it('keeps a manually written message when the suggestion arrives later', async () => {
     const api = await import('../src/client/repository-action-api.ts')
     vi.spyOn(api, 'loadRepositoryActionPreview').mockResolvedValue({
