@@ -3323,7 +3323,6 @@ export class ClaudeSupervisor {
       entry.namesPrompts = message.namesPrompts
       if (message.model !== undefined) entry.reportedModel = message.model
       entry.claudeSessionId = message.sessionId
-      entry.state = entry.active === undefined ? 'idle' : 'running'
       // A CLI without prompt lifecycle frames sends system/init as each turn
       // starts: the prompts the open turn wrote are in the session now. A CLI
       // with them acknowledges each prompt by its own frame (below). Before
@@ -4976,7 +4975,9 @@ export class ClaudeSupervisor {
     // lead does not kill its subagents. Their reports arrive as a turn
     // Claude Code starts on its own, which the plugin adopts.
     const background = [...entry.tasks.values()].some(task => task.status === 'running')
-    if (interruptError === undefined && background && entry.state === 'interrupting' && this.#entries.get(entry.sessionId) === entry) {
+    // Idle: the result of the stopped turn came before the answer to the interrupt.
+    const alive = (entry.state === 'interrupting' || entry.state === 'idle') && this.#entries.get(entry.sessionId) === entry
+    if (interruptError === undefined && background && alive) {
       for (const toolUseId of [...active.backgroundTimers.keys()]) this.#disarmAutoBackground(active, toolUseId)
       if (active.signal !== undefined && active.abortListener !== undefined) {
         active.signal.removeEventListener('abort', active.abortListener)

@@ -257,3 +257,30 @@ describe('a turn whose prompt has not reached Claude yet', () => {
     expect(await turn.events).toBe('completed: renamed')
   })
 })
+
+describe('a Stop while a background command runs', () => {
+  it.each([
+    ['the start of the turn', () => init()],
+    ['the result of the stopped turn', (promptUuid: string) => result('stopped', promptUuid)],
+  ] as const)('keeps the process when %s arrives during the interrupt', async (_name, message) => {
+    const session = open()
+    const query = await session.idleClaude(true)
+    const turn = session.send('rename the folder')
+    await vi.waitFor(() => { expect(query.sent).toHaveLength(2) })
+    query.interrupt.mockImplementation(async () => {
+      query.push(message(query.sent[1]!.uuid!))
+      await allRead(query)
+      await settle()
+      return { still_queued: [] }
+    })
+    turn.stop.abort(STOP)
+    expect(await turn.events).toBe('stopped')
+    session.host.endTurn({ kind: 'aborted', reason: STOP })
+    const next = session.send('go on')
+    await vi.waitFor(() => { expect(session.queries.flatMap(item => item.read)).toContain('go on') })
+    // The same process: a new one would have lost the background command.
+    expect(session.queries).toHaveLength(1)
+    query.push(result('went on', query.sent[2]!.uuid))
+    expect(await next.events).toBe('completed: went on')
+  })
+})
