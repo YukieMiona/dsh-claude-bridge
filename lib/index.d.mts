@@ -17,6 +17,11 @@ import { JobRegistry } from "@deepseek-ai/dsh-jobs";
  *  turn a Claude session is running. That turn owns the only process that can
  *  read it into Claude at the next model step. */
 declare const CLAUDE_STEERING_SERVICE = "claudeSteering";
+/** Live only, while the process limit blocks a turn. */
+interface ClaudeProcessWait {
+  readonly busy: number;
+  readonly limit: number;
+}
 type ClaudeRenderMode = 'plugin' | 'native';
 //#endregion
 //#region src/plugin-config.d.ts
@@ -983,6 +988,8 @@ declare class ClaudeSupervisor {
   proxyResult(agent: Agent, events: AsyncIterable<ClaudeTurnStreamEvent>, toolUseId: string, signal: AbortSignal): Promise<ProxyResult>;
   consumedStep(agent: Agent, events: AsyncIterable<ClaudeTurnStreamEvent>, callIds: readonly string[]): void;
   runTurn(request: ClaudeTurnRequest): Promise<AsyncIterable<ClaudeTurnStreamEvent>>;
+  processWait(sessionId: string): ClaudeProcessWait | undefined;
+  subscribeProcessWait(listener: (sessionId: string) => void): () => void;
   /** Start Claude for a session whose next message is being written, so that
    *  the start runs while the person types. It takes a free slot only, leaves
    *  a kept Claude to the adoption pass, and gives way to a waiting turn. The

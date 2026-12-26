@@ -5,7 +5,7 @@ import type { RepositoryStatus } from '../repository-status.ts'
 import type { ReviewComment } from '../review-comments.ts'
 import type { ClaudeLoopView } from '../loop-schedule.ts'
 import type { SideQuestionView } from '../side-question.ts'
-import { CLAUDE_HISTORY_PATH, CLAUDE_PROJECTION_PATH, MAX_EXTRA_REPOSITORIES, PROJECTION_HISTORY_CHUNK, isClaudeRenderMode } from '../constants.ts'
+import { CLAUDE_HISTORY_PATH, CLAUDE_PROJECTION_PATH, MAX_EXTRA_REPOSITORIES, PROJECTION_HISTORY_CHUNK, isClaudeRenderMode, type ClaudeProcessWait } from '../constants.ts'
 import { MAX_MULTIPLEX_SESSIONS, ROUTE_BUDGET_MS } from '../plugin-budget.ts'
 import { MAX_REWIND_RANGES, type ClaudeRewindRange } from '../rewind.ts'
 import { isClaudePermissionMode, isClaudePermissionSelector, type ClaudePermissionModeView, type ClaudePermissionSelector } from '../permission-mode.ts'
@@ -36,6 +36,7 @@ export interface ClaudeClientProjection {
   readonly loop?: ClaudeLoopView
   /** The last `/btw` of the session, until the person closes it. */
   readonly sideQuestion?: SideQuestionView
+  readonly processWait?: ClaudeProcessWait
   /** Client-derived per-step activity slices with stable identities for
    *  untouched steps, so streaming re-renders only the active step. */
   readonly byStep?: ReadonlyMap<string, readonly ClaudeActivityEvent[]>
@@ -252,6 +253,12 @@ export function parseClaudeClientProjection(value: unknown): ClaudeClientProject
           || typeof job.recurring !== 'boolean' || !text(job.schedule) || !text(job.human) || !time(job.nextAt)
       })) throw new Error('invalid Claude loop projection')
   }
+  if (input.processWait !== undefined) {
+    const wait = record(input.processWait)
+    if (wait === undefined || !nonNegativeInteger(wait.busy) || !nonNegativeInteger(wait.limit) || wait.limit === 0) {
+      throw new Error('invalid Claude process wait projection')
+    }
+  }
   if (input.sideQuestion !== undefined) {
     const view = record(input.sideQuestion)
     const text = (value: unknown): boolean => value === undefined || typeof value === 'string'
@@ -399,6 +406,7 @@ export function createClaudeProjectionSource(
   let permissionSelector: ClaudePermissionSelector | undefined
   let loop: ClaudeLoopView | undefined
   let sideQuestion: SideQuestionView | undefined
+  let processWait: ClaudeProcessWait | undefined
   const byStep = new Map<string, ClaudeActivityEvent[]>()
   const stepOrder: { turn: number; step: number; key: string }[] = []
   /** Streaming prose still being revealed: full arrived text plus shown chars. */
@@ -486,6 +494,7 @@ export function createClaudeProjectionSource(
       ...(permissionSelector === undefined ? {} : { permissionSelector }),
       ...(loop === undefined ? {} : { loop }),
       ...(sideQuestion === undefined ? {} : { sideQuestion }),
+      ...(processWait === undefined ? {} : { processWait }),
       byStep: new Map(byStep),
     }
     for (const listener of [...listeners]) listener()
@@ -697,6 +706,7 @@ export function createClaudeProjectionSource(
           permissionSelector = next.permissionSelector
           loop = next.loop
           sideQuestion = next.sideQuestion
+          processWait = next.processWait
           // A trimmed snapshot restates only the newest turns. Older turns
           // already held stay on the page: fetching them again on every
           // reconnect is the cost the trimming exists to avoid.
@@ -751,6 +761,7 @@ export function createClaudeProjectionSource(
         case 'meta':
           validateEnvelopeFragment({
             owned: event.owned,
+            processWait: event.processWait,
             commands: event.commands,
             ...(event.repository === undefined ? {} : { repository: event.repository }),
             ...(event.repositories === undefined ? {} : { repositories: event.repositories }),
@@ -759,6 +770,7 @@ export function createClaudeProjectionSource(
             ...(event.permissionSelector === undefined ? {} : { permissionSelector: event.permissionSelector }),
             ...(event.loop === undefined ? {} : { loop: event.loop }),
           })
+          processWait = event.processWait as ClaudeProcessWait | undefined
           loop = event.loop as ClaudeLoopView | undefined
           owned = event.owned as boolean
           commands = event.commands as readonly ClaudeCommandView[]

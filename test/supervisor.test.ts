@@ -38,7 +38,7 @@ import {
   ClaudeProcessLimitError,
   ClaudeSupervisor,
   ClaudeTurnBusyError,
-  MAX_STEERED_PROMPTS_PER_TURN,
+  MAX_UNREAD_STEERED_PROMPTS,
   PLAN_MODE_HANDOFF_PROMPT,
   SYSTEM_PROMPT_APPEND,
   systemPromptAppend,
@@ -167,6 +167,7 @@ function supervisor(
   suppliedSidecar?: ClaudeSidecarRepository,
   renderMode: ClaudeRenderMode = 'plugin',
   warnings?: string[],
+  userQuestions: ConstructorParameters<typeof ClaudeSupervisor>[0]['userQuestions'] = { ask: async () => ({ answers: [] }) },
 ) {
   const root = join(tmpdir(), `dsh-claude-supervisor-${randomUUID()}`)
   sidecarRoots.push(root)
@@ -181,7 +182,7 @@ function supervisor(
   const runtime = new ClaudeSupervisor({
     runtime: { spawn: () => { throw new Error('fake query must not spawn') } },
     approval: { request: async () => 'rejected' },
-    userQuestions: { ask: async () => ({ answers: [] }) },
+    userQuestions,
     config,
     queryFactory: create,
     sidecar,
@@ -2209,6 +2210,36 @@ describe('Claude supervisor', () => {
     await runtime.dispose()
   })
 
+  it('publishes the process wait for the whole queue until cancellation or admission', async () => {
+    const transport = factory()
+    const runtime = supervisor(transport.create, 1)
+    const changes: [string, unknown][] = []
+    const unsub = runtime.subscribeProcessWait(id => { changes.push([id, runtime.processWait(id)]) })
+    const first = await runtime.runTurn({ agent: fakeAgent('one').agent, prompt: 'one' })
+    const second = runtime.runTurn({ agent: fakeAgent('two').agent, prompt: 'two' })
+    const wait = { busy: 1, limit: 1 }
+    await vi.waitFor(() => expect(runtime.processWait('two')).toEqual(wait))
+    const controller = new AbortController()
+    const third = runtime.runTurn({ agent: fakeAgent('three').agent, prompt: 'three', signal: controller.signal })
+    expect(runtime.processWait('one')).toBeUndefined()
+    expect(runtime.processWait('three')).toEqual(wait)
+    controller.abort()
+    await expect(third).rejects.toMatchObject({ name: 'AbortError' })
+    expect(runtime.processWait('three')).toBeUndefined()
+    expect((await projection(runtime, 'three')).activities).toEqual([])
+    transport.queries[0]!.push(init())
+    transport.queries[0]!.push(result('one'))
+    await collect(first)
+    const output = await second
+    expect(runtime.processWait('two')).toBeUndefined()
+    expect(changes).toEqual([['two', wait], ['three', wait], ['three', undefined], ['two', undefined]])
+    unsub()
+    transport.queries[1]!.push(init('claude-session-2'))
+    transport.queries[1]!.push(result('two', 'claude-session-2'))
+    await collect(output)
+    await runtime.dispose()
+  })
+
   it('waits for a busy process cap before admitting the next session', async () => {
     const transport = factory()
     const runtime = supervisor(transport.create, 1)
@@ -2429,7 +2460,7 @@ describe('Claude supervisor', () => {
     const runtime = supervisor(transport.create)
     const output = await runtime.runTurn({ agent: owner.agent, prompt: 'long task' })
     transport.queries[0]!.push(init())
-    for (let index = 0; index < MAX_STEERED_PROMPTS_PER_TURN; index += 1) {
+    for (let index = 0; index < MAX_UNREAD_STEERED_PROMPTS; index += 1) {
       expect(runtime.deliverSteering('dsh-session-1', `notice ${index}`)).toBe('delivered')
     }
     await runtime.dispose()
@@ -2438,7 +2469,7 @@ describe('Claude supervisor', () => {
     const next = new ClaudeSidecarRepository({ root: sidecarRoots.at(-1)! })
     await next.appendActivity('dsh-session-1', { kind: 'status', phase: 'completed', title: 'first row after the reload', turn: 2, step: 1, ordinal: 0 })
     const { activities } = await next.read('dsh-session-1')
-    expect(activities.filter(row => row.kind === 'steering')).toHaveLength(MAX_STEERED_PROMPTS_PER_TURN)
+    expect(activities.filter(row => row.kind === 'steering')).toHaveLength(MAX_UNREAD_STEERED_PROMPTS)
     expect(activities.at(-1)?.title).toBe('first row after the reload')
   })
 
@@ -3793,12 +3824,12 @@ describe('Claude supervisor', () => {
     const query = transport.queries[0]!
     query.push(init())
     expect(runtime.canSteer('dsh-session-1')).toBe(true)
-    // The bound counts the messages steered into this turn, not the prompts
-    // the turn owns: a reattached turn inherits those (2026-12-10).
-    for (let index = 0; index < MAX_STEERED_PROMPTS_PER_TURN; index += 1) {
+    // The bound counts the steered messages that Claude did not read, not the
+    // prompts the turn owns: a reattached turn inherits those (2026-12-10).
+    for (let index = 0; index < MAX_UNREAD_STEERED_PROMPTS; index += 1) {
       expect(runtime.deliverSteering('dsh-session-1', `steer ${index}`)).toBe('delivered')
     }
-    // The ownership set is bounded: past the cap the caller keeps its message.
+    // Past the bound the caller keeps its message.
     expect(runtime.canSteer('dsh-session-1')).toBe(false)
     expect(runtime.deliverSteering('dsh-session-1', 'one too many')).toBe('unavailable')
     // At its bound the turn still holds the session: a new turn is refused
@@ -3808,6 +3839,27 @@ describe('Claude supervisor', () => {
     await collect(output)
     expect(runtime.deliverSteering('dsh-session-1', 'turn is over')).toBe('unavailable')
     expect(runtime.isBusy('dsh-session-1')).toBe(false)
+    await runtime.dispose()
+  })
+
+  it('takes more messages in a long turn once Claude has read the earlier ones', async () => {
+    const transport = factory()
+    const owner = fakeAgent()
+    const runtime = supervisor(transport.create)
+    const output = await runtime.runTurn({ agent: owner.agent, prompt: 'long task' })
+    const query = transport.queries[0]!
+    query.push(init())
+    const sent = query.input[Symbol.asyncIterator]()
+    await sent.next()
+    for (let index = 0; index < 3 * MAX_UNREAD_STEERED_PROMPTS; index += 1) {
+      await vi.waitFor(() => { expect(runtime.canSteer('dsh-session-1')).toBe(true) })
+      expect(runtime.deliverSteering('dsh-session-1', `notice ${index}`, [`message-${index}`])).toBe('delivered')
+      const uuid = ((await sent.next()).value as { uuid: string }).uuid
+      query.push({ type: 'command_lifecycle', command_uuid: uuid, state: 'started', session_id: 'claude-session-1' } as unknown as SDKMessage)
+    }
+    await vi.waitFor(() => { expect(runtime.canSteer('dsh-session-1')).toBe(true) })
+    query.push(result('done'))
+    await collect(output)
     await runtime.dispose()
   })
 
@@ -4631,6 +4683,8 @@ describe('Claude native renderer mirroring', () => {
     query.push(delta('Listing first.'))
     query.push(toolCallMessage)
     query.push(toolResultMessage)
+    query.push({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id: 'ask-2', name: 'AskUserQuestion', input: { questions: [{ question: 'Proceed?' }] } }] } } as SDKMessage)
+    query.push({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'ask-2', content: 'Answered' }] }, tool_use_result: { questions: [{ question: 'Proceed?' }], answers: { 'Proceed?': 'Yes' } } } as SDKMessage)
     query.push({ ...toolCallMessage, message: { role: 'assistant', content: [{ type: 'tool_use', id: 'tool-2', name: 'Read', input: { file_path: '/a' } }] } } as SDKMessage)
     query.push(result('done'))
     await collect(output)
@@ -4659,8 +4713,10 @@ describe('Claude native renderer mirroring', () => {
       restore.decodeRow(line)
     }
     expect(() => loader.assertRelationships(restore.finish())).not.toThrow()
+    expect(JSON.stringify(rowsOf(owner.events))).toContain('Yes')
     expect(rowsOf(owner.events).map(row => row.type)).toEqual([
       'assistant/message', 'tool/call', 'tool/result', 'assistant/message', 'tool/call', 'tool/result',
+      'assistant/message', 'tool/call', 'tool/result',
     ])
   })
 
@@ -4686,15 +4742,13 @@ describe('Claude native renderer mirroring', () => {
     const rows = rowsOf(owner.events)
     const prose = (owner.events as Row[]).filter(event => event.type === 'assistant/message'
       && (event.data.message as { content: { type: string }[] }).content[0]?.type !== 'tool-call')
-    // The thinking was drawn live in the step's own message as it settled
-    // (live-reasoning), so the row holds only the text.
+    // Thinking belongs with the text before the call, including on reload.
     expect(prose.map(row => (row.data.message as { content: unknown[] }).content)).toEqual([
+      [{ type: 'reasoning', text: 'Need a listing.' }],
       [{ type: 'text', text: 'Listing first.' }],
     ])
-    // Written in the call's batch, with its place, right before the
-    // announcement and the call (the client anchors on that).
-    expect(prose.map(row => (row.data.message as { source: Record<string, unknown> }).source.dshClaudeProse)).toEqual([{ at: 0, of: 1 }])
-    expect(prose.map(row => row.seq)).toEqual([rows[0]!.seq - 1])
+    expect(prose.map(row => (row.data.message as { source: Record<string, unknown> }).source.dshClaudeProse)).toEqual([{ at: 0, of: 2 }, { at: 1, of: 2 }])
+    expect(prose.map(row => row.seq)).toEqual([rows[0]!.seq - 2, rows[0]!.seq - 1])
     expect(events.filter(event => event.type === 'text-delta' || event.type === 'thinking')).toEqual([])
     // The prose also streams live; once the call's rows hold it, it is reset.
     expect(events.filter(event => event.type === 'live-reasoning' || event.type === 'live-text' || event.type === 'live-reset')).toEqual([
@@ -4923,7 +4977,48 @@ describe('Claude native renderer mirroring', () => {
     await runtime.dispose()
   })
 
-  it('leaves Task and AskUserQuestion cards to the plugin', async () => {
+  it('shows one native question with the selected and custom answers after a command', async () => {
+    const transport = factory()
+    const owner = fakeAgent()
+    const runtime = supervisor(transport.create, 4, 60_000, undefined, 'native', undefined, {
+      ask: async () => ({ answers: [
+        { id: 'ask-1:1', selected: [], custom: 'token=sample-value' },
+        { id: 'ask-1:0', selected: ['Red', 'Blue'], custom: 'Gray' },
+      ] }),
+    })
+    Object.assign(configs.get(runtime)!, { nativeToolRows: () => ({ ok: true, reason: '' }) })
+    const output = await runtime.runTurn({ agent: owner.agent, prompt: 'choose colors' })
+    const query = transport.queries[0]!
+    const input = { questions: [
+      { question: 'Which colors?', multiSelect: true, options: [{ label: 'Red' }, { label: 'Blue' }] },
+      { question: 'Any notes?' },
+    ] }
+    query.push(init())
+    query.push(toolCallMessage)
+    query.push(toolResultMessage)
+    query.push({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id: 'ask-1', name: 'AskUserQuestion', input }] } } as SDKMessage)
+    await vi.waitFor(async () => expect((await projection(runtime)).activities.some(row => row.toolUseId === 'ask-1')).toBe(true))
+    const calls = rowsOf(owner.events).filter(row => row.type === 'tool/call')
+    expect(calls.map(row => row.data.name)).toEqual(['bash', 'ask_user_question'])
+    await query.options.canUseTool?.('AskUserQuestion', input, {
+      signal: new AbortController().signal, toolUseID: 'ask-1', requestId: 'request-1',
+    })
+    query.push({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'ask-1', content: 'User answered' }] } } as SDKMessage)
+    query.push(result('done'))
+    await collect(output)
+    const answer = rowsOf(owner.events).at(-1)!.data.message as { content: { text: string }[] }
+    const text = answer.content[0]!.text
+    expect(text).not.toContain('sample-value')
+    expect(JSON.parse(text).answers).toEqual([
+      { id: 'ask-1:0', selected: ['Red', 'Blue'], custom: 'Gray' },
+      { id: 'ask-1:1', selected: [], custom: expect.stringContaining('token=') },
+    ])
+    const activities = (await projection(runtime)).activities.filter(row => row.toolUseId === 'ask-1')
+    expect(activities.every(activity => activity.renderer === 'native' && !activity.anchored)).toBe(true)
+    await runtime.dispose()
+  })
+
+  it('leaves Task cards to the plugin', async () => {
     const transport = factory()
     const owner = fakeAgent()
     const runtime = nativeRows(transport.create)
@@ -5756,7 +5851,7 @@ describe('Claude native steps', () => {
       toolResultFor('lookup', 'ok'),
       assistantCall('two', 'list', 'Bash', { command: 'ls' }),
       toolResultFor('list', 'ok'),
-    ], ['The flag is off.', 'I will read the config.']],
+    ], ['I will read the config.', 'The flag is off.']],
     ['a text stands between two calls of one response', [
       delta('Listing the files.'),
       assistantCall('one', 'list', 'Bash', { command: 'ls' }),

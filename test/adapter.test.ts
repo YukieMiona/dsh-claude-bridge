@@ -952,6 +952,26 @@ describe('DSH stream mapping under the native renderer', () => {
     ])
   })
 
+  it('leaves the thinking and text before a row out of the next answer', async () => {
+    const adapter = nativeAdapter([
+      { type: 'live-text', text: 'Before.' },
+      { type: 'live-reasoning', text: 'Check.' },
+      { type: 'live-text', text: 'Waiting.' },
+      { type: 'live-reset' },
+      { type: 'live-reasoning', text: 'Report.' },
+      { type: 'live-text', text: 'Ready.' },
+      { type: 'blocks', blocks: [{ type: 'text', text: 'Ready.' }] },
+      { type: 'complete', text: 'Ready.' },
+    ])
+    const chunks: StreamChunk[] = []
+    for await (const chunk of adapter.stream(options())) chunks.push(chunk)
+    const settled = chunks.flatMap(chunk => chunk.type === 'block-end' && chunk.block.type !== 'tool-call' ? [chunk.block] : [])
+    expect(settled.filter(block => 'text' in block && block.text)).toEqual([
+      { type: 'reasoning', text: 'Report.' }, { type: 'text', text: 'Ready.' },
+    ])
+    expect(settled).not.toContainEqual({ type: 'reasoning', text: '' })
+  })
+
   it('drops retracted prose from the text buffer when no tool rows draw the turn', async () => {
     const adapter = nativeAdapter([
       { type: 'text-delta', text: 'Draft answer.' },
@@ -1132,20 +1152,19 @@ describe('DSH stream mapping under the native renderer', () => {
     expect(chunks.at(-1)).toEqual({ type: 'finish', reason: { kind: 'stop' } })
   })
 
-  it('streams the whole text before a thinking block, also when a reset is queued behind that block', async () => {
+  it('does not repeat text and thinking that a queued reset already moved to rows', async () => {
     const said = 'word '.repeat(60)
     const queue = new AsyncQueue<ClaudeTurnStreamEvent>()
     queue.push({ type: 'live-text', text: said })
-    // The thinking closes the text above it; the reset is for what comes after.
     queue.push({ type: 'live-reasoning', text: 'Run it.' })
     queue.push({ type: 'live-reset' })
     queue.push({ type: 'complete', text: '' })
     queue.close()
     const supervisor = { contextWindow: () => undefined, wasSteered: () => false, runTurn: async () => queue } as unknown as ClaudeSupervisor
     const adapter = new ClaudeCodeAdapter(supervisor, { currentInitiator: () => agent, get: () => agent }, attachmentStore(), claudePreset, undefined, async () => 'native')
-    const blocks: string[] = []
-    for await (const chunk of adapter.stream(options())) if (chunk.type === 'block-end') blocks.push((chunk as { block: { text: string } }).block.text)
-    expect(blocks).toEqual([said, 'Run it.'])
+    const chunks: StreamChunk[] = []
+    for await (const chunk of adapter.stream(options())) chunks.push(chunk)
+    expect(chunks).toEqual([{ type: 'finish', reason: { kind: 'stop' } }])
   })
 
   it('settles the delivered prefix before an aborted finish', async () => {

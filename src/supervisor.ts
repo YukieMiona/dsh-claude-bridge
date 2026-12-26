@@ -26,7 +26,7 @@ import { AsyncQueue } from './async-queue.ts'
 import { terminalCommand } from './claude-setup.ts'
 import { signInHelp } from './setup-help.ts'
 import { isGatewayModel } from './magpie.ts'
-import { isClaudeProvider, API_RETRY_TITLE, CLAUDE_CODE_PROVIDER, DEFAULT_CLAUDE_RENDER_MODE, LATE_ORDINAL_BASE, TASK_TOOL_NAMES, type ClaudeRenderMode } from './constants.ts'
+import { isClaudeProvider, API_RETRY_TITLE, CLAUDE_CODE_PROVIDER, DEFAULT_CLAUDE_RENDER_MODE, LATE_ORDINAL_BASE, TASK_TOOL_NAMES, type ClaudeProcessWait, type ClaudeRenderMode } from './constants.ts'
 import {
   currentClaudeActivityCursor,
   latestTurnStarted,
@@ -48,7 +48,7 @@ import {
 import { WorkflowTranscripts } from './workflow-transcripts.ts'
 import { createAutoModeEscalation, createPermissionBridge } from './permission.ts'
 import { PlanFeedbackGate } from './plan-feedback.ts'
-import { createUserQuestionBridge } from './user-question.ts'
+import { createUserQuestionBridge, replayedQuestionResult } from './user-question.ts'
 import type { ClaudeRegionBlockedError, RegionGate, RegionWatch } from './region-gate.ts'
 import { rewoundMessageIds } from './rewind.ts'
 import { ClaudeSidecarRepository, type ClaudeSidecarProjection } from './sidecar.ts'
@@ -121,11 +121,12 @@ const ENDS_THAT_SPARE_A_QUESTION: ReadonlySet<string | undefined> = new Set([
 export const CLAUDE_FOREGROUND_BASH_BACKGROUND_MS = 5 * 60_000
 /** How long a request to move a command to the background may go unanswered. */
 export const CLAUDE_BACKGROUND_REQUEST_TIMEOUT_MS = 8_000
-/** Bound on messages steered into one turn, so a misbehaving caller cannot
- *  grow the ownership set without limit. A long turn that waits on DSH
- *  subagents takes two notices per child, so 16 ran out. A message past the
- *  bound is not lost: it opens the next turn. */
-export const MAX_STEERED_PROMPTS_PER_TURN = 64
+/** Bound on steered messages that Claude has not read yet, so a misbehaving
+ *  caller cannot fill the CLI's input without limit. It does not count the
+ *  messages of the whole turn: a turn of two hours with subagents took 64, and
+ *  from then on each notice waited for its end. A message past the bound is
+ *  not lost: it opens the next turn. */
+export const MAX_UNREAD_STEERED_PROMPTS = 64
 
 /** DSH message ids kept per Claude session (see #received). */
 const MAX_STEERED_MESSAGE_IDS = 500
@@ -446,9 +447,8 @@ interface ActiveTurn {
   stepProse: ProseBlock[]
   /** With `rows`: thinking and prose since the last tool call, in order. */
   segment: ProseBlock[]
-  /** Prose blocks the live message already shows for good: thinking drawn
-   *  as it settled, and the text it closed. Rows and final blocks leave
-   *  them out, so nothing draws twice. */
+  /** Thinking and earlier text held open in the adapter. A row takes the
+   *  whole segment. A final message keeps these blocks in place. */
   liveDrawn: Set<ProseBlock>
   /** Text blocks the live block holds now (since it last ended). */
   liveText: Set<ProseBlock>
@@ -466,11 +466,12 @@ interface ActiveTurn {
    *  steered message delivered into it while it ran. A result naming one of
    *  these is this turn's own; anything else is stale or a protocol violation. */
   ownedPromptUuids: Set<string>
-  /** Messages steered into this turn. The steering bound counts these, not
-   *  ownedPromptUuids: a turn reattached after a restart inherits every prompt
-   *  the process had open, and on 2026-12-10 that alone shut steering off,
-   *  so a subagent's notice waited for a turn that a /goal kept from ending. */
-  steeredCount: number
+  /** Messages steered into this turn that Claude has not read (`#acknowledge`).
+   *  The steering bound counts these, not ownedPromptUuids: a turn reattached
+   *  after a restart inherits every prompt the process had open, and on
+   *  2026-12-10 that alone shut steering off, so a subagent's notice waited
+   *  for a turn that a /goal kept from ending. */
+  unreadSteered: Set<string>
   deferredForGateway?: Set<string>
   /** `preparing`: DSH shows the turn, but it gave Claude nothing yet and draws
    *  nothing that Claude does (`claudeWorks`). The prompt goes out seconds
@@ -700,6 +701,7 @@ interface TurnAdmission {
   delivered: boolean
   admitting: boolean
   waitedForCapacity: boolean
+  processWait?: ClaudeProcessWait
   cancellation: AbortController
   completion: Promise<void>
   complete: () => void
@@ -1076,6 +1078,7 @@ export class ClaudeSupervisor {
   /** FIFO user turns live outside the gate while capacity-blocked, so
    *  best-effort metadata can still enter the serialized path and fail. */
   readonly #turnAdmissions: TurnAdmission[] = []
+  readonly #processWaitListeners = new Set<(sessionId: string) => void>()
   readonly #metadataAdmissions = new Set<MetadataAdmission>()
   #admissionDrainScheduled = false
   /** Prevent a capacity change between a failed attempt and parking the head
@@ -1312,7 +1315,7 @@ export class ClaudeSupervisor {
     if (entry === undefined || active === undefined || entry.state !== 'running' || active.aborted) return false
     // Claude would read the message before the prompt of the turn.
     if (active.phase === 'preparing') return false
-    return active.steeredCount < MAX_STEERED_PROMPTS_PER_TURN
+    return active.unreadSteered.size < MAX_UNREAD_STEERED_PROMPTS
   }
 
   #loop(sessionId: string): LoopState {
@@ -1865,7 +1868,7 @@ export class ClaudeSupervisor {
     if (goal?.kind === 'set') this.#goals.set(sessionId, { condition: goal.condition, setAt: Date.now(), rounds: 0 })
     else if (goal?.kind === 'clear') this.#goals.delete(sessionId)
     active.ownedPromptUuids.add(uuid)
-    active.steeredCount += 1
+    active.unreadSteered.add(uuid)
     active.promptSent = true
     entry.sentPrompts.add(uuid)
     this.#writePrompt(entry, prompt, uuid)
@@ -1937,6 +1940,7 @@ export class ClaudeSupervisor {
    *  the same session reads it from there. Before that, the prompt lives
    *  only in this process's input queue and dies with it (S8). */
   #acknowledge(entry: SupervisorEntry, uuid: string): void {
+    entry.active?.unreadSteered.delete(uuid)
     const ids = entry.pendingIds.get(uuid)
     if (ids === undefined || entry.claudeSessionId === undefined) return
     entry.pendingIds.delete(uuid)
@@ -2105,6 +2109,7 @@ export class ClaudeSupervisor {
           if (!admission.admitting) {
             this.#finishTurnAdmission(admission, { error: abortFailure() })
           } else if (admission.waitedForCapacity && !admission.delivered) {
+            this.#setProcessWait(admission, undefined)
             admission.delivered = true
             admission.reject(abortFailure())
           }
@@ -2121,8 +2126,25 @@ export class ClaudeSupervisor {
       // behind them. A request that has not started yet gives way.
       this.#deferMetadataAdmissions()
       this.#turnAdmissions.push(admission)
+      if (this.#blockedAdmissionRevision !== undefined) this.#setProcessWait(admission, this.#turnAdmissions[0]?.processWait)
       this.#scheduleTurnAdmissions()
     })
+  }
+
+  processWait(sessionId: string): ClaudeProcessWait | undefined {
+    return this.#turnAdmissions.find(admission => (admission.request.agent.id as string) === sessionId)?.processWait
+  }
+
+  subscribeProcessWait(listener: (sessionId: string) => void): () => void {
+    this.#processWaitListeners.add(listener)
+    return () => { this.#processWaitListeners.delete(listener) }
+  }
+
+  #setProcessWait(admission: TurnAdmission, wait: ClaudeProcessWait | undefined): void {
+    if (admission.processWait?.busy === wait?.busy && admission.processWait?.limit === wait?.limit) return
+    if (wait === undefined) delete admission.processWait
+    else admission.processWait = wait
+    for (const listener of this.#processWaitListeners) listener(admission.request.agent.id as string)
   }
 
   async #drainTurnAdmissions(): Promise<void> {
@@ -2149,6 +2171,9 @@ export class ClaudeSupervisor {
           admission.waitedForCapacity = true
           if (attemptedRevision === this.#admissionRevision) {
             this.#blockedAdmissionRevision = attemptedRevision
+            // Only the head attempts admission. Everyone behind it waits too.
+            const wait = { busy: this.#entries.size, limit: this.#config.maxProcesses }
+            for (const queued of this.#turnAdmissions) this.#setProcessWait(queued, wait)
             return
           }
           continue
@@ -2169,6 +2194,7 @@ export class ClaudeSupervisor {
       const index = this.#turnAdmissions.indexOf(admission)
       if (index >= 0) this.#turnAdmissions.splice(index, 1)
     }
+    this.#setProcessWait(admission, undefined)
     admission.admitting = false
     if (admission.request.signal !== undefined && admission.abortListener !== undefined) {
       admission.request.signal.removeEventListener('abort', admission.abortListener)
@@ -2264,6 +2290,9 @@ export class ClaudeSupervisor {
     if (entry === undefined) {
       await this.#makeRoom(true)
       await throwIfUnavailable()
+    }
+    this.#setProcessWait(admission, undefined)
+    if (entry === undefined) {
       // The last Host left this session's Claude running in a keeper and this
       // turn came before the adoption pass: take it over here, so no second
       // CLI resumes the same Claude session. Its old turn's result is then a
@@ -2502,7 +2531,7 @@ export class ClaudeSupervisor {
       output: new AsyncQueue<ClaudeTurnStreamEvent>(),
       promptUuid,
       ownedPromptUuids: new Set(),
-      steeredCount: 0,
+      unreadSteered: new Set(),
       phase: 'preparing',
       sawActivity: false,
       sawTextDelta: false,
@@ -2999,6 +3028,7 @@ export class ClaudeSupervisor {
     const cancelled = this.#turnAdmissions.filter(predicate)
     for (const admission of cancelled) {
       admission.cancellation.abort()
+      this.#setProcessWait(admission, undefined)
       if (!admission.delivered) {
         admission.delivered = true
         admission.reject(error)
@@ -3213,6 +3243,7 @@ export class ClaudeSupervisor {
         agent: active.agent,
         cursor: active.cursor,
         markActivity: () => { active.sawActivity = true },
+        ...(active.rows === undefined ? {} : { recordAnswers: active.rows.recordAnswers.bind(active.rows) }),
         recordDenial: (toolUseId: string) => { active.deniedToolUseIds.add(toolUseId) },
         hasFullAccess: async () => {
           await this.#syncPermissionMode(entry)
@@ -3752,12 +3783,12 @@ export class ClaudeSupervisor {
           // Written before the sidecar record, which reads it to decide
           // who draws the card. The prose before the call goes in the same
           // batch, as marked rows the plugin draws just above the card.
-          // PLUGIN_DRAWN_TOOLS (Task, Agent, AskUserQuestion, Workflow) get
+          // PLUGIN_DRAWN_TOOLS (Task, Agent, Workflow) get
           // a call record instead, with their prose before it, so the card
           // draws in call order; without one it stays in the step's group.
-          const hostRow = active.rows?.call(message.toolUseId, message.toolName, message.input, rowProse(active)) === true
+          const hostRow = active.rows?.call(message.toolUseId, message.toolName, message.input, active.segment) === true
           if (hostRow) active.steps?.rowWritten(message.toolUseId)
-          const placed = hostRow ? 'row' : active.rows?.anchor(message.toolUseId, message.toolName, rowProse(active)) ?? 'none'
+          const placed = hostRow ? 'row' : active.rows?.anchor(message.toolUseId, message.toolName, active.segment) ?? 'none'
           if (placed !== 'none') {
             active.segment.length = 0
             this.#liveReset(active)
@@ -3799,7 +3830,9 @@ export class ClaudeSupervisor {
         const calledTool = active.openCalls.get(message.toolUseId)
         active.openCalls.delete(message.toolUseId)
         if (message.parentToolUseId === undefined) {
-          active.rows?.result(message.toolUseId, message.content ?? message.output, message.isError)
+          const replayed = calledTool === 'AskUserQuestion' && !message.isError
+            ? replayedQuestionResult(message.output, message.toolUseId) : undefined
+          active.rows?.result(message.toolUseId, replayed ?? message.content ?? message.output, message.isError)
           active.steps?.result(message.toolUseId, message.content ?? message.output, message.isError)
         }
         this.#disarmAutoBackground(active, message.toolUseId)
@@ -4343,7 +4376,7 @@ export class ClaudeSupervisor {
     // prose so far goes to the log now, as records and marked rows: the live
     // block is not saved, so a reload or another device showed nothing until
     // the turn ended, and a message sent meanwhile drew above it (2026-12-07).
-    if (active.rows !== undefined && active.segment.length > 0 && active.rows.settleProse(rowProse(active))) {
+    if (active.rows !== undefined && active.segment.length > 0 && active.rows.settleProse(active.segment)) {
       active.segment.length = 0
       this.#liveReset(active)
     }
@@ -4745,6 +4778,7 @@ export class ClaudeSupervisor {
   /** The live block ends empty: its prose is drawn elsewhere now. */
   #liveReset(active: ActiveTurn, retracted?: number): void {
     active.liveText.clear()
+    if (retracted === undefined) active.liveDrawn.clear()
     active.output.push(retracted === undefined ? { type: 'live-reset' } : { type: 'live-reset', retracted })
   }
 
@@ -4771,8 +4805,7 @@ export class ClaudeSupervisor {
       active.segment.push(block)
       if (type === 'text') active.liveText.add(block)
       if (type === 'reasoning') {
-        // The live block ends here with the text it holds: that text, and
-        // this thinking, stay in the step's own message.
+        // If the segment becomes the answer, the adapter keeps these blocks.
         for (const held of active.liveText) active.liveDrawn.add(held)
         active.liveText.clear()
         active.liveDrawn.add(block)
@@ -4788,7 +4821,7 @@ export class ClaudeSupervisor {
     // Prose held for a step that never went out ends the turn with the rest.
     if (active.stepProse.length > 0) active.segment.unshift(...active.stepProse.splice(0))
     if (active.rows === undefined || active.segment.length === 0) return
-    if (active.rows.prose(rowProse(active))) {
+    if (active.rows.prose(active.segment)) {
       active.segment.length = 0
       this.#liveReset(active)
     }
@@ -5257,12 +5290,6 @@ export class ClaudeSupervisor {
     }
     this.#notifyCapacityChange()
   }
-}
-
-/** The segment as a row or the final blocks carry it: without what the
- *  live message already shows, which would otherwise draw twice. */
-function rowProse(active: Pick<ActiveTurn, 'segment' | 'liveDrawn'>): ProseBlock[] {
-  return active.segment.filter(block => !active.liveDrawn.has(block))
 }
 
 /** The kind of the first output block, for `output-started`. */

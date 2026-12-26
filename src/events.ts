@@ -238,7 +238,9 @@ export function safeDetail(value: unknown, maxChars = MAX_DETAIL_CHARS): string 
  * mid-way left readers nothing: an `Agent` call's long `prompt` swallowed the
  * `name` behind it, so the roster lost the teammate's name. Instead the
  * longest top-level string gives way, repeatedly, and every other field
- * survives whole. Only a value with no such string to trim falls back to a cut.
+ * survives whole. With no such string left, the nested ones (the answers of a
+ * question) all get one shorter limit. Only a value that is still too long
+ * then falls back to a cut.
  */
 function boundJson(value: unknown, maxChars: number): string {
   let text = JSON.stringify(value)
@@ -251,7 +253,13 @@ function boundJson(value: unknown, maxChars: number): string {
     for (const [key, item] of Object.entries(fields)) {
       if (typeof item === 'string' && item.length > TRUNCATED.length && (longest === undefined || item.length > (fields[longest] as string).length)) longest = key
     }
-    if (longest === undefined) return boundText(text, maxChars)
+    if (longest === undefined) {
+      for (let limit = Math.floor(maxChars / 2); limit >= TRUNCATED.length; limit = Math.floor(limit / 2)) {
+        const shorter = JSON.stringify(fields, (_key, item: unknown) => typeof item === 'string' ? boundText(item, limit) : item)
+        if (shorter.length <= maxChars) return shorter
+      }
+      return boundText(text, maxChars)
+    }
     const item = fields[longest] as string
     // One raw character is at least one serialized one, so cutting the excess
     // always makes progress; escapes can only make it overshoot, never stall.

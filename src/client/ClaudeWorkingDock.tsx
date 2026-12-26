@@ -71,9 +71,10 @@ function useFollowingTail(anchor: React.RefObject<HTMLElement | null>, active: b
 export function ClaudeWorkingDock({ sessionId, useClaudeProjection, useSessions, t }: ClaudeWorkingDockProps) {
   const running = useSessions(value => value.byId[sessionId]?.running === true)
   const owned = useClaudeProjection(value => value.owned)
+  const wait = useClaudeProjection(value => value.processWait)
   const state = useClaudeProjection(value => workingState(value.activities), sameWorkingState)
   const anchor = useRef<HTMLDivElement | null>(null)
-  const active = running && owned && state !== undefined
+  const active = running && owned && wait === undefined && state !== undefined
   const following = useFollowingTail(anchor, active)
   const shown = active && !following
   const [now, setNow] = useState(() => Date.now())
@@ -83,6 +84,14 @@ export function ClaudeWorkingDock({ sessionId, useClaudeProjection, useSessions,
     const timer = setInterval(() => { setNow(Date.now()) }, 1000)
     return () => { clearInterval(timer) }
   }, [shown])
+  // Admission precedes the first activity. Show this even at the end of the chat.
+  if (wait !== undefined && owned) return (
+    <div style={floatSeat}>
+      <div role="status" data-claude-process-wait="" style={dockStyle}>
+        <span style={labelStyle}>{t('workingWaitingProcess', { busy: wait.busy, limit: wait.limit })}</span>
+      </div>
+    </div>
+  )
   if (!active) return null
   return (
     // The inline display would beat the `hidden` attribute, so hiding is in

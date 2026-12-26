@@ -541,6 +541,27 @@ describe('Claude client sidecar projection', () => {
     store.dispose()
   })
 
+  it('reads and clears a process wait through session metadata', async () => {
+    vi.useFakeTimers()
+    const stream = carrier()
+    const { store } = projectionStore([stream])
+    const source = store.source('session')
+    const unsubscribe = source.subscribe(() => {})
+    await flush()
+    const wait = { busy: 8, limit: 8 }
+    stream.push('session', { ...valid, type: 'snapshot', processWait: wait })
+    await flush()
+    await vi.advanceTimersByTimeAsync(FRAME_MS)
+    expect(source.getSnapshot().processWait).toEqual(wait)
+    stream.push('session', { type: 'meta', owned: true, commands: [], reviewComments: [] })
+    await flush()
+    await vi.advanceTimersByTimeAsync(FRAME_MS)
+    expect(source.getSnapshot().processWait).toBeUndefined()
+    unsubscribe()
+    stream.close()
+    store.dispose()
+  })
+
   it('applies activity and metadata delta lines', async () => {
     vi.useFakeTimers()
     const stream = carrier()

@@ -170,6 +170,15 @@ describe('event normalization', () => {
     expect(normalized.text).toContain('[truncated]')
   })
 
+  it('keeps long nested strings parseable, such as the answers of a question', () => {
+    const answers = Array.from({ length: 4 }, (_, index) => ({ id: `q${index}`, selected: ['Other'], custom: 'line\n'.repeat(1_000) }))
+    const detail = safeDetail({ answers }, 12_000)!
+    expect(detail.length).toBeLessThanOrEqual(12_000)
+    const parsed = JSON.parse(detail) as { answers: typeof answers }
+    expect(parsed.answers.map(answer => [answer.id, answer.selected])).toEqual(answers.map(answer => [answer.id, answer.selected]))
+    expect(parsed.answers.every(answer => answer.custom.startsWith('line\nline'))).toBe(true)
+  })
+
   it('returns JSON detail without functions, circular references, or secrets', () => {
     const input: Record<string, unknown> = { secret: 'nope', value: 1, fn: () => undefined }
     input.self = input

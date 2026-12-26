@@ -1,7 +1,7 @@
 import type { ConnectionHandle } from '@deepseek-ai/dsh-client-connection/client'
 import type { Context } from '@deepseek-ai/cordis'
 import type { SessionId } from '@deepseek-ai/dsh-client-connection/client'
-import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client'
+import type { ISessions, SessionBinding } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { IWorkspaces } from '@deepseek-ai/dsh-api-workspace-controller/client'
 import type { SessionInput } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type { IConversation } from '@deepseek-ai/dsh-client-ui-conversation/client'
@@ -15,7 +15,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-input-trigger/client'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import type {} from '@deepseek-ai/dsh-client-ui-slots'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
-import { claudeActivityStepDefinition, claudeCallDefinition, claudeProseDefinition, claudeRecapDefinition, claudeTurnDefinition } from './conversation-sidecar.ts'
+import { claudeActivityStepDefinition, claudeCallDefinition, claudeProseDefinition, claudeRecapDefinition, claudeTurnDefinition, watchClaudeProse } from './conversation-sidecar.ts'
 import { ClaudeActivityTail, type ClaudeActivityTailInjected } from './ClaudeActivityTail.tsx'
 import { ClaudeActivityNode, ClaudeCallNode, ClaudeProseNode, type ClaudeActivityNodeInjected } from './ClaudeActivityNode.tsx'
 import { ClaudeRecapNode } from './ClaudeRecapNode.tsx'
@@ -32,7 +32,7 @@ import { ClaudeWorkingDock, type ClaudeWorkingDockInjected } from './ClaudeWorki
 import { ClaudeCompactCard, type ClaudeCompactCardInjected } from './ClaudeCompactCard.tsx'
 import { ClaudeReviewComments, type ClaudeReviewCommentsInjected } from './ClaudeReviewComments.tsx'
 import { CLAUDE_TAB_KINDS, registerClaudeSidebarTabs } from './sidebar-tabs.tsx'
-import { dshChildrenHook } from './dsh-children.ts'
+import { dshChildrenHook, type ChildModelStore } from './dsh-children.ts'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar-right/client'
 import { ClaudeSelectionAsk } from './ClaudeSelectionAsk.tsx'
 import { claudeBootCheckFindings } from './boot-check.ts'
@@ -77,7 +77,7 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
 interface UiSessionFace {
   provide(descriptor: {
     hooks: string[]
-    resolve(binding: { sessionId: string }): { hooks: { claudeProjection: ClaudeProjectionSource } }
+    resolve(binding: SessionBinding): { hooks: { claudeProjection: ClaudeProjectionSource } }
   }): () => void
 }
 
@@ -271,9 +271,23 @@ export function apply(ctx: Context): void {
   }
   const uiSession = ctx.get('uiSession') as UiSessionFace | undefined
   if (uiSession !== undefined) {
+    const watching = new Map<SessionBinding, () => void>()
+    ctx.effect(() => () => {
+      for (const stop of watching.values()) stop()
+      watching.clear()
+    }, 'dsh-claude: live prose subscriptions')
     ctx.effect(() => uiSession.provide({
       hooks: ['claudeProjection'],
-      resolve: binding => ({ hooks: { claudeProjection: projections.source(binding.sessionId) } }),
+      resolve(binding) {
+        if (binding.eventSource !== undefined && !watching.has(binding)) {
+          const stop = watchClaudeProse(binding.eventSource)
+          watching.set(binding, stop)
+          binding.ctx.effect(() => () => {
+            if (watching.delete(binding)) stop()
+          }, 'dsh-claude: live prose in this session')
+        }
+        return { hooks: { claudeProjection: projections.source(binding.sessionId) } }
+      },
     }), 'dsh-claude: sidecar projection provider')
   }
   ctx.effect(() => () => projections.dispose(), 'dsh-claude: sidecar projection lifecycle')
@@ -368,9 +382,15 @@ export function apply(ctx: Context): void {
     childStatus = (inner.get('uiSession') as { sessionStatus?: ChildStatusTable } | undefined)?.sessionStatus
     inner.effect(() => () => { childStatus = undefined }, 'dsh-claude: subagent status table')
   })
+  let childModels: ChildModelStore | undefined
+  if (sessions !== undefined && typeof document !== 'undefined') ctx.inject(['modelDirectories'], inner => {
+    childModels = (inner.get('modelDirectories') as { catalogState?: ChildModelStore } | undefined)?.catalogState
+    inner.effect(() => () => { childModels = undefined }, 'dsh-claude: subagent model catalog')
+  })
   const useDshChildren = dshChildrenHook(
     sessions?.list as unknown as Parameters<typeof dshChildrenHook>[0],
     () => childStatus,
+    () => childModels,
   )
   const sidebarTabs = registerClaudeSidebarTabs(ctx, {
     t,

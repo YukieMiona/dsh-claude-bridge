@@ -2,6 +2,8 @@ import { existsSync, realpathSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { ToolCallId, createAssistantMessage, createToolResultMessage, type TokenUsage } from '@deepseek-ai/dsh-llm'
+import type { AskUserQuestionAnswerItem } from '@deepseek-ai/dsh-user-questions'
+import { parseQuestions } from './user-question.ts'
 import { NO_LIMITS, redactText, redactValue, safeDetail } from './events.ts'
 import { CALL_RECORD_TYPE, PROSE_MARK, PROSE_RECORD_TYPE } from './constants.ts'
 
@@ -27,7 +29,7 @@ import { CALL_RECORD_TYPE, PROSE_MARK, PROSE_RECORD_TYPE } from './constants.ts'
 
 /** Claude Code tool names mapped to the names of the Host's tool cards
  *  (dsh-client-ui-tool toolviews). The cards read Claude's own argument keys
- *  (`command`, `file_path`, `pattern`), so arguments pass through unchanged.
+ *  (`command`, `file_path`, `pattern`), except for the question card.
  *  A name not listed keeps Claude's name and gets the generic card. */
 export const HOST_TOOL_NAMES: Readonly<Record<string, string>> = Object.freeze({
   Bash: 'bash',
@@ -40,21 +42,20 @@ export const HOST_TOOL_NAMES: Readonly<Record<string, string>> = Object.freeze({
   WebFetch: 'web_fetch',
   WebSearch: 'web_search',
   TodoWrite: 'todo_write',
+  AskUserQuestion: 'ask_user_question',
 })
 
 import { dshToolCardsOn } from './live-settings.ts'
 
-/** Claude tools the plugin keeps drawing: a Task or Agent card nests its
- *  subagent's calls, an AskUserQuestion card shows the answers, and the Host
- *  has no card for a Workflow (it drew a generic row with the raw script). */
-export const PLUGIN_DRAWN_TOOLS: ReadonlySet<string> = new Set(['Task', 'Agent', 'AskUserQuestion', 'Workflow'])
+/** Task and Agent cards nest subagent calls. The Host has no Workflow card. */
+export const PLUGIN_DRAWN_TOOLS: ReadonlySet<string> = new Set(['Task', 'Agent', 'Workflow'])
 
 /** Bridged DSH tools (`mcp__dsh__<name>`) whose DSH card reads the same
  *  arguments and the same result text the bridge passes through, so the
  *  card can take the bare name (global setting `dshToolCards`). */
 export const DSH_CARD_TOOLS: ReadonlySet<string> = new Set([
   'subagent', 'wait_agent', 'list_agents', 'send_message', 'list_subagent_models', 'timeline_tasks', 'timeline_tree',
-  'timeline_read', 'timeline_pull',
+  'timeline_read', 'timeline_pull', 'job_output',
 ])
 const DSH_BRIDGE_PREFIX = 'mcp__dsh__'
 
@@ -141,6 +142,8 @@ export class NativeToolRows {
   readonly #source: { provider: string; model: string }
   /** Open calls: Claude's id to the seq of its `tool/call` row. */
   readonly #open = new Map<string, number>()
+  /** The answer panel can finish before the SDK sends the call or its result. */
+  readonly #answers = new Map<string, AskUserQuestionAnswerItem[]>()
   /** Every call this turn wrote, answered or not. */
   readonly #drawn = new Set<string>()
   /** Plugin-drawn calls placed by a call record (`anchor`). */
@@ -176,14 +179,14 @@ export class NativeToolRows {
    *  batch follows in the same tick: the blocks' rows, the announcement,
    *  then the call, so each record knows how far after it the call sits.
    *  Returns whether all were written; on a failure the rows draw themselves. */
-  #writeRecords(blocks: readonly ProseBlock[], turn: number, step: number, announced = true): boolean {
+  #writeRecords(blocks: readonly ProseBlock[], turn: number, step: number, target: 'tool' | 'card' | 'progress'): boolean {
     const record = this.#record
     if (record === undefined || blocks.length === 0) return false
     try {
       for (const [at, block] of blocks.entries()) {
-        // Records left after this one, then the rows, the announcement (none
-        // before a call record), the call.
-        const toCall = (blocks.length - at) + blocks.length + (announced ? 1 : 0)
+        // A tool has an announcement before its call. Progress has no call:
+        // use the last row so the next live chunk (row seq + 0.5) follows it.
+        const toCall = (blocks.length - at) + blocks.length + (target === 'tool' ? 1 : target === 'card' ? 0 : -1)
         record(PROSE_RECORD_TYPE, { turn, step, kind: block.type, text: block.text, toCall, at, of: blocks.length })
       }
       return true
@@ -233,7 +236,10 @@ export class NativeToolRows {
     const { turn, step } = this.#cursor()
     const callId = ToolCallId(toolUseId)
     const name = hostToolName(toolName)
-    const args = callArguments(input)
+    const questions = toolName === 'AskUserQuestion' ? parseQuestions(input, toolUseId) : undefined
+    const args = callArguments(questions === undefined ? input : {
+      questions: questions.map(({ multiSelect, ...item }) => ({ ...item, multi_select: multiSelect })),
+    })
     const announcement = createAssistantMessage({
       content: [{ type: 'tool-call', id: callId, name, arguments: args }],
       source: this.#source,
@@ -245,7 +251,7 @@ export class NativeToolRows {
     const blocks = prose.filter(block => block.text.trim() !== '')
     // The record draws the block; the row stays for the model and the
     // loader, and on a reload it is claimed but not drawn again.
-    const recorded = this.#writeRecords(blocks, turn, step)
+    const recorded = this.#writeRecords(blocks, turn, step, 'tool')
     const proseRows = blocks.map((block, at) => ['assistant/message', {
       turn,
       step,
@@ -280,7 +286,7 @@ export class NativeToolRows {
     if (!this.#stepOpen || !PLUGIN_DRAWN_TOOLS.has(toolName) || this.#record === undefined || this.#anchored.has(toolUseId)) return 'none'
     const { turn, step } = this.#cursor()
     const blocks = prose.filter(block => block.text.trim() !== '')
-    const recorded = this.#writeRecords(blocks, turn, step, false)
+    const recorded = this.#writeRecords(blocks, turn, step, 'card')
     if (blocks.length > 0 && !recorded) return 'none'
     const drawn = blocks.length > 0 ? 'prose' : 'none'
     try {
@@ -308,7 +314,7 @@ export class NativeToolRows {
   }
 
   /** Write prose that no tool call follows yet (the turn waits on background
-   *  tasks) as records and marked rows, anchored just after the last row.
+   *  tasks) as records and marked rows, anchored at the last row.
    *  Returns whether the records were written; when not, nothing is written
    *  and the prose stays with the caller. */
   settleProse(prose: readonly ProseBlock[]): boolean {
@@ -316,7 +322,7 @@ export class NativeToolRows {
     const blocks = prose.filter(block => block.text.trim() !== '')
     if (blocks.length === 0) return true
     const { turn, step } = this.#cursor()
-    if (!this.#writeRecords(blocks, turn, step, false)) return false
+    if (!this.#writeRecords(blocks, turn, step, 'progress')) return false
     try {
       this.#session.append(blocks.map((block, at) => ['assistant/message', {
         turn,
@@ -367,11 +373,17 @@ export class NativeToolRows {
     }
   }
 
+  recordAnswers(toolUseId: string, answers: AskUserQuestionAnswerItem[]): void {
+    if (!this.#closed) this.#answers.set(toolUseId, answers)
+  }
+
   /** Write the result of a call this turn announced. Returns whether it was written. */
   result(toolUseId: string, output: unknown, isError: boolean): boolean {
     const callSeq = this.#open.get(toolUseId)
     if (callSeq === undefined || this.#closed) return false
     this.#open.delete(toolUseId)
+    const answers = this.#answers.get(toolUseId)
+    this.#answers.delete(toolUseId)
     const { turn, step } = this.#cursor()
     try {
       this.#session.append([
@@ -380,7 +392,7 @@ export class NativeToolRows {
           step,
           message: createToolResultMessage({
             callId: ToolCallId(toolUseId),
-            content: [{ type: 'text', text: resultText(output) }],
+            content: [{ type: 'text', text: resultText(isError || answers === undefined ? output : { answers }) }],
             isError,
           }),
         }, { surfaceOp: 'append', sourceEventSeqs: [callSeq] }],
