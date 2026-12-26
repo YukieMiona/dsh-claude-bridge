@@ -5852,7 +5852,7 @@ describe('Claude native steps', () => {
       toolResultFor('lookup', 'ok'),
       assistantCall('two', 'list', 'Bash', { command: 'ls' }),
       toolResultFor('list', 'ok'),
-    ], ['The flag is off.', 'I will read the config.']],
+    ], ['I will read the config.', 'The flag is off.']],
     ['a text stands between two calls of one response', [
       delta('Listing the files.'),
       assistantCall('one', 'list', 'Bash', { command: 'ls' }),
