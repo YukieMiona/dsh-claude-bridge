@@ -129,6 +129,19 @@ describe('working line above the composer', () => {
   const projection = (activities: ClaudeActivityEvent[]): ClaudeClientProjection =>
     ({ schemaVersion: 1, revision: 1, owned: true, commands: [], activities })
 
+  it('shows the process wait before the first activity, even at the end of the chat', () => {
+    const waiting = { ...projection([]), processWait: { busy: 8, limit: 8 } }
+    const { seat } = mount(waiting, true, true)
+    expect(seat.textContent).toContain('Waiting for a free Claude process (8/8)')
+    const render = (value: ClaudeClientProjection) => act(() => {
+      root!.render(<ClaudeWorkingDock sessionId="s1" t={zhT} {...stores(value, { byId: { s1: { running: true } } })} />)
+    })
+    render(waiting)
+    expect(seat.textContent).toBe('正在等待空闲的 Claude 进程（8/8）')
+    render(projection([]))
+    expect(seat.textContent).toBe('')
+  })
+
   it('shows only while the owner has scrolled away, and ticks once a second', async () => {
     vi.useFakeTimers({ now: 61_000, toFake: ['Date', 'setInterval', 'clearInterval'] })
     const { chat, seat } = mount(projection([started(1, 1_000), at(1, { kind: 'tool-call', phase: 'started', toolName: 'Bash' })]), true, true)

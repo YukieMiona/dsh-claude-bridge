@@ -2210,6 +2210,36 @@ describe('Claude supervisor', () => {
     await runtime.dispose()
   })
 
+  it('publishes the process wait for the whole queue until cancellation or admission', async () => {
+    const transport = factory()
+    const runtime = supervisor(transport.create, 1)
+    const changes: [string, unknown][] = []
+    const unsub = runtime.subscribeProcessWait(id => { changes.push([id, runtime.processWait(id)]) })
+    const first = await runtime.runTurn({ agent: fakeAgent('one').agent, prompt: 'one' })
+    const second = runtime.runTurn({ agent: fakeAgent('two').agent, prompt: 'two' })
+    const wait = { busy: 1, limit: 1 }
+    await vi.waitFor(() => expect(runtime.processWait('two')).toEqual(wait))
+    const controller = new AbortController()
+    const third = runtime.runTurn({ agent: fakeAgent('three').agent, prompt: 'three', signal: controller.signal })
+    expect(runtime.processWait('one')).toBeUndefined()
+    expect(runtime.processWait('three')).toEqual(wait)
+    controller.abort()
+    await expect(third).rejects.toMatchObject({ name: 'AbortError' })
+    expect(runtime.processWait('three')).toBeUndefined()
+    expect((await projection(runtime, 'three')).activities).toEqual([])
+    transport.queries[0]!.push(init())
+    transport.queries[0]!.push(result('one'))
+    await collect(first)
+    const output = await second
+    expect(runtime.processWait('two')).toBeUndefined()
+    expect(changes).toEqual([['two', wait], ['three', wait], ['three', undefined], ['two', undefined]])
+    unsub()
+    transport.queries[1]!.push(init('claude-session-2'))
+    transport.queries[1]!.push(result('two', 'claude-session-2'))
+    await collect(output)
+    await runtime.dispose()
+  })
+
   it('waits for a busy process cap before admitting the next session', async () => {
     const transport = factory()
     const runtime = supervisor(transport.create, 1)

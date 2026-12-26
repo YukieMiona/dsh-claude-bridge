@@ -126,6 +126,12 @@ export const CLAUDE_PROMPTS_PATH = '/plugins/dsh-claude/prompts'
 export const CLAUDE_PROMPT_NAME_PATH = '/plugins/dsh-claude/prompts/name'
 export const CLAUDE_PROMPT_REFINE_PATH = '/plugins/dsh-claude/prompts/refine'
 
+/** Live only, while the process limit blocks a turn. */
+export interface ClaudeProcessWait {
+  readonly busy: number
+  readonly limit: number
+}
+
 /** Which renderer draws Claude's visible output.
  *
  *  'plugin' keeps the sidecar-backed transcript this package owns (interleaved

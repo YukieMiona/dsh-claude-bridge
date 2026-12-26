@@ -26,7 +26,7 @@ import { AsyncQueue } from './async-queue.ts'
 import { terminalCommand } from './claude-setup.ts'
 import { signInHelp } from './setup-help.ts'
 import { isGatewayModel } from './magpie.ts'
-import { isClaudeProvider, API_RETRY_TITLE, CLAUDE_CODE_PROVIDER, DEFAULT_CLAUDE_RENDER_MODE, LATE_ORDINAL_BASE, TASK_TOOL_NAMES, type ClaudeRenderMode } from './constants.ts'
+import { isClaudeProvider, API_RETRY_TITLE, CLAUDE_CODE_PROVIDER, DEFAULT_CLAUDE_RENDER_MODE, LATE_ORDINAL_BASE, TASK_TOOL_NAMES, type ClaudeProcessWait, type ClaudeRenderMode } from './constants.ts'
 import {
   currentClaudeActivityCursor,
   latestTurnStarted,
@@ -700,6 +700,7 @@ interface TurnAdmission {
   delivered: boolean
   admitting: boolean
   waitedForCapacity: boolean
+  processWait?: ClaudeProcessWait
   cancellation: AbortController
   completion: Promise<void>
   complete: () => void
@@ -1076,6 +1077,7 @@ export class ClaudeSupervisor {
   /** FIFO user turns live outside the gate while capacity-blocked, so
    *  best-effort metadata can still enter the serialized path and fail. */
   readonly #turnAdmissions: TurnAdmission[] = []
+  readonly #processWaitListeners = new Set<(sessionId: string) => void>()
   readonly #metadataAdmissions = new Set<MetadataAdmission>()
   #admissionDrainScheduled = false
   /** Prevent a capacity change between a failed attempt and parking the head
@@ -2073,6 +2075,7 @@ export class ClaudeSupervisor {
           if (!admission.admitting) {
             this.#finishTurnAdmission(admission, { error: abortFailure() })
           } else if (admission.waitedForCapacity && !admission.delivered) {
+            this.#setProcessWait(admission, undefined)
             admission.delivered = true
             admission.reject(abortFailure())
           }
@@ -2089,8 +2092,25 @@ export class ClaudeSupervisor {
       // behind them. A request that has not started yet gives way.
       this.#deferMetadataAdmissions()
       this.#turnAdmissions.push(admission)
+      if (this.#blockedAdmissionRevision !== undefined) this.#setProcessWait(admission, this.#turnAdmissions[0]?.processWait)
       this.#scheduleTurnAdmissions()
     })
+  }
+
+  processWait(sessionId: string): ClaudeProcessWait | undefined {
+    return this.#turnAdmissions.find(admission => (admission.request.agent.id as string) === sessionId)?.processWait
+  }
+
+  subscribeProcessWait(listener: (sessionId: string) => void): () => void {
+    this.#processWaitListeners.add(listener)
+    return () => { this.#processWaitListeners.delete(listener) }
+  }
+
+  #setProcessWait(admission: TurnAdmission, wait: ClaudeProcessWait | undefined): void {
+    if (admission.processWait?.busy === wait?.busy && admission.processWait?.limit === wait?.limit) return
+    if (wait === undefined) delete admission.processWait
+    else admission.processWait = wait
+    for (const listener of this.#processWaitListeners) listener(admission.request.agent.id as string)
   }
 
   async #drainTurnAdmissions(): Promise<void> {
@@ -2117,6 +2137,9 @@ export class ClaudeSupervisor {
           admission.waitedForCapacity = true
           if (attemptedRevision === this.#admissionRevision) {
             this.#blockedAdmissionRevision = attemptedRevision
+            // Only the head attempts admission. Everyone behind it waits too.
+            const wait = { busy: this.#entries.size, limit: this.#config.maxProcesses }
+            for (const queued of this.#turnAdmissions) this.#setProcessWait(queued, wait)
             return
           }
           continue
@@ -2137,6 +2160,7 @@ export class ClaudeSupervisor {
       const index = this.#turnAdmissions.indexOf(admission)
       if (index >= 0) this.#turnAdmissions.splice(index, 1)
     }
+    this.#setProcessWait(admission, undefined)
     admission.admitting = false
     if (admission.request.signal !== undefined && admission.abortListener !== undefined) {
       admission.request.signal.removeEventListener('abort', admission.abortListener)
@@ -2232,6 +2256,9 @@ export class ClaudeSupervisor {
     if (entry === undefined) {
       await this.#makeRoom(true)
       await throwIfUnavailable()
+    }
+    this.#setProcessWait(admission, undefined)
+    if (entry === undefined) {
       // The last Host left this session's Claude running in a keeper and this
       // turn came before the adoption pass: take it over here, so no second
       // CLI resumes the same Claude session. Its old turn's result is then a
@@ -2968,6 +2995,7 @@ export class ClaudeSupervisor {
     const cancelled = this.#turnAdmissions.filter(predicate)
     for (const admission of cancelled) {
       admission.cancellation.abort()
+      this.#setProcessWait(admission, undefined)
       if (!admission.delivered) {
         admission.delivered = true
         admission.reject(error)
