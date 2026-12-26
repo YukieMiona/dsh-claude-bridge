@@ -28,8 +28,6 @@ export default defineConfig([
       index: 'src/index.ts',
       'preset-route': 'src/preset-route.ts',
       bin: 'src/bin.ts',
-      // Runs on its own outside the Host: node lib/keeper.mjs <dir>.
-      keeper: 'src/keeper.ts',
     },
     outDir: 'lib',
     format: 'esm',
@@ -37,6 +35,27 @@ export default defineConfig([
     sourcemap: true,
     clean: true,
     deps: { neverBundle: [/^@deepseek-ai\//, /^@anthropic-ai\//] },
+  },
+  {
+    // Runs on its own outside the Host: node lib/keeper.mjs <dir>. Built apart
+    // from the plugin: a chunk shared with it took the entry check of the
+    // keeper along, and `node lib/keeper.mjs` then exited without a word.
+    entry: { keeper: 'src/keeper.ts' },
+    outDir: 'lib',
+    format: 'esm',
+    dts: true,
+    sourcemap: true,
+    clean: false,
+    plugins: [{
+      name: 'keeper-stands-alone',
+      generateBundle(_options, bundle) {
+        for (const chunk of Object.values(bundle)) {
+          if (chunk.type !== 'chunk' || !chunk.fileName.endsWith('.mjs')) continue
+          const near = chunk.imports.filter(name => !name.startsWith('node:'))
+          if (near.length > 0) this.error(`${chunk.fileName} imports ${near.join(', ')}: the keeper must run on its own`)
+        }
+      },
+    }],
   },
   {
     entry: { client: 'src/client/index.tsx' },
