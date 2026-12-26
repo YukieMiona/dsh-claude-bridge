@@ -20,7 +20,7 @@
  * Host, and must not resolve anything next to it.
  */
 import { spawn } from 'node:child_process'
-import { appendFileSync, existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createServer, type Socket } from 'node:net'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -63,7 +63,9 @@ export function processRuns(pid: number): boolean {
   }
   try {
     const stat = readFileSync(`/proc/${String(pid)}/stat`, 'utf8')
-    return !['Z', 'X'].includes(stat.charAt(stat.lastIndexOf(')') + 2))
+    if (!['Z', 'X'].includes(stat.charAt(stat.lastIndexOf(')') + 2))) return true
+    // Only its first thread ended when others are left.
+    return readdirSync(`/proc/${String(pid)}/task`).length > 1
   } catch {
     return true
   }
