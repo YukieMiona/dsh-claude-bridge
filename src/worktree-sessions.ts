@@ -83,15 +83,17 @@ function inWorktree(root: string, cwd: string): boolean {
 
 /** The client can see a filtered member list. Only the registry can decide
  *  whether the initiating workspace has any other sessions after cleanup. */
-export async function archiveCleanedWorkspace(root: string, sessionId: string, registry: WorktreeRegistry): Promise<void> {
+export async function archiveCleanedWorkspace(roots: readonly string[], sessionId: string, registry: WorktreeRegistry): Promise<void> {
+  const matches = (cwd: string): boolean => roots.some(root => inWorktree(root, cwd))
+  const isRoot = (cwd: string): boolean => roots.some(root => relative(root, cwd) === '')
   const workspace = registry.list().find(item => item.sessionIds.includes(sessionId))
   if (!workspace) return
   const { members, main } = workspaceSnapshot(registry, workspace)
   const source = members.get(sessionId)
-  if (!source || !inWorktree(root, source)) return
+  if (!source || !matches(source)) return
   const archived = new Set<string>()
   for (const [id, cwd] of members) {
-    if (!inWorktree(root, cwd)) continue
+    if (!matches(cwd)) continue
     try {
       await registry.archiveSession(id)
       archived.add(id)
@@ -99,12 +101,12 @@ export async function archiveCleanedWorkspace(root: string, sessionId: string, r
       // The Host refuses active sessions. Keep their workspace.
     }
   }
-  if (relative(root, main) !== '' || archived.size !== members.size) return
+  if (!isRoot(main) || archived.size !== members.size) return
   const current = registry.list().find(item => item.id === workspace.id)
   if (!current) return
   const latest = workspaceSnapshot(registry, current)
-  if (relative(root, latest.main) !== '') return
-  for (const [id, cwd] of latest.members) if (!archived.has(id) || !inWorktree(root, cwd)) return
+  if (!isRoot(latest.main)) return
+  for (const [id, cwd] of latest.members) if (!archived.has(id) || !matches(cwd)) return
   await registry.delete(current.id)
 }
 

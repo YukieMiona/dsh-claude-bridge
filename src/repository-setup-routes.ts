@@ -148,13 +148,14 @@ export function registerRepositorySetupRoute(
           const sessionId = optionalString(input, 'sessionId')
           // The link can disappear with the worktree. Capture the session directory first.
           const physical = await physicalWorktreePath(path)
-          const result = await service.cleanupMerged(physical, baseBranch, branch, pullRequestHead)
+          const { linkedPath, ...result } = await service.cleanupMerged(physical, baseBranch, branch, pullRequestHead)
           cleaned?.(path, branch)
           if (result.mode === 'worktree' && sessionId) {
             // The removal already succeeded. A registry failure must not invite a retry of the Git operation.
             try {
               const registry = ctx.get('workspaceRegistry') as WorktreeRegistry | undefined
-              if (registry) await archiveCleanedWorkspace(physical, sessionId, registry)
+              const roots = linkedPath === undefined ? [physical, path] : [physical, path, linkedPath]
+              if (registry) await archiveCleanedWorkspace(roots, sessionId, registry)
             } catch {
               ctx.logger.warn('dsh-claude: worktree removed, workspace cleanup incomplete')
             }

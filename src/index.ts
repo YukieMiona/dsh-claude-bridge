@@ -739,18 +739,24 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       if (persistence !== undefined) await archiveWorktreeSessions(worktreePath, persistence, sweepCtx.workspaceRegistry)
     }
     let warned = false
+    const warnOnce = (): void => {
+      if (!warned) sweepCtx.logger.warn('dsh-claude: worktree sweep skipped because the workspace directory list is incomplete or unreadable')
+      warned = true
+    }
     const readPaths = (): string[] | undefined => {
       try {
         return workspacePaths(sweepCtx.workspaceRegistry)
       } catch {
-        if (!warned) sweepCtx.logger.warn('dsh-claude: worktree sweep skipped because the workspace registry is incomplete')
-        warned = true
+        warnOnce()
         return undefined
       }
     }
     const sweep = (): void => {
       const paths = readPaths()
-      if (paths !== undefined) void repositorySetup.cleanupOrphans(paths, archiveSessions, readPaths).catch(() => undefined)
+      if (paths === undefined) return
+      void repositorySetup.cleanupOrphans(paths, archiveSessions, readPaths).then(result => {
+        if (result === 'unresolved') warnOnce()
+      }).catch(() => undefined)
     }
     sweepCtx.effect(() => {
       sweep()

@@ -196,7 +196,8 @@ export async function physicalWorktreePath(value: string): Promise<string> {
       return join(await realpath(parent), relative(parent, path))
     } catch (error) {
       const next = dirname(parent)
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || next === parent) {
+      const code = (error as NodeJS.ErrnoException).code
+      if ((code !== 'ENOENT' && code !== 'ENOTDIR') || next === parent) {
         throw new RepositorySetupError('repository-unavailable', 'The physical directory is unavailable.')
       }
       parent = next
@@ -337,7 +338,7 @@ export class RepositorySetupService {
    *  clone back to base itself, and only the local branch is left to delete.
    *  `pullRequestHead` is the last commit of the merged pull request. Nothing
    *  is removed while a commit is neither in it nor on a remote. */
-  async cleanupMerged(pathValue: string, baseBranch?: string, branch?: string, pullRequestHead?: string): Promise<RepositoryCleanupResult> {
+  async cleanupMerged(pathValue: string, baseBranch?: string, branch?: string, pullRequestHead?: string): Promise<RepositoryCleanupResult & { linkedPath?: string }> {
     const path = await physicalWorktreePath(pathValue)
     const base = baseBranch === undefined ? undefined : safeBranch(baseBranch)
     const named = branch === undefined ? undefined : safeBranch(branch)
@@ -349,7 +350,8 @@ export class RepositorySetupService {
     if (status.exitCode !== 0 || status.lossy) throw new RepositorySetupError('repository-unavailable', 'The repository state is unavailable.')
     if (status.stdout.trim().length > 0) throw new RepositorySetupError('dirty-workspace', 'Commit or stash workspace changes before cleaning up.')
     for (const lease of await this.#readLeases()) {
-      if (relative(await physicalWorktreePath(lease.path), path) !== '') continue
+      const physical = await physicalWorktreePath(lease.path).catch(() => undefined)
+      if (!physical || relative(physical, path) !== '') continue
       return this.#serialize(async () => {
         await this.#requireKept(git, path, [`refs/heads/${lease.branch}`, 'HEAD'], pullRequestHead)
         const removed = await this.#run(git, ['worktree', 'remove', '--', path], lease.root)
@@ -357,7 +359,7 @@ export class RepositorySetupService {
         await this.#run(git, ['branch', '-D', '--', lease.branch], lease.root).catch(() => undefined)
         const current = await this.#readLeases()
         await this.#writeLeases(current.filter(item => item.id !== lease.id))
-        return { mode: 'worktree' as const, root: lease.root, branch: lease.branch }
+        return { mode: 'worktree' as const, root: lease.root, branch: lease.branch, ...(lease.path === path ? {} : { linkedPath: lease.path }) }
       })
     }
     // A linked worktree without a lease -- Claude Code's own `.claude/worktrees`,
@@ -426,22 +428,20 @@ export class RepositorySetupService {
     activePaths: readonly string[],
     archiveSessions?: (worktreePath: string) => Promise<void>,
     readPaths?: () => readonly string[] | undefined,
-  ): Promise<void> {
+  ): Promise<'unresolved' | void> {
     return this.#serialize(async () => {
       const leases = await this.#readLeases()
-      // Resolve both sides before removing anything. An unreadable link on
-      // either side can hide a claim on a different spelling of the same tree.
+      // An unreadable claim can hide any tree. An unreadable lease protects
+      // its own directory without stopping cleanup of the other leases.
       const known = new Set(activePaths)
       let active: string[]
-      let trees: { item: WorktreeLease; path: string }[]
       try {
         if (!leases.length && !(await pathExists(this.#legacyWorktreeRoot))) return
         active = (await Promise.all([...known].map(physicalWorktreePath))).map(comparablePath)
-        trees = await Promise.all(leases.map(async item => ({ item, path: await physicalWorktreePath(item.path) })))
       } catch {
-        return
+        return 'unresolved' as const
       }
-      const leased = new Set(trees.map(tree => comparablePath(tree.path)))
+      const leased = new Set<string>()
       let incomplete = false
       const claimed = (key: string, recheck = false): boolean => {
         if (incomplete || active.some(path => path === key || path.startsWith(`${key}/`))) return true
@@ -457,10 +457,12 @@ export class RepositorySetupService {
       let changed = false
       const git = await this.#git()
       const now = Date.now()
-      for (const { item, path } of trees) {
+      for (const item of leases) {
+        const path = await physicalWorktreePath(item.path).catch(() => undefined)
+        const key = comparablePath(path ?? item.path)
+        leased.add(key)
         const age = now - Date.parse(item.createdAt)
-        const key = comparablePath(path)
-        if (claimed(key) || !(age >= this.#cleanupGraceMs)) {
+        if (!path || claimed(key) || !(age >= this.#cleanupGraceMs)) {
           retained.push(item)
           continue
         }
@@ -477,19 +479,25 @@ export class RepositorySetupService {
               continue
             }
           } else {
-            // The directory is already gone; let Git forget the stale
-            // worktree registration before the lease follows it.
-            await this.#run(git, ['worktree', 'prune'], item.root).catch(() => undefined)
+            // A link in the lease can disappear while Git still holds the
+            // physical checkout. Drop the lease only after Git releases the branch.
+            await this.#run(git, ['worktree', 'prune'], item.root)
+            const list = await this.#run(git, ['worktree', 'list', '--porcelain'], item.root)
+            if (list.exitCode !== 0 || list.lossy || parseWorktreeBranches(list.stdout).has(item.branch)) {
+              retained.push(item)
+              continue
+            }
           }
           // Only once the folder is gone: a sweep that keeps it runs again. Best
           // effort: a Host that cannot archive must not strand the lease.
           await archiveSessions?.(path).catch(() => undefined)
+          if (path !== item.path) await archiveSessions?.(item.path).catch(() => undefined)
           if (item.pluginGeneratedBranch) {
             await this.#run(git, ['branch', '-D', '--', item.branch], item.root).catch(() => undefined)
           }
           changed = true
         } catch {
-          if (await pathExists(item.root)) retained.push(item)
+          if (await pathExists(item.root).catch(() => true)) retained.push(item)
           else changed = true // the repository itself is gone; the lease is dead weight
         }
       }
@@ -520,7 +528,7 @@ export class RepositorySetupService {
     for (const entry of entries) {
       const path = join(root, entry)
       const key = comparablePath(path)
-      if (leased.has(key) || claimed(key)) continue
+      if (leased.has(key) || leased.has(comparablePath(join(this.#legacyWorktreeRoot, entry))) || claimed(key)) continue
       try {
         // Follow links in the configured root, never entries pointing outside it.
         const info = await lstat(path)
