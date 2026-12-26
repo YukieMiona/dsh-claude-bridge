@@ -486,6 +486,9 @@ interface ActiveTurn {
   thinking: string
   /** Newest single-call prompt accounting; what DSH's context meter divides. */
   requestUsage: ClaudeUsage | undefined
+  /** The sample that a compaction inside the turn made out of date. It still
+   *  stands for the turn's end, but no later step or row repeats it. */
+  compactedUsage?: ClaudeUsage
   /** When this turn was admitted, and when it first put a token on screen.
    *  The transcript has no other clock: activities carry no timestamps. */
   startedAt: number
@@ -991,6 +994,11 @@ type LoopState = LoopSchedule & {
    *  window starts again. A newer turn of the loop clears it: from then on
    *  the loop goes by that turn, and the answer is out of date. */
   refused?: ActiveTurn
+}
+
+/** The prompt size of the newest request, unless a compaction came after it. */
+function currentPromptUsage(active: ActiveTurn): ClaudeUsage | undefined {
+  return active.requestUsage === undefined || active.requestUsage === active.compactedUsage ? undefined : promptUsage(active.requestUsage)
 }
 
 export class ClaudeSupervisor {
@@ -2495,7 +2503,10 @@ export class ClaudeSupervisor {
           waits: () => active.steps?.between !== true,
           open: () => active.steps?.between !== true || stepIsOpen(request.agent.session.snapshotEvents(), active.cursor),
         },
-        () => active.requestUsage === undefined ? undefined : tokenUsage(promptUsage(active.requestUsage)),
+        () => {
+          const usage = currentPromptUsage(active)
+          return usage === undefined ? undefined : tokenUsage(usage)
+        },
       )
     }
     if (active.native && request.proxiedTools !== undefined && request.proxiedTools.size > 0) {
@@ -2507,7 +2518,8 @@ export class ClaudeSupervisor {
         // The step carries the size of the request that made it, so the DSH
         // meter follows a long turn, also after a compaction inside it. The
         // output of the turn goes out once, with its last step.
-        if (active.requestUsage !== undefined) active.output.push({ type: 'usage', usage: promptUsage(active.requestUsage) })
+        const usage = currentPromptUsage(active)
+        if (usage !== undefined) active.output.push({ type: 'usage', usage })
         active.output.push({ type: 'tool-calls', calls })
       })
       this.#nativeTurns.set(sessionId, {
@@ -3834,6 +3846,7 @@ export class ClaudeSupervisor {
         // Close the open prose span first: compaction sits *between* what was
         // said before and after it, never inside one text segment.
         this.#closeTranscriptTextSegment(active)
+        if (active.requestUsage !== undefined) active.compactedUsage = active.requestUsage
         await this.#appendActivity(active, {
           kind: 'compaction',
           phase: 'completed',

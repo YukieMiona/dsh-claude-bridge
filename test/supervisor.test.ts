@@ -5644,6 +5644,47 @@ describe('Claude native steps', () => {
     await runtime.dispose()
   })
 
+  it('puts the size of its own request on each Host row, and no size from before a compaction', async () => {
+    const transport = factory()
+    const owner = fakeAgent()
+    const runtime = supervisor(transport.create, 4, 60_000, undefined, 'native')
+    Object.assign(configs.get(runtime)!, { nativeToolRows: () => ({ ok: true, reason: '' }) })
+    const output = await runtime.runTurn({ agent: owner.agent, prompt: 'work for long' })
+    const query = transport.queries[0]!
+    const usage = (cached: number) => ({ input_tokens: 2, output_tokens: 1, cache_read_input_tokens: cached })
+    const start = (cached?: number) => ({
+      type: 'stream_event', parent_tool_use_id: null,
+      event: { type: 'message_start', message: cached === undefined ? {} : { usage: usage(cached) } },
+    }) as unknown as SDKMessage
+    const end = (cached: number) => ({
+      type: 'stream_event', parent_tool_use_id: null, event: { type: 'message_delta', usage: usage(cached) },
+    }) as unknown as SDKMessage
+    // The order of the CLI: start, call, end, result.
+    const call = (id: string, cached: number, startsWith: number | undefined = cached) => {
+      query.push(start(startsWith))
+      query.push(assistantCall(`msg-${id}`, id, 'Bash', { command: 'make' }))
+      query.push(end(cached))
+      query.push(toolResultFor(id, 'done'))
+    }
+    query.push(init())
+    call('tool-1', 600_000)
+    call('tool-2', 650_000)
+    query.push({ type: 'system', subtype: 'compact_boundary', compact_metadata: { trigger: 'auto', pre_tokens: 650_000 } } as unknown as SDKMessage)
+    // A gateway that names no size at the start: the row carries none.
+    query.push(start())
+    query.push(assistantCall('msg-tool-3', 'tool-3', 'Bash', { command: 'make' }))
+    query.push(end(58_000))
+    query.push(toolResultFor('tool-3', 'done'))
+    call('tool-4', 60_000)
+    query.push(result('done'))
+    for await (const _event of output) { /* drain */ }
+    const sizes = owner.events
+      .filter(event => event.type === 'assistant/message' && (event.data as { message?: { content?: { type: string }[] } }).message?.content?.some(block => block.type === 'tool-call'))
+      .map(event => (event.data as { usage?: { cacheReadTokens?: number } }).usage?.cacheReadTokens)
+    expect(sizes).toEqual([600_000, 650_000, undefined, 60_000])
+    await runtime.dispose()
+  })
+
   it('files a background subagent\'s later calls under the step of its Agent card', async () => {
     const transport = factory()
     const owner = fakeAgent()

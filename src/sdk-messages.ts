@@ -539,7 +539,13 @@ export function normalizeSdkMessage(message: SDKMessage): NormalizedSdkMessage[]
       }
     }
     const scope = parentToolUseId === undefined ? {} : { parentToolUseId }
-    if (event?.type === 'message_start') return [{ kind: 'request-timing', phase: 'start', ...scope }]
+    if (event?.type === 'message_start') {
+      // The request's prompt size, before the tool calls of its answer: the
+      // calls arrive ahead of `message_delta`, which repeats the size.
+      const usage = usageOf(record(record(event.message)?.usage))
+      const timing: NormalizedSdkMessage = { kind: 'request-timing', phase: 'start', ...scope }
+      return hasUsageCounts(usage) ? [{ kind: 'request-usage', usage, ...scope }, timing] : [timing]
+    }
     if (event?.type === 'content_block_start') {
       const blockType = string(record(event.content_block)?.type)
       return [{ kind: 'request-timing', phase: 'token', ...(blockType === undefined ? {} : { blockType }), ...scope }]
