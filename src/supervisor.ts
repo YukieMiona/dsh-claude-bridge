@@ -1050,6 +1050,8 @@ export class ClaudeSupervisor {
   readonly #commandCatalogs = new Map<string, readonly SlashCommand[]>()
   readonly #catalogRequests = new Map<string, Promise<readonly SlashCommand[]>>()
   #disposed = false
+  /** By session: the snapshot of a turn that DSH opened and that is not at Claude yet. */
+  readonly #earlySnapshots = new Map<string, { readonly turn: number; readonly tree: Promise<string | undefined> }>()
   #admissionGate: Promise<void> = Promise.resolve()
   /** FIFO user turns live outside the gate while capacity-blocked, so
    *  best-effort metadata can still enter the serialized path and fail. */
@@ -1260,6 +1262,12 @@ export class ClaudeSupervisor {
    *  message removed for a turn that cannot take it would have to be put back,
    *  and a restored message has already lost the insertion that would wake an
    *  idle driver. */
+  /** DSH opened `turn`. The snapshot of its files is taken now, while DSH
+   *  still composes the request, so that the prompt does not wait for it. */
+  dshTurnStarted(agent: Agent, turn: number): void {
+    this.#earlySnapshots.set(agent.id as string, { turn, tree: captureWorktreeTree(this.#runtime, agentCwd(agent)) })
+  }
+
   /** DSH closed `turn` of the session. A Claude turn that still writes into
    *  it (DSH ended it on an error while Claude worked on) stops writing rows
    *  there; Claude itself goes on. */
@@ -2935,6 +2943,7 @@ export class ClaudeSupervisor {
     this.#admittedTurns.delete(sessionId)
     this.#nativeTurns.delete(sessionId)
     this.#keptMidTurn.delete(sessionId)
+    this.#earlySnapshots.delete(sessionId)
     this.#legacyKept.delete(sessionId)
     const entry = this.#entries.get(sessionId)
     if (entry !== undefined) this.#entries.delete(sessionId)
@@ -4496,8 +4505,10 @@ export class ClaudeSupervisor {
    *  against a throwaway index per turn, and best effort throughout -- a
    *  session with no repository simply never offers a file rewind. */
   async #captureWorktree(entry: SupervisorEntry, turn: number): Promise<void> {
+    const early = this.#earlySnapshots.get(entry.sessionId)
+    this.#earlySnapshots.delete(entry.sessionId)
     try {
-      const tree = await captureWorktreeTree(this.#runtime, entry.cwd)
+      const tree = await (early?.turn === turn ? early.tree : captureWorktreeTree(this.#runtime, entry.cwd))
       if (tree === undefined) return
       await this.#sidecar.recordRewindSnapshot(entry.sessionId, turn, tree)
     } catch {

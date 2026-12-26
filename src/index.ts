@@ -499,6 +499,12 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     ctx.provide(CLAUDE_STEERING_SERVICE, {
       deliver: (sessionId, prompt): ClaudeSteeringOutcome => supervisor.deliverSteering(sessionId, prompt),
     } satisfies ClaudeSteeringService)
+    ctx.effect(() => ctx.on('session/event', (session, event) => {
+      if (event.type !== 'turn/start') return
+      const agent = ctx.agents.get(session.id)
+      if (agent === undefined || ctx.agentPresets.composedPreset(agent.ctx) !== CLAUDE_CODE_PRESET_ID) return
+      supervisor.dshTurnStarted(agent, event.data.turn)
+    }), 'dsh-claude: snapshot the files when a turn starts')
     // A row written into a turn DSH already closed corrupts the whole log
     // (2026-12-10). The supervisor stops a running Claude turn's rows when
     // DSH ends the turn they write to.
