@@ -154,6 +154,7 @@ function validateRepository(value: unknown): value is RepositoryStatus {
     || !optionalBoundedString(pullRequest.mergeState)
     || !optionalBoundedString(pullRequest.author)
     || !optionalBoundedString(pullRequest.baseBranch)
+    || !optionalBoundedString(pullRequest.headCommit)
     || (pullRequest.createdAt !== undefined && (typeof pullRequest.createdAt !== 'string' || !Number.isFinite(Date.parse(pullRequest.createdAt))))
     || (pullRequest.mergedAt !== undefined && (typeof pullRequest.mergedAt !== 'string' || !Number.isFinite(Date.parse(pullRequest.mergedAt))))) return false
   try {

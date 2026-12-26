@@ -3,8 +3,9 @@ import { IconChevronDownOutlineRegular, Menu, Modal, Tooltip, type MenuEntry } f
 import type { SnapshotSelectorHook } from '@deepseek-ai/dsh-client-ui-slots'
 import type { RepositoryMergeMethod } from '../repository-actions.ts'
 import type { RepositoryPullRequestStatus, RepositoryStatus } from '../repository-status.ts'
-import { executeRepositoryAction, loadRepositoryActionPreview } from './repository-action-api.ts'
+import { RepositoryActionClientError, executeRepositoryAction, loadRepositoryActionPreview } from './repository-action-api.ts'
 import { useActionToast } from './action-toast.tsx'
+import { PluginRequestError } from './plugin-transport.ts'
 import { cleanupMergedRepository } from './repository-setup-api.ts'
 import { relativeAge } from './relative-age.ts'
 import { branchLabel, repositoryLabel } from './branch-label.ts'
@@ -36,6 +37,18 @@ export interface ClaudeRepositoryStatusProps extends ClaudeRepositoryStatusInjec
   useClaudeProjection: SnapshotSelectorHook<ClaudeClientProjection>
   useSessions: SnapshotSelectorHook<{ readonly byId: Readonly<Record<string, { readonly blank: boolean; readonly running?: boolean } | undefined>> }>
   sessionId: string
+}
+
+/** Refusals that would otherwise have lost commits, in the language of the page.
+ *  Any other failure shows what the Host said. */
+const REFUSALS: ReadonlyMap<string | undefined, ClaudeCodeSettingsKey> = new Map([
+  ['remote-ahead', 'repositoryRemoteAhead'],
+  ['unpushed-commits', 'cleanupUnpushed'],
+] as const)
+
+function failureText(reason: unknown, t: ClaudeRepositoryStatusInjected['t']): string {
+  const refusal = reason instanceof RepositoryActionClientError || reason instanceof PluginRequestError ? REFUSALS.get(reason.code) : undefined
+  return refusal !== undefined ? t(refusal) : reason instanceof Error ? reason.message : t('diffActionFailed')
 }
 
 export function repositorySummary(repository: RepositoryStatus, t: ClaudeRepositoryStatusInjected['t']): readonly string[] {
@@ -388,7 +401,7 @@ export function ConflictControl({ sessionId, repository, root, t, report, submit
         : t(result.pushed ? 'conflictPushed' : 'conflictContinued', { operation: operationName }))
       setDialog(undefined)
     }, (reason: unknown) => {
-      setDialog({ ...pending, submitting: false, error: reason instanceof Error ? reason.message : t('diffActionFailed') })
+      setDialog({ ...pending, submitting: false, error: failureText(reason, t) })
     })
   }
   const openDialog = (): void => {
@@ -523,7 +536,7 @@ export function UpdateBranchControl({ sessionId, repository, root, t, report, su
       report(t('diffUpdateBranchCompleted', { commit: result.commit.slice(0, 8) }))
       setDialog(undefined)
     }, (reason: unknown) => {
-      setDialog({ ...pending, submitting: false, error: reason instanceof Error ? reason.message : t('diffActionFailed') })
+      setDialog({ ...pending, submitting: false, error: failureText(reason, t) })
     })
   }
   const settled = dialog?.conflicts !== undefined
@@ -592,12 +605,12 @@ export function CleanupControl({ repository, t, report, deleteWorkspace }: {
     // A pull request read by number: its clone is back on base already, so
     // the branch to delete has to be named rather than read off HEAD.
     const named = repository.pullRequestOnly === true || unmerged ? repository.branch : undefined
-    void cleanupMergedRepository(root, base, named, unmerged).then(async result => {
+    void cleanupMergedRepository(root, base, named, pullRequest?.headCommit).then(async result => {
       report(t('cleanupCompleted', { branch: result.branch }))
       setDialog(undefined)
       if (result.mode === 'worktree' && deleteWorkspace !== undefined) await deleteWorkspace()
     }, (reason: unknown) => {
-      setDialog({ submitting: false, error: reason instanceof Error ? reason.message : t('diffActionFailed') })
+      setDialog({ submitting: false, error: failureText(reason, t) })
     })
   }
   return (

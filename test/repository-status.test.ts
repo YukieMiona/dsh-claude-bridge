@@ -123,9 +123,11 @@ describe('repository status parsing', () => {
       state: 'CLOSED',
       mergedAt: '2026-08-22T08:00:00Z',
       baseRefName: 'master',
+      headRefOid: 'a'.repeat(40),
     })).toMatchObject({
       number: 13,
       state: 'merged',
+      headCommit: 'a'.repeat(40),
       mergedAt: '2026-08-22T08:00:00.000Z',
       baseBranch: 'master',
     })
@@ -502,7 +504,7 @@ describe('pull request lookup by number', () => {
     expect(status.root).toBeUndefined()
     await service.inspectPullRequest('/session', 'org/repo-b', 2086)
     expect(fake.spawn).toHaveBeenCalledTimes(2)
-    expect(fake.spawn.mock.calls[0]?.[0]).toMatchObject({ cwd: '/session', argv: ['/bin/gh', 'pr', 'view', '2086', '--repo', 'org/repo-b', '--json', expect.stringContaining('changedFiles')] })
+    expect(fake.spawn.mock.calls[0]?.[0]).toMatchObject({ cwd: '/session', argv: ['/bin/gh', 'pr', 'view', '2086', '--repo', 'org/repo-b', '--json', expect.stringMatching(/headRefOid.*changedFiles/u)] })
     expect(fake.spawn.mock.calls[1]?.[0]).toMatchObject({ cwd: '/session', argv: ['/bin/gh', 'pr', 'diff', '2086', '--repo', 'org/repo-b'] })
     // A merge through a clone invalidates that clone, and the pull request read
     // by number has to be asked again rather than wait out its minute.

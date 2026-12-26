@@ -51,7 +51,7 @@ export function parseWorktreeList(output: string): readonly string[] {
 }
 const MAX_TEXT_CHARS = 1_024
 const MAX_CONFLICT_PATHS = 100
-const PULL_REQUEST_FIELDS = 'number,title,url,state,isDraft,reviewDecision,mergeStateStatus,mergedAt,statusCheckRollup,author,createdAt,baseRefName,headRefName,additions,deletions,changedFiles'
+const PULL_REQUEST_FIELDS = 'number,title,url,state,isDraft,reviewDecision,mergeStateStatus,mergedAt,statusCheckRollup,author,createdAt,baseRefName,headRefName,headRefOid,additions,deletions,changedFiles'
 
 /** A git operation left half-finished in the working tree, waiting for the
  *  user to resolve conflicts and continue -- or to abort. */
@@ -73,6 +73,8 @@ export interface RepositoryPullRequestStatus {
   readonly mergedAt?: string
   readonly baseBranch?: string
   readonly headBranch?: string
+  /** The last commit of the pull request. */
+  readonly headCommit?: string
 }
 
 export interface RepositoryDiffStatus {
@@ -368,6 +370,7 @@ export function parsePullRequest(value: unknown): RepositoryPullRequestStatus | 
       ? { mergeState: bounded(input.mergeStateStatus) }
       : {}),
     ...(typeof input.headRefName === 'string' && input.headRefName.length > 0 ? { headBranch: bounded(input.headRefName) } : {}),
+    ...(typeof input.headRefOid === 'string' && input.headRefOid.length > 0 ? { headCommit: bounded(input.headRefOid) } : {}),
     ...(typeof record(input.author)?.login === 'string'
       ? { author: bounded(String(record(input.author)?.login)) }
       : {}),
@@ -394,7 +397,7 @@ function pullRequestsQuery(count: number): string {
   }
 }
 fragment found on PullRequestConnection{nodes{
-  number title url state isDraft reviewDecision mergeStateStatus mergedAt createdAt baseRefName headRefName isCrossRepository
+  number title url state isDraft reviewDecision mergeStateStatus mergedAt createdAt baseRefName headRefName headRefOid isCrossRepository
   author{__typename login}
   statusCheckRollup{state contexts(first:100){pageInfo{hasNextPage} nodes{
     ...on StatusContext{state}

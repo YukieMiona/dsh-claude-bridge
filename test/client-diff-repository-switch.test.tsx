@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import type { ReactElement } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { act, Simulate } from 'react-dom/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -6,7 +7,8 @@ import { ClaudeDiffPanel } from '../src/client/ClaudeDiffPanel.tsx'
 import { clearRepositoryDockOpen } from '../src/client/repository-dock-open.ts'
 import { applyLinkedRepositoriesMode } from '../src/client/linked-repositories-mode.ts'
 import { EMPTY_CLAUDE_PROJECTION, type ClaudeClientProjection } from '../src/client/projection.ts'
-import { en, type ClaudeCodeSettingsKey } from '../src/client/locales.ts'
+import { en, zh, type ClaudeCodeSettingsKey } from '../src/client/locales.ts'
+import { PluginRequestError } from '../src/client/plugin-transport.ts'
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
@@ -201,7 +203,7 @@ describe('Claude repository bar with linked checkouts', () => {
 
   it('acts on a pull request without a checkout of its own only through a local clone of that repository', async () => {
     const { LinkedRepositoryBar } = await import('../src/client/ClaudeRepositoryStatus.tsx')
-    const pullRequest = { number: 7, title: 'T', url: 'https://github.com/org/b/pull/7', state: 'merged' as const, draft: false, review: 'none' as const, checks: 'none' as const, baseBranch: 'main' }
+    const pullRequest = { number: 7, title: 'T', url: 'https://github.com/org/b/pull/7', state: 'merged' as const, draft: false, review: 'none' as const, checks: 'none' as const, baseBranch: 'main', headCommit: 'a'.repeat(40) }
     const render = (repository: ClaudeClientProjection['repository']): string[] => {
       const container = document.createElement('div')
       document.body.append(container)
@@ -232,7 +234,7 @@ describe('Claude repository bar with linked checkouts', () => {
     act(() => { button.click() })
     const confirm = [...document.querySelectorAll('button')].find(item => item.textContent === en.diffConfirm)
     await act(async () => { confirm?.click() })
-    expect(cleanup).toHaveBeenCalledWith('/clone-b', 'main', 'fix', false)
+    expect(cleanup).toHaveBeenCalledWith('/clone-b', 'main', 'fix', 'a'.repeat(40))
     vi.restoreAllMocks()
     act(() => { root.unmount() })
     container.remove()
@@ -291,7 +293,7 @@ describe('Claude repository bar with linked checkouts', () => {
     expect(document.body.textContent).toContain(en.cleanupDescriptionUnmerged)
     const confirm = [...document.querySelectorAll('button')].find(item => item.textContent === en.diffConfirm)
     await act(async () => { confirm?.click() })
-    expect(cleanup).toHaveBeenCalledWith('/wt', undefined, 'PSOS-5569', true)
+    expect(cleanup).toHaveBeenCalledWith('/wt', undefined, 'PSOS-5569', undefined)
     clean.unmount()
     const dirty = render({ ...worktree, dirty: true })
     expect(has(dirty.container)).toBe(false)
@@ -319,6 +321,44 @@ describe('Claude repository bar with linked checkouts', () => {
     mounted = { root, container }
     act(() => { root.render(<LinkedRepositoryBar sessionId="session-1" repository={merged} running={false} t={t} openDiff={vi.fn()} report={vi.fn()} />) })
     expect([...container.querySelectorAll('button')].some(item => item.textContent === en.cleanupButton)).toBe(true)
+  })
+})
+
+describe('a refusal that keeps commits', () => {
+  afterEach(() => { vi.restoreAllMocks() })
+
+  /** Presses `trigger`, confirms its dialog and returns the error shown there. */
+  async function refusal(control: ReactElement, trigger: string, confirm: string): Promise<string | null | undefined> {
+    const container = document.createElement('div')
+    document.body.append(container)
+    const root = createRoot(container)
+    mounted = { root, container }
+    act(() => { root.render(control) })
+    const press = async (label: string): Promise<void> => {
+      await act(async () => { [...document.querySelectorAll('button')].find(item => (item.getAttribute('aria-label') ?? item.textContent) === label)?.click() })
+    }
+    await press(trigger)
+    await press(confirm)
+    return document.querySelector('[role="alert"]')?.textContent
+  }
+
+  it.each([['English', en], ['Chinese', zh]] as const)('is told in %s', async (_language, words) => {
+    const { CleanupControl, UpdateBranchControl } = await import('../src/client/ClaudeRepositoryStatus.tsx')
+    const setup = await import('../src/client/repository-setup-api.ts')
+    const actions = await import('../src/client/repository-action-api.ts')
+    const say = (key: ClaudeCodeSettingsKey): string => words[key]
+    const pullRequest = { number: 7, title: 'T', url: 'https://github.com/org/b/pull/7', state: 'merged' as const, draft: false, review: 'none' as const, checks: 'none' as const, baseBranch: 'main' }
+
+    vi.spyOn(setup, 'cleanupMergedRepository').mockRejectedValue(new PluginRequestError('http', 'from the Host', 409, 'unpushed-commits'))
+    await expect(refusal(<CleanupControl repository={{ ...other, pullRequest }} t={say} report={vi.fn()} />, words.cleanupButton, words.diffConfirm))
+      .resolves.toBe(words.cleanupUnpushed)
+    act(() => { mounted?.root.unmount() })
+
+    vi.spyOn(actions, 'loadRepositoryActionPreview').mockResolvedValue({ fingerprint: 'f' } as never)
+    vi.spyOn(actions, 'executeRepositoryAction').mockRejectedValue(new actions.RepositoryActionClientError('from the Host', 'remote-ahead'))
+    const open = { ...other, dirty: false, baseBehind: 1, pullRequest: { ...pullRequest, state: 'open' as const } }
+    await expect(refusal(<UpdateBranchControl sessionId="session-1" repository={open} t={say} report={vi.fn()} />, words.repositoryUpdateBranch, words.diffConfirm))
+      .resolves.toBe(words.repositoryRemoteAhead)
   })
 })
 
