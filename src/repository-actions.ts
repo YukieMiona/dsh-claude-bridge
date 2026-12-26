@@ -519,6 +519,11 @@ export class RepositoryActionService {
         // branch that no longer fits the commits on the remote.
         await this.#push(git, before.root, before.branch, undefined, [...lease, '--dry-run', '--no-verify'])
       }
+      // Git works on whatever is checked out now. The fetch took a while, and
+      // the way back below leads to `before.head`.
+      if (!await this.#standsAt(git, before.root, before.branch, before.head)) {
+        throw new RepositoryActionError('repository-changed', 'The branch changed while Git fetched the base branch. Try again.')
+      }
       const merged = await this.#run(git, method === 'rebase' ? ['rebase', '--', `origin/${base}`] : ['merge', '--no-edit', '--', `origin/${base}`], before.root, REMOTE_TIMEOUT_MS)
       if (merged.exitCode !== 0 || merged.lossy) {
         const conflicts = conflictPaths(await this.#run(git, UNMERGED, before.root, GIT_TIMEOUT_MS))
@@ -540,9 +545,7 @@ export class RepositoryActionService {
         // after someone committed or switched branches while the push ran: the
         // reset would drop that commit, or move the other branch.
         if (method === 'rebase' && !await this.#remoteHas(git, before.root, before.branch, mergedHead)) {
-          const on = await this.#run(git, ['symbolic-ref', '--quiet', 'HEAD'], before.root, GIT_TIMEOUT_MS)
-          const at = await this.#run(git, ['rev-parse', 'HEAD'], before.root, GIT_TIMEOUT_MS)
-          if (on.stdout.trim() === `refs/heads/${before.branch}` && at.stdout.trim() === mergedHead) {
+          if (await this.#standsAt(git, before.root, before.branch, mergedHead)) {
             await this.#run(git, ['reset', '--keep', before.head], before.root, GIT_TIMEOUT_MS)
           }
           this.#invalidate(before.root)
@@ -595,6 +598,12 @@ export class RepositoryActionService {
     const url = created.exitCode === 0 && !created.lossy ? validPrUrl(created.stdout) : undefined
     if (url === undefined) throw new RepositoryActionError('pr-failed', 'The pull request could not be created.', oid)
     return { commit: oid, pushed: true, pullRequestUrl: url }
+  }
+
+  /** Whether `branch` is checked out and ends at `head`. */
+  async #standsAt(git: string, root: string, branch: string, head: string): Promise<boolean> {
+    const now = await this.#run(git, ['rev-parse', 'HEAD', '--symbolic-full-name', 'HEAD'], root, GIT_TIMEOUT_MS)
+    return now.exitCode === 0 && now.stdout.trim() === `${head}\nrefs/heads/${branch}`
   }
 
   /** Finishes or discards the merge, rebase, cherry-pick or revert git is

@@ -208,6 +208,23 @@ describe('update branch by rebase', { timeout: 30_000 }, () => {
     expect(subjects(mine, 'next')).toEqual(['my work', 'main moves', 'base'])
   })
 
+  it.each([
+    ['a commit', 'git commit -q --allow-empty -m "made meanwhile"', 'feature', ['made meanwhile', 'my work', 'base']],
+    ['a switch to another branch', 'git switch -q -c next', 'next', ['my work', 'base']],
+  ])('rebases nothing after %s during the fetch', async (_name, command, branch, expected) => {
+    await feature()
+    await mainMoves('main.txt', 'main moves')
+    const hook = join(origin, 'hooks', 'pre-receive')
+    await writeFile(hook, '#!/bin/sh\nexit 1\n')
+    await chmod(hook, 0o755)
+    const upload = join(home, 'upload-pack')
+    await writeFile(upload, `#!/bin/sh\nif mkdir "${home}/once" 2>/dev/null; then (cd "${mine}" && ${command}); fi\nexec git-upload-pack "$@"\n`)
+    await chmod(upload, 0o755)
+    git(mine, 'config', 'remote.origin.uploadpack', upload)
+    await expect(act(mine, { action: 'update-branch', baseBranch: 'main' })).rejects.toMatchObject({ code: 'repository-changed' })
+    expect(subjects(mine, branch)).toEqual(expected)
+  })
+
   it('still works on a branch so old that Git has dropped its reflog', async () => {
     await feature()
     git(mine, 'reflog', 'expire', '--expire=now', '--all')
@@ -489,6 +506,18 @@ describe('clean up', { timeout: 30_000 }, () => {
     expect(tip(mine, 'feature')).toBe(unpushed)
     expect(unpushed).not.toBe(pushed)
     expect(existsSync(path)).toBe(true)
+  })
+
+  it('does not take the word of a ref that the fetch of origin leaves out', async () => {
+    const pushed = await feature()
+    git(mine, 'switch', '-q', 'main')
+    git(mine, 'remote', 'add', 'gone', join(home, 'gone.git'))
+    git(mine, 'remote', 'set-branches', 'origin', 'main')
+    git(origin, 'branch', '-D', 'feature')
+    const path = join(home, 'wt')
+    git(mine, 'worktree', 'add', '-q', path, 'feature')
+    expect((await cleanUp({ path })).status).not.toBe(200)
+    expect(tip(mine, 'feature')).toBe(pushed)
   })
 
   it('refuses a name in place of the commit of the pull request', async () => {

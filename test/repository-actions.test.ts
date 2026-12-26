@@ -482,8 +482,10 @@ describe('repository branch update', () => {
   const head = 'a'.repeat(40)
   const merged = 'c'.repeat(40)
 
+  /** The branch is still as the preview read it. */
+  const unchanged: Result = { stdout: `${head}\nrefs/heads/feature/actions\n` }
   /** What comes before a rebase: the commit on the remote is in the branch, and a push of it would pass. */
-  const mayRebase: readonly Result[] = [published, { stdout: `${head}\n` }, { stdout: '' }, published, { stdout: '' }]
+  const mayRebase: readonly Result[] = [published, { stdout: `${head}\n` }, { stdout: '' }, published, { stdout: '' }, unchanged]
   const updateResults = (before: readonly Result[]) => [
     ...previewResults(''),
     ...previewResults(''),
@@ -509,7 +511,7 @@ describe('repository branch update', () => {
   })
 
   it('merges the base branch and pushes the merge commit when asked to merge', async () => {
-    const fake = runtime(updateResults([]))
+    const fake = runtime(updateResults([unchanged]))
     const service = new RepositoryActionService(fake, async () => 'claude')
     const preview = await service.preview('C:/repo')
     await expect(service.execute('C:/repo', {
