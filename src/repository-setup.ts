@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
-import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
-import { basename, isAbsolute, join, relative, resolve } from 'node:path'
+import { lstat, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import type { SubprocessHandle, SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import { uniqueBranchName } from './branch-name.ts'
@@ -186,8 +186,32 @@ export function comparablePath(value: string): string {
   return resolve(value).replaceAll('\\', '/').toLocaleLowerCase('en-US')
 }
 
-function pathExists(value: string): Promise<boolean> {
-  return stat(value).then(() => true, () => false)
+/** Workspace directories are physical paths. A lease can name a link above a
+ *  checkout, even after the checkout or one of its parents has disappeared. */
+export async function physicalWorktreePath(value: string): Promise<string> {
+  const path = safePath(value)
+  let parent = path
+  for (;;) {
+    try {
+      return join(await realpath(parent), relative(parent, path))
+    } catch (error) {
+      const next = dirname(parent)
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || next === parent) {
+        throw new RepositorySetupError('repository-unavailable', 'The physical directory is unavailable.')
+      }
+      parent = next
+    }
+  }
+}
+
+async function pathExists(value: string): Promise<boolean> {
+  try {
+    await stat(value)
+    return true
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
+    throw error
+  }
 }
 
 function lease(value: unknown): WorktreeLease | undefined {
@@ -314,7 +338,7 @@ export class RepositorySetupService {
    *  `pullRequestHead` is the last commit of the merged pull request. Nothing
    *  is removed while a commit is neither in it nor on a remote. */
   async cleanupMerged(pathValue: string, baseBranch?: string, branch?: string, pullRequestHead?: string): Promise<RepositoryCleanupResult> {
-    const path = safePath(pathValue)
+    const path = await physicalWorktreePath(pathValue)
     const base = baseBranch === undefined ? undefined : safeBranch(baseBranch)
     const named = branch === undefined ? undefined : safeBranch(branch)
     if (pullRequestHead !== undefined && !OBJECT_ID.test(pullRequestHead)) {
@@ -324,11 +348,11 @@ export class RepositorySetupService {
     const status = await this.#run(git, ['status', '--porcelain=v1', '--untracked-files=normal'], path)
     if (status.exitCode !== 0 || status.lossy) throw new RepositorySetupError('repository-unavailable', 'The repository state is unavailable.')
     if (status.stdout.trim().length > 0) throw new RepositorySetupError('dirty-workspace', 'Commit or stash workspace changes before cleaning up.')
-    const lease = (await this.#readLeases()).find(item => relative(item.path, path) === '')
-    if (lease !== undefined) {
+    for (const lease of await this.#readLeases()) {
+      if (relative(await physicalWorktreePath(lease.path), path) !== '') continue
       return this.#serialize(async () => {
         await this.#requireKept(git, path, [`refs/heads/${lease.branch}`, 'HEAD'], pullRequestHead)
-        const removed = await this.#run(git, ['worktree', 'remove', '--', lease.path], lease.root)
+        const removed = await this.#run(git, ['worktree', 'remove', '--', path], lease.root)
         if (removed.exitCode !== 0) throw new RepositorySetupError('worktree-remove-failed', 'Git could not remove the worktree.')
         await this.#run(git, ['branch', '-D', '--', lease.branch], lease.root).catch(() => undefined)
         const current = await this.#readLeases()
@@ -403,38 +427,51 @@ export class RepositorySetupService {
     archiveSessions?: (worktreePath: string) => Promise<void>,
     readPaths?: () => readonly string[] | undefined,
   ): Promise<void> {
-    const active = activePaths.map(comparablePath)
-    let incomplete = false
-    // A member can join while this pass waits behind a setup or a previous removal.
-    const claimed = (key: string, recheck = false): boolean => {
-      const inside = (path: string): boolean => path === key || path.startsWith(`${key}/`)
-      if (incomplete || active.some(inside)) return true
-      if (!recheck || !readPaths) return false
-      const current = readPaths()
-      if (current === undefined) incomplete = true
-      return current?.some(path => inside(comparablePath(path))) ?? true
-    }
     return this.#serialize(async () => {
       const leases = await this.#readLeases()
+      // Resolve both sides before removing anything. An unreadable link on
+      // either side can hide a claim on a different spelling of the same tree.
+      const known = new Set(activePaths)
+      let active: string[]
+      let trees: { item: WorktreeLease; path: string }[]
+      try {
+        if (!leases.length && !(await pathExists(this.#legacyWorktreeRoot))) return
+        active = (await Promise.all([...known].map(physicalWorktreePath))).map(comparablePath)
+        trees = await Promise.all(leases.map(async item => ({ item, path: await physicalWorktreePath(item.path) })))
+      } catch {
+        return
+      }
+      const leased = new Set(trees.map(tree => comparablePath(tree.path)))
+      let incomplete = false
+      const claimed = (key: string, recheck = false): boolean => {
+        if (incomplete || active.some(path => path === key || path.startsWith(`${key}/`))) return true
+        // A new claim has no physical path in this snapshot. Defer removal
+        // until the next pass rather than race another asynchronous lookup.
+        if (recheck && readPaths) {
+          const current = readPaths()
+          incomplete = !current || current.some(path => !known.has(path))
+        }
+        return incomplete
+      }
       const retained: WorktreeLease[] = []
       let changed = false
       const git = await this.#git()
       const now = Date.now()
-      for (const item of leases) {
+      for (const { item, path } of trees) {
         const age = now - Date.parse(item.createdAt)
-        const key = comparablePath(item.path)
+        const key = comparablePath(path)
         if (claimed(key) || !(age >= this.#cleanupGraceMs)) {
           retained.push(item)
           continue
         }
         try {
-          const exists = await pathExists(item.path)
+          const exists = await pathExists(path)
           if (claimed(key, true)) {
             retained.push(item)
             continue
           }
           if (exists) {
-            const removed = await this.#run(git, ['worktree', 'remove', '--force', '--', item.path], item.root)
+            const removed = await this.#run(git, ['worktree', 'remove', '--force', '--', path], item.root)
             if (removed.exitCode !== 0) {
               retained.push(item)
               continue
@@ -446,7 +483,7 @@ export class RepositorySetupService {
           }
           // Only once the folder is gone: a sweep that keeps it runs again. Best
           // effort: a Host that cannot archive must not strand the lease.
-          await archiveSessions?.(item.path).catch(() => undefined)
+          await archiveSessions?.(path).catch(() => undefined)
           if (item.pluginGeneratedBranch) {
             await this.#run(git, ['branch', '-D', '--', item.branch], item.root).catch(() => undefined)
           }
@@ -457,7 +494,7 @@ export class RepositorySetupService {
         }
       }
       if (changed) await this.#writeLeases(retained)
-      await this.#removeUnleasedDirectories(retained, claimed, now, archiveSessions)
+      await this.#removeUnleasedDirectories(leased, claimed, now, archiveSessions)
     })
   }
 
@@ -467,24 +504,26 @@ export class RepositorySetupService {
    *  The grace period covers the gap between `worktree add` and the lease
    *  write, so a worktree being created right now is never taken. */
   async #removeUnleasedDirectories(
-    retained: readonly WorktreeLease[],
+    leased: ReadonlySet<string>,
     claimed: (key: string, recheck?: boolean) => boolean,
     now: number,
     archiveSessions?: (worktreePath: string) => Promise<void>,
   ): Promise<void> {
-    const leased = new Set(retained.map(item => comparablePath(item.path)))
+    let root: string
     let entries: string[]
     try {
-      entries = await readdir(this.#legacyWorktreeRoot)
+      root = await realpath(this.#legacyWorktreeRoot)
+      entries = await readdir(root)
     } catch {
       return // no worktree root yet, or it is unreadable; nothing to sweep
     }
     for (const entry of entries) {
-      const path = join(this.#legacyWorktreeRoot, entry)
+      const path = join(root, entry)
       const key = comparablePath(path)
       if (leased.has(key) || claimed(key)) continue
       try {
-        const info = await stat(path)
+        // Follow links in the configured root, never entries pointing outside it.
+        const info = await lstat(path)
         if (!info.isDirectory()) continue
         const created = info.birthtimeMs > 0 ? info.birthtimeMs : info.mtimeMs
         // Date.now() truncates to whole milliseconds while birthtime carries a

@@ -5,6 +5,7 @@ import { CLAUDE_REPOSITORY_SETUP_PATH } from './constants.ts'
 import { json, registerPluginRoute, type PluginRouteIo } from './http.ts'
 import { archiveCleanedWorkspace, type WorktreeRegistry } from './worktree-sessions.ts'
 import {
+  physicalWorktreePath,
   RepositorySetupError,
   type RepositorySetupResult,
   type RepositorySetupService,
@@ -145,13 +146,15 @@ export function registerRepositorySetupRoute(
           const baseBranch = typeof input.baseBranch === 'string' && input.baseBranch.length > 0 ? input.baseBranch : undefined
           const pullRequestHead = typeof input.pullRequestHead === 'string' && input.pullRequestHead.length > 0 ? input.pullRequestHead : undefined
           const sessionId = optionalString(input, 'sessionId')
-          const result = await service.cleanupMerged(path, baseBranch, branch, pullRequestHead)
+          // The link can disappear with the worktree. Capture the session directory first.
+          const physical = await physicalWorktreePath(path)
+          const result = await service.cleanupMerged(physical, baseBranch, branch, pullRequestHead)
           cleaned?.(path, branch)
           if (result.mode === 'worktree' && sessionId) {
             // The removal already succeeded. A registry failure must not invite a retry of the Git operation.
             try {
               const registry = ctx.get('workspaceRegistry') as WorktreeRegistry | undefined
-              if (registry) await archiveCleanedWorkspace(path, sessionId, registry)
+              if (registry) await archiveCleanedWorkspace(physical, sessionId, registry)
             } catch {
               ctx.logger.warn('dsh-claude: worktree removed, workspace cleanup incomplete')
             }
