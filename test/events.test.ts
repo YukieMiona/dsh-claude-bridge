@@ -72,6 +72,31 @@ describe('event normalization', () => {
     expect(redactText('postgres://u:hunter2@h/db')).toBe('postgres://u:[REDACTED]@h/db')
   })
 
+  it('scans long runs of overlapping JWT starts without retrying every suffix', () => {
+    const run = '-eyJ'.repeat(50_000)
+
+    for (const text of [run, `${run.slice(8)}.payload`, `eyJa.${run.slice(10)}.----`]) {
+      const started = performance.now()
+      const result = redactText(text, Infinity)
+
+      expect(performance.now() - started).toBeLessThan(1_000)
+      expect(result).toBe(text)
+    }
+  })
+
+  it('preserves JWT redactions at overlapping boundaries', () => {
+    const original = /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/gu
+    const segments = ['', 'x', '-', '_', 'eyJ', 'eyJ-', 'a-eyJa', '-eyJx-eyJy', 'z--', '---']
+
+    for (const prefix of ['', 'a', '_', '-', ' ', '☀']) {
+      const cases = segments.flatMap(header => segments.flatMap(payload =>
+        segments.map(signature => `${prefix}eyJ${header}.${payload}.${signature}.b.c!eyJx.y.z`)))
+
+      const text = cases.join('\n')
+      expect(redactText(text, Infinity)).toBe(text.replace(original, '[REDACTED]'))
+    }
+  })
+
   it('redacts embedded credentials from summaries and errors', () => {
     const normalized = normalizeActivity({
       turn: 1,
