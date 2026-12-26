@@ -225,6 +225,20 @@ describe('keeper', () => {
     expect(await reply).toEqual([['echo:still attached', 1]])
   })
 
+  it('gives the last output to a Host that connects after Claude exits and before its pipe closes', async () => {
+    const source = `
+      require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 5000)'], {
+        stdio: ['ignore', 'ignore', 'inherit']
+      }).unref()
+      process.stdout.write('final answer\\n')
+    `
+    const { dir, sock } = startKeeper({ args: ['-e', source] })
+    await until(() => readKeeperInfo(dir)?.endedBy === 'child')
+    expect(readKeeperInfo(dir)?.exit).toBeNull()
+    const connection = await attach(sock, dir)
+    expect(await lines(connection, 1)).toEqual([['final answer', 1]])
+  })
+
   it('protects an owner between connects and releases the claim if it dies before adoption', async () => {
     const { dir, sock } = startKeeper()
     await until(() => existsSync(sock))

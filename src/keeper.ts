@@ -316,7 +316,9 @@ export function runKeeper(dir: string): void {
         const host = { pid: next.pid, home: next.home, start: next.start }
         const status = owner === undefined ? 'ours' : keeperOwnership(owner, host)
         // After exit, a late reader can collect the status before the first socket closes.
-        const inUse = exit === undefined && (attached() || endedBy !== null)
+        // A Claude that exited by itself ('child') may still drain a pipe that a
+        // descendant holds: its last lines and its status wait for this Host.
+        const inUse = exit === undefined && (attached() || endedBy === 'client' || endedBy === 'orphan')
         if (inUse || (status !== 'ours' && status !== 'gone')) {
           sock.end('{"t":"busy"}\n')
           return
