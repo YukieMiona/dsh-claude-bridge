@@ -10,6 +10,7 @@ interface PullRequest {
   readonly number: number
   readonly state: 'OPEN' | 'CLOSED' | 'MERGED'
   readonly mergedAt?: string
+  readonly headCommit?: string
   readonly isCrossRepository?: boolean
   readonly author?: { readonly __typename: string; readonly login: string }
   readonly checks?: readonly Record<string, unknown>[]
@@ -60,7 +61,7 @@ async function world(branches: readonly string[]) {
     mergedAt: pull.mergedAt ?? null,
     baseRefName: DEFAULT_BRANCH,
     headRefName: branch,
-    headRefOid: String(pull.number).padStart(40, '0'),
+    headRefOid: pull.headCommit ?? String(pull.number).padStart(40, '0'),
     isCrossRepository: pull.isCrossRepository === true,
     author: pull.author ?? { __typename: 'User', login: 'someone' },
   })
@@ -180,6 +181,65 @@ describe('processes of a repository status sweep', () => {
     const { git } = await repo.count(async () => { second = await repo.sweep() })
     expect(second).toEqual(first)
     expect(git).toBe(BRANCHES.length)
+  })
+})
+
+describe('the diff of a checkout whose pull request is merged', () => {
+  const base = `refs/remotes/origin/${DEFAULT_BRANCH}`
+  /** A branch that GitHub squashed into its base. */
+  const landed = async () => {
+    const repo = await world(['one'])
+    const path = repo.checkouts.get('one')!
+    const headCommit = repo.git(path, 'rev-parse', 'HEAD').trim()
+    repo.git(repo.root, 'merge', '-q', '--squash', 'one')
+    repo.git(repo.root, 'commit', '-qm', 'one (#1)')
+    repo.git(repo.root, 'update-ref', base, 'HEAD')
+    repo.pulls.set('one', [{ number: 1, state: 'MERGED', mergedAt: '2026-01-02T03:04:05Z', headCommit }])
+    const diff = async () => {
+      repo.service.invalidate(path)
+      return (await repo.sweep()).get('one')?.diff
+    }
+    return { ...repo, path, diff }
+  }
+
+  it('leaves out what a squash merge brought to the base', async () => {
+    const repo = await landed()
+    expect(await repo.diff()).toMatchObject({ additions: 0, deletions: 0, files: 0 })
+  })
+
+  it('shows a commit made after the merge, and uncommitted work', async () => {
+    const repo = await landed()
+    await appendFile(join(repo.path, 'b.txt'), 'fifth\n')
+    repo.git(repo.path, 'commit', '-qam', 'after the merge')
+    expect(await repo.diff()).toMatchObject({ additions: 1, files: 1, patch: expect.stringContaining('+fifth') })
+    await appendFile(join(repo.path, 'b.txt'), 'sixth\n')
+    expect(await repo.diff()).toMatchObject({ additions: 2, files: 1 })
+  })
+
+  it('compares a new branch that has the name of a merged one with its base', async () => {
+    const repo = await landed()
+    repo.git(repo.path, 'reset', '-q', '--hard', base)
+    await appendFile(join(repo.path, 'b.txt'), 'fifth\n')
+    repo.git(repo.path, 'commit', '-qam', 'a new start')
+    expect(await repo.diff()).toMatchObject({ additions: 1, files: 1, patch: expect.stringContaining('+fifth') })
+  })
+
+  it('does not count the history of the base when its remote branch is gone', async () => {
+    const repo = await landed()
+    repo.git(repo.path, 'reset', '-q', '--hard', 'HEAD~1')
+    repo.git(repo.path, 'merge', '-q', DEFAULT_BRANCH)
+    await writeFile(join(repo.root, 'c.txt'), 'later\n')
+    repo.git(repo.root, 'add', 'c.txt')
+    repo.git(repo.root, 'commit', '-qm', 'later')
+    repo.git(repo.path, 'merge', '-q', DEFAULT_BRANCH)
+    repo.git(repo.root, 'update-ref', '-d', base)
+    expect(await repo.diff()).toMatchObject({ additions: 0, files: 0 })
+  })
+
+  it('keeps the diff against the base while the merged commit is not in the repository', async () => {
+    const repo = await landed()
+    repo.pulls.set('one', [{ number: 1, state: 'MERGED', mergedAt: '2026-01-02T03:04:05Z' }])
+    expect(await repo.diff()).toMatchObject({ additions: 1, files: 1, patch: expect.stringContaining('+one') })
   })
 })
 
