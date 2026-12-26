@@ -532,9 +532,15 @@ export class RepositoryActionService {
       } catch (error) {
         // The remote kept the commits from before the rebase. A plain push no
         // longer fits them and the base is not ahead any more, so the panel
-        // would offer no way on: the branch goes back to those commits.
+        // would offer no way on: the branch goes back to those commits. Not
+        // after someone committed or switched branches while the push ran: the
+        // reset would drop that commit, or move the other branch.
         if (method === 'rebase' && !await this.#remoteHas(git, before.root, before.branch, mergedHead)) {
-          await this.#run(git, ['reset', '--keep', before.head], before.root, GIT_TIMEOUT_MS)
+          const on = await this.#run(git, ['symbolic-ref', '--quiet', 'HEAD'], before.root, GIT_TIMEOUT_MS)
+          const at = await this.#run(git, ['rev-parse', 'HEAD'], before.root, GIT_TIMEOUT_MS)
+          if (on.stdout.trim() === `refs/heads/${before.branch}` && at.stdout.trim() === mergedHead) {
+            await this.#run(git, ['reset', '--keep', before.head], before.root, GIT_TIMEOUT_MS)
+          }
           this.#invalidate(before.root)
           throw error
         }
