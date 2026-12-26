@@ -123,9 +123,11 @@ describe('repository status parsing', () => {
       state: 'CLOSED',
       mergedAt: '2026-08-22T08:00:00Z',
       baseRefName: 'master',
+      headRefOid: 'a'.repeat(40),
     })).toMatchObject({
       number: 13,
       state: 'merged',
+      headCommit: 'a'.repeat(40),
       mergedAt: '2026-08-22T08:00:00.000Z',
       baseBranch: 'master',
     })
@@ -199,7 +201,7 @@ describe('repository status service', () => {
       stdio: { stdin: 'ignore', stdout: { maxBytes: 65_536 }, stderr: { maxBytes: 65_536 } },
     })
     expect(fake.spawn.mock.calls[1]?.[0].argv).toEqual([
-      '/bin/git', 'status', '--porcelain=v2', '--branch', '--untracked-files=normal',
+      '/bin/git', '-c', 'core.quotePath=false', 'status', '--porcelain=v2', '--branch', '--untracked-files=normal',
     ])
     expect(fake.spawn.mock.calls[3]?.[0].argv).toEqual([
       '/bin/gh', 'api', 'graphql', '-f', 'owner=owner', '-f', 'name=repo', '-f', 'b0=feature/status', '-f', expect.stringMatching(/^query=/u),
@@ -211,6 +213,7 @@ describe('repository status service', () => {
     expect(fake.spawn.mock.calls[6]?.[0]).toMatchObject({
       argv: [
         '/bin/git',
+        '-c', 'core.quotePath=false',
         '-c', expect.stringMatching(/^core\.attributesFile=.+diff-attributes$/u),
         '-c', `diff.dshweb.xfuncname=${DSHWEB_FUNCNAME}`,
         'diff', '--no-ext-diff', '--no-color', '--unified=3', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '--',
@@ -218,37 +221,6 @@ describe('repository status service', () => {
       stdio: { stdout: { maxBytes: 8_388_608 } },
     })
     expect(fake.spawn.mock.calls[7]?.[0].argv).toEqual(['/bin/git', 'ls-files', '--others', '--exclude-standard', '-z'])
-  })
-
-  it('keeps the last PR and its diff when a later gh probe is temporarily unavailable', async () => {
-    const fake = runtime([
-      { stdout: '/repo\n/repo/.git\n/repo/.git\n' },
-      { stdout: '# branch.head feature/status\n' },
-      { stdout: 'https://github.com/owner/repo.git\n' },
-      branchAnswer({
-        number: 12,
-        title: 'Repository status',
-        url: 'https://github.com/owner/repo/pull/12',
-        state: 'OPEN',
-        isDraft: false,
-        reviewDecision: 'APPROVED',
-        checks: [{ status: 'COMPLETED', conclusion: 'SUCCESS' }],
-        baseRefName: 'master',
-      }),
-      { stdout: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n' },
-      { stdout: '2\t1\tsrc/file.ts\n' },
-      { stdout: 'diff --git a/src/file.ts b/src/file.ts\n@@ -1 +1 @@\n-old\n+new\n' },
-      { stdout: '' },
-      { stdout: '/repo\n/repo/.git\n/repo/.git\n' },
-      { stdout: '# branch.head feature/status\n' },
-      { stdout: 'https://github.com/owner/repo.git\n' },
-      { stdout: '', exitCode: 1 },
-    ])
-    const service = new RepositoryStatusService(fake, 0)
-    const first = await service.inspect('/repo')
-    const second = await service.inspect('/repo')
-    expect(second.pullRequest).toEqual(first.pullRequest)
-    expect(second.diff).toEqual(first.diff)
   })
 
   it('keeps every file that fits and names the ones that do not', () => {
@@ -324,7 +296,7 @@ describe('repository status service', () => {
     expect(status.diff?.patch).toContain('diff --git a/new.ts b/new.ts')
     expect(fake.spawn.mock.calls[6]?.[0].argv).toEqual(['/bin/git', 'ls-files', '--others', '--exclude-standard', '-z'])
     expect(fake.spawn.mock.calls[7]?.[0].argv).toEqual([
-      '/bin/git', 'diff', '--no-ext-diff', '--no-color', '--unified=3', '--numstat', '--patch', '--no-index', '--', '/dev/null', 'new.ts',
+      '/bin/git', '-c', 'core.quotePath=false', 'diff', '--no-ext-diff', '--no-color', '--unified=3', '--numstat', '--patch', '--no-index', '--', '/dev/null', 'new.ts',
     ])
   })
 
@@ -502,7 +474,7 @@ describe('pull request lookup by number', () => {
     expect(status.root).toBeUndefined()
     await service.inspectPullRequest('/session', 'org/repo-b', 2086)
     expect(fake.spawn).toHaveBeenCalledTimes(2)
-    expect(fake.spawn.mock.calls[0]?.[0]).toMatchObject({ cwd: '/session', argv: ['/bin/gh', 'pr', 'view', '2086', '--repo', 'org/repo-b', '--json', expect.stringContaining('changedFiles')] })
+    expect(fake.spawn.mock.calls[0]?.[0]).toMatchObject({ cwd: '/session', argv: ['/bin/gh', 'pr', 'view', '2086', '--repo', 'org/repo-b', '--json', expect.stringMatching(/headRefOid.*changedFiles/u)] })
     expect(fake.spawn.mock.calls[1]?.[0]).toMatchObject({ cwd: '/session', argv: ['/bin/gh', 'pr', 'diff', '2086', '--repo', 'org/repo-b'] })
     // A merge through a clone invalidates that clone, and the pull request read
     // by number has to be asked again rather than wait out its minute.

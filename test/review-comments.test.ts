@@ -49,6 +49,18 @@ describe('review comment store', () => {
     expect(store.drain('s')).toEqual([])
   })
 
+  it('keeps the checkout of a comment and names it to Claude', () => {
+    const store = new ReviewCommentStore()
+    expect(store.add('s', { path: 'package.json', line: 3, side: 'new', text: 'own' })).not.toHaveProperty('root')
+    expect(store.add('s', { path: 'package.json', line: 3, side: 'new', text: 'linked', root: '/linked' })).toMatchObject({ path: 'package.json', root: '/linked' })
+    for (const root of ['', 7, '/a\nb', 'x'.repeat(1_025)]) {
+      expect(() => store.add('s', { path: 'a.ts', line: 1, side: 'new', text: 'x', root })).toThrow('repository')
+    }
+    const block = formatReviewComments(store.drain('s'))
+    expect(block).toContain('1. package.json:3 — own')
+    expect(block).toContain('2. /linked/package.json:3 — linked')
+  })
+
   it('formats drained comments into one prompt block', () => {
     const block = formatReviewComments([
       { id: '1', path: 'src/a.ts', line: 12, side: 'new', text: 'Rename this.' },

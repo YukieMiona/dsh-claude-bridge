@@ -154,6 +154,7 @@ function validateRepository(value: unknown): value is RepositoryStatus {
     || !optionalBoundedString(pullRequest.mergeState)
     || !optionalBoundedString(pullRequest.author)
     || !optionalBoundedString(pullRequest.baseBranch)
+    || !optionalBoundedString(pullRequest.headCommit)
     || (pullRequest.createdAt !== undefined && (typeof pullRequest.createdAt !== 'string' || !Number.isFinite(Date.parse(pullRequest.createdAt))))
     || (pullRequest.mergedAt !== undefined && (typeof pullRequest.mergedAt !== 'string' || !Number.isFinite(Date.parse(pullRequest.mergedAt))))) return false
   try {
@@ -219,6 +220,7 @@ export function parseClaudeClientProjection(value: unknown): ClaudeClientProject
         || typeof comment.path !== 'string' || comment.path.length === 0 || comment.path.length > MAX_REPOSITORY_TEXT_CHARS
         || !nonNegativeInteger(comment.line)
         || (comment.side !== 'old' && comment.side !== 'new')
+        || !optionalBoundedString(comment.root)
         || typeof comment.text !== 'string' || comment.text.length > MAX_REVIEW_COMMENT_CHARS) {
         throw new Error('invalid Claude review comment projection')
       }
@@ -367,6 +369,10 @@ export function createClaudeProjectionSource(
   /** The Host's revision and count as of the last snapshot; see `resumeToken`. */
   let snapshotRevision: number | undefined
   let snapshotSeq: number | undefined
+  /** Whether a snapshot ever arrived. Changes that outrun the first one are
+   *  kept but not shown: without it they read as a session with no plan, no
+   *  repository and no owner. */
+  let known = false
   let owned = false
   let commands: readonly ClaudeCommandView[] = []
   let tasks: ClaudeTasksEvent | undefined
@@ -507,7 +513,7 @@ export function createClaudeProjectionSource(
   }
 
   const schedulePublish = (): void => {
-    if (disposed || frame !== undefined || listeners.size === 0) return
+    if (disposed || !known || frame !== undefined || listeners.size === 0) return
     const raf = (globalThis as { requestAnimationFrame?: (callback: () => void) => number }).requestAnimationFrame
     if (typeof raf === 'function') {
       usedAnimationFrame = true
@@ -615,6 +621,7 @@ export function createClaudeProjectionSource(
       switch (event.type) {
         case 'snapshot': {
           const next = parseClaudeClientProjection(event)
+          known = true
           seq = nonNegativeInteger(event.seq) ? event.seq : undefined
           snapshotSeq = seq
           snapshotRevision = nonNegativeInteger(next.revision) ? next.revision : undefined

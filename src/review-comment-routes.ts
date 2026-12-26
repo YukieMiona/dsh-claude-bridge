@@ -57,6 +57,7 @@ export function registerReviewCommentRoute(
             startLine: input.startLine,
             side: input.side,
             text: input.text,
+            root: input.root,
           })
           return { status: 200, value: { comment } }
         }

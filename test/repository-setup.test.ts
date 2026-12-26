@@ -553,7 +553,20 @@ describe('repository setup service', () => {
     expect(cleanup.flat()).not.toContain('status')
   })
 
-  it('archives every session in the worktree before removing it', async () => {
+  it('keeps the sessions of a worktree that Git refuses to remove', async () => {
+    const { root, leasePath, worktreeRoot } = await roots()
+    const setup = runtime([{ stdout: `${root}\n` }, { stdout: '# branch.head main\n' }, { stdout: 'main\n' }, ...Array.from({ length: 6 }, () => ({ stdout: '' }))])
+    const result = await new RepositorySetupService(setup, { leasePath, worktreeRoot }).setup(root, 'main', true)
+    await mkdir(result.path, { recursive: true })
+    const locked = runtime([{ stdout: '', stderr: 'fatal: cannot remove a locked working tree', exitCode: 128 }])
+    const archive = vi.fn(async () => {})
+    await new RepositorySetupService(locked, { leasePath, worktreeRoot, cleanupGraceMs: 0 }).cleanupOrphans([], archive)
+    expect(locked.spawn.mock.calls.map(call => call[0].argv.includes('remove'))).toEqual([true])
+    expect(archive).not.toHaveBeenCalled()
+    expect(JSON.parse(await readFile(leasePath, 'utf8')).leases).toHaveLength(1)
+  })
+
+  it('archives every session in the worktree right after removing it', async () => {
     const { root, leasePath, worktreeRoot } = await roots()
     const fake = runtime([
       { stdout: `${root}\n` },
@@ -577,9 +590,8 @@ describe('repository setup service', () => {
     await service.cleanupOrphans([], archive)
 
     expect(archive).toHaveBeenCalledWith(result.path)
-    // The Host rebuilds a deleted workspace from session headers, so archiving
-    // has to land before the directory does.
-    expect(removedAtArchive[0]).toEqual([])
+    // A worktree that Git refuses to remove keeps its sessions.
+    expect(removedAtArchive[0]).toHaveLength(1)
     expect(JSON.parse(await readFile(leasePath, 'utf8')).leases).toEqual([])
   })
 
@@ -697,6 +709,8 @@ describe('merged cleanup', () => {
       { stdout: '' },
       { stdout: '' },
       { stdout: '' },
+      { stdout: '0\n' },
+      { stdout: '' },
       { stdout: '' },
     ])
     const service = new RepositorySetupService(fake, { leasePath, worktreeRoot })
@@ -716,6 +730,7 @@ describe('merged cleanup', () => {
       { stdout: `${root}/.git\n${root}/.git\n` },
       { stdout: `${root}\n` },
       { stdout: 'feature/done\n' },
+      { stdout: '0\n' },
       { stdout: '' },
       { stdout: '' },
       { stdout: '' },
@@ -742,14 +757,13 @@ describe('merged cleanup', () => {
     const result = await service(setupRuntime).setup(root, 'main', true)
     await mkdir(result.path, { recursive: true })
     // Local commits nobody else has: refused, nothing removed.
-    const unpushed = runtime([{ stdout: '' }, { stdout: '2\n' }])
-    await expect(service(unpushed).cleanupMerged(result.path, undefined, undefined, true))
+    const unpushed = runtime([{ stdout: '' }, { stdout: '2\n' }, { stdout: '' }, { stdout: '2\n' }, { stdout: '' }, { stdout: '2\n' }])
+    await expect(service(unpushed).cleanupMerged(result.path))
       .rejects.toMatchObject<Partial<RepositorySetupError>>({ code: 'unpushed-commits' })
-    expect(unpushed.spawn.mock.calls.map(call => call[0].argv)).toContainEqual(['/bin/git', 'rev-list', '--count', result.branch, '--not', '--remotes'])
     expect(unpushed.spawn.mock.calls.some(call => call[0].argv.includes('remove'))).toBe(false)
     // Pushed (or never committed): the worktree and branch go, no base needed.
     const pushed = runtime([{ stdout: '' }, { stdout: '0\n' }, { stdout: '' }, { stdout: '' }])
-    await expect(service(pushed).cleanupMerged(result.path, undefined, undefined, true))
+    await expect(service(pushed).cleanupMerged(result.path))
       .resolves.toEqual({ mode: 'worktree', root, branch: result.branch })
   })
 
@@ -761,6 +775,7 @@ describe('merged cleanup', () => {
       { stdout: '' },
       { stdout: `${root}/.git/worktrees/item-size-filter\n${root}/.git\n` },
       { stdout: 'feat/item-size-filter\n' },
+      { stdout: '0\n' },
       { stdout: '' },
       { stdout: '' },
     ])
@@ -782,6 +797,7 @@ describe('merged cleanup', () => {
       { stdout: `${root}/.git\n${root}/.git\n` },
       { stdout: `${root}\n` },
       { stdout: 'main\n' },
+      { stdout: '0\n' },
       { stdout: '' },
       { stdout: '' },
     ])

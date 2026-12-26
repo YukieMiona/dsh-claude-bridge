@@ -12,6 +12,7 @@ const GIT_FETCH_TIMEOUT_MS = 60_000
 const MAX_PATH_CHARS = 4_096
 const MAX_BRANCH_CHARS = 512
 const LEASE_SCHEMA_VERSION = 1
+const OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u
 // ponytail: grace only needs to outlive the worktree-create -> workspace-register
 // hop (seconds); two minutes keeps deletion feeling prompt while staying safe.
 const CLEANUP_GRACE_MS = 2 * 60_000
@@ -120,6 +121,12 @@ function safeBranch(value: string): string {
 function parseCurrentBranch(value: string): string | undefined {
   const branch = value.trim()
   return branch.length === 0 || branch === 'HEAD' ? undefined : branch
+}
+
+/** The branch in the answer of `git symbolic-ref HEAD`. Asked with `--short`,
+ *  Git says `heads/x` for a branch `x` that shares its name with a tag. */
+export function headBranch(value: string): string {
+  return value.trim().replace(/^refs\/heads\//u, '')
 }
 
 export function parseWorktreeBranches(value: string): ReadonlyMap<string, string> {
@@ -304,21 +311,23 @@ export class RepositorySetupService {
   /** `branch` names the merged branch when the checkout is no longer on it:
    *  a session that opened a pull request in another clone switched that
    *  clone back to base itself, and only the local branch is left to delete.
-   *  `requirePushed` is for a branch no pull request vouches for: it is only
-   *  removed once every commit on it is reachable from some remote, so a
-   *  worktree that never got as far as a pull request cannot take work with it. */
-  async cleanupMerged(pathValue: string, baseBranch?: string, branch?: string, requirePushed = false): Promise<RepositoryCleanupResult> {
+   *  `pullRequestHead` is the last commit of the merged pull request. Nothing
+   *  is removed while a commit is neither in it nor on a remote. */
+  async cleanupMerged(pathValue: string, baseBranch?: string, branch?: string, pullRequestHead?: string): Promise<RepositoryCleanupResult> {
     const path = safePath(pathValue)
     const base = baseBranch === undefined ? undefined : safeBranch(baseBranch)
     const named = branch === undefined ? undefined : safeBranch(branch)
+    if (pullRequestHead !== undefined && !OBJECT_ID.test(pullRequestHead)) {
+      throw new RepositorySetupError('invalid-request', 'The pull request commit is invalid.')
+    }
     const git = await this.#git()
     const status = await this.#run(git, ['status', '--porcelain=v1', '--untracked-files=normal'], path)
     if (status.exitCode !== 0 || status.lossy) throw new RepositorySetupError('repository-unavailable', 'The repository state is unavailable.')
     if (status.stdout.trim().length > 0) throw new RepositorySetupError('dirty-workspace', 'Commit or stash workspace changes before cleaning up.')
     const lease = (await this.#readLeases()).find(item => comparablePath(item.path) === comparablePath(path))
     if (lease !== undefined) {
-      if (requirePushed) await this.#requirePushed(git, lease.root, lease.branch)
       return this.#serialize(async () => {
+        await this.#requireKept(git, path, [`refs/heads/${lease.branch}`, 'HEAD'], pullRequestHead)
         const removed = await this.#run(git, ['worktree', 'remove', '--', lease.path], lease.root)
         if (removed.exitCode !== 0) throw new RepositorySetupError('worktree-remove-failed', 'Git could not remove the worktree.')
         await this.#run(git, ['branch', '-D', '--', lease.branch], lease.root).catch(() => undefined)
@@ -335,10 +344,10 @@ export class RepositorySetupService {
     if (gitDir.length > 0 && comparablePath(gitDir) !== comparablePath(commonDir)) {
       // ponytail: the main checkout is taken as the parent of the common dir, which holds for any `<root>/.git`; a bare or GIT_DIR-relocated repository is not handled.
       const mainRoot = resolve(commonDir, '..')
-      const head = named === undefined ? await this.#run(git, ['symbolic-ref', '--quiet', '--short', 'HEAD'], path) : undefined
-      const branch = named ?? (head?.exitCode === 0 ? head.stdout.trim() : '')
+      const head = named === undefined ? await this.#run(git, ['symbolic-ref', '--quiet', 'HEAD'], path) : undefined
+      const branch = named ?? (head?.exitCode === 0 ? headBranch(head.stdout) : '')
       if (branch.length === 0) throw new RepositorySetupError('nothing-to-clean', 'The worktree is not on a branch.')
-      if (requirePushed) await this.#requirePushed(git, mainRoot, branch)
+      await this.#requireKept(git, path, [`refs/heads/${branch}`, 'HEAD'], pullRequestHead)
       const removed = await this.#run(git, ['worktree', 'remove', '--', path], mainRoot)
       if (removed.exitCode !== 0) throw new RepositorySetupError('worktree-remove-failed', 'Git could not remove the worktree.')
       await this.#run(git, ['branch', '-D', '--', branch], mainRoot).catch(() => undefined)
@@ -346,16 +355,16 @@ export class RepositorySetupService {
     }
     const root = await this.#repositoryRoot(git, path)
     if (base === undefined) throw new RepositorySetupError('nothing-to-clean', 'A plain checkout needs the base branch to return to.')
-    const head = await this.#run(git, ['symbolic-ref', '--quiet', '--short', 'HEAD'], root)
-    const current = head.exitCode === 0 ? head.stdout.trim() : ''
+    const head = await this.#run(git, ['symbolic-ref', '--quiet', 'HEAD'], root)
+    const current = head.exitCode === 0 ? headBranch(head.stdout) : ''
     if (current.length === 0 || current === base) {
       if (named === undefined || named === base) throw new RepositorySetupError('nothing-to-clean', 'The checkout is already on the base branch.')
-      if (requirePushed) await this.#requirePushed(git, root, named)
+      await this.#requireKept(git, root, [`refs/heads/${named}`], pullRequestHead)
       await this.#run(git, ['branch', '-D', '--', named], root).catch(() => undefined)
       await this.#run(git, ['pull', '--ff-only'], root, GIT_FETCH_TIMEOUT_MS).catch(() => undefined)
       return { mode: 'checkout', root, branch: named }
     }
-    if (requirePushed) await this.#requirePushed(git, root, current)
+    await this.#requireKept(git, root, [`refs/heads/${current}`], pullRequestHead)
     const switched = await this.#run(git, ['switch', '--', base], root)
     if (switched.exitCode !== 0) throw new RepositorySetupError('checkout-failed', 'Git could not switch to the base branch.')
     await this.#run(git, ['branch', '-D', '--', current], root).catch(() => undefined)
@@ -407,9 +416,6 @@ export class RepositorySetupService {
           continue
         }
         try {
-          // Best effort: a Host that cannot archive must not strand the lease,
-          // and the worktree removal below is what the user asked for.
-          await archiveSessions?.(item.path).catch(() => undefined)
           if (await pathExists(item.path)) {
             const removed = await this.#run(git, ['worktree', 'remove', '--force', '--', item.path], item.root)
             if (removed.exitCode !== 0) {
@@ -421,6 +427,9 @@ export class RepositorySetupService {
             // worktree registration before the lease follows it.
             await this.#run(git, ['worktree', 'prune'], item.root).catch(() => undefined)
           }
+          // Only once the folder is gone: a sweep that keeps it runs again. Best
+          // effort: a Host that cannot archive must not strand the lease.
+          await archiveSessions?.(item.path).catch(() => undefined)
           if (item.pluginGeneratedBranch) {
             await this.#run(git, ['branch', '-D', '--', item.branch], item.root).catch(() => undefined)
           }
@@ -472,8 +481,8 @@ export class RepositorySetupService {
         // A lost lease is still the user's deleted workspace: its sessions
         // have to be archived here too, or the Host rebuilds the workspace
         // from their headers on the next boot.
-        await archiveSessions?.(path).catch(() => undefined)
         await rm(path, { recursive: true, force: true })
+        await archiveSessions?.(path).catch(() => undefined)
       } catch {
         // A directory that vanished under us, or one we may not remove; the
         // next pass sees it again.
@@ -671,11 +680,35 @@ export class RepositorySetupService {
     return `${prefix}/${slug(baseBranch, 'branch')}-${stamp}-${suffix}`
   }
 
-  /** Refuse to delete a branch holding commits no remote has. */
-  async #requirePushed(git: string, root: string, branch: string): Promise<void> {
-    const count = await this.#run(git, ['rev-list', '--count', branch, '--not', '--remotes'], root)
-    if (count.exitCode !== 0 || Number(count.stdout.trim()) > 0) {
-      throw new RepositorySetupError('unpushed-commits', 'The branch has commits that are not on any remote; push or discard them first.')
+  /** Refuse to remove `refs` while one of them holds a commit that is neither
+   *  on a remote nor in the pull request that ends at `pullRequestHead`. A
+   *  worktree brings its `HEAD` too: detached, it can hold commits that no
+   *  branch has. After a squash merge the remote branch is often gone, and only
+   *  the pull request still has the commits. */
+  async #requireKept(git: string, cwd: string, refs: readonly string[], pullRequestHead: string | undefined): Promise<void> {
+    if (pullRequestHead !== undefined && (await this.#run(git, ['cat-file', '-e', `${pullRequestHead}^{commit}`], cwd)).exitCode !== 0) {
+      // GitHub makes the last commit itself when the branch is updated there.
+      await this.#run(git, ['-c', 'credential.interactive=never', 'fetch', '--no-tags', 'origin', pullRequestHead], cwd, GIT_FETCH_TIMEOUT_MS)
+    }
+    // `--ignore-missing`: a branch that is gone holds nothing, and a pull
+    // request that could not be fetched keeps nothing.
+    const allIn = async (kept: readonly string[]) => {
+      const count = await this.#run(git, ['rev-list', '--ignore-missing', '--count', ...refs, '--not', ...kept], cwd)
+      return count.exitCode === 0 && count.stdout.trim() === '0'
+    }
+    const kept = pullRequestHead === undefined ? [] : [pullRequestHead]
+    if (await allIn(kept)) return
+    // This clone still lists a remote branch that was deleted since the last
+    // fetch. Origin first: another remote that is unreachable has no say then.
+    // Only when that fetch covers every branch: it prunes no others.
+    const covered = await this.#run(git, ['config', '--get-all', 'remote.origin.fetch'], cwd)
+    if (covered.stdout.trim() === '+refs/heads/*:refs/remotes/origin/*') {
+      const origin = await this.#run(git, ['-c', 'credential.interactive=never', 'fetch', '--prune', 'origin'], cwd, GIT_FETCH_TIMEOUT_MS)
+      if (origin.exitCode === 0 && await allIn(['--remotes=origin', ...kept])) return
+    }
+    await this.#fetchRemotes(git, cwd)
+    if (!await allIn(['--remotes', ...kept])) {
+      throw new RepositorySetupError('unpushed-commits', 'The branch has commits that are neither in the pull request nor on a remote. Nothing was removed. Push or discard them first.')
     }
   }
 

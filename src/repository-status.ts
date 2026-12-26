@@ -2,6 +2,7 @@ import { lstat, readFile, realpath, stat } from 'node:fs/promises'
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import type { SubprocessHandle, SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import { diffFuncnameArgs } from './diff-funcname.ts'
+import { memoizeExecutable } from './http.ts'
 import { toolPathEnv } from './spawn.ts'
 
 const MAX_OUTPUT_BYTES = 64 * 1024
@@ -50,8 +51,10 @@ export function parseWorktreeList(output: string): readonly string[] {
   return paths
 }
 const MAX_TEXT_CHARS = 1_024
+/** Git writes a name outside ASCII as octal escapes unless it is told not to. */
+const PLAIN_NAMES = ['-c', 'core.quotePath=false'] as const
 const MAX_CONFLICT_PATHS = 100
-const PULL_REQUEST_FIELDS = 'number,title,url,state,isDraft,reviewDecision,mergeStateStatus,mergedAt,statusCheckRollup,author,createdAt,baseRefName,headRefName,additions,deletions,changedFiles'
+const PULL_REQUEST_FIELDS = 'number,title,url,state,isDraft,reviewDecision,mergeStateStatus,mergedAt,statusCheckRollup,author,createdAt,baseRefName,headRefName,headRefOid,additions,deletions,changedFiles'
 
 /** A git operation left half-finished in the working tree, waiting for the
  *  user to resolve conflicts and continue -- or to abort. */
@@ -73,6 +76,8 @@ export interface RepositoryPullRequestStatus {
   readonly mergedAt?: string
   readonly baseBranch?: string
   readonly headBranch?: string
+  /** The last commit of the pull request. */
+  readonly headCommit?: string
 }
 
 export interface RepositoryDiffStatus {
@@ -368,6 +373,7 @@ export function parsePullRequest(value: unknown): RepositoryPullRequestStatus | 
       ? { mergeState: bounded(input.mergeStateStatus) }
       : {}),
     ...(typeof input.headRefName === 'string' && input.headRefName.length > 0 ? { headBranch: bounded(input.headRefName) } : {}),
+    ...(typeof input.headRefOid === 'string' && input.headRefOid.length > 0 ? { headCommit: bounded(input.headRefOid) } : {}),
     ...(typeof record(input.author)?.login === 'string'
       ? { author: bounded(String(record(input.author)?.login)) }
       : {}),
@@ -394,7 +400,7 @@ function pullRequestsQuery(count: number): string {
   }
 }
 fragment found on PullRequestConnection{nodes{
-  number title url state isDraft reviewDecision mergeStateStatus mergedAt createdAt baseRefName headRefName isCrossRepository
+  number title url state isDraft reviewDecision mergeStateStatus mergedAt createdAt baseRefName headRefName headRefOid isCrossRepository
   author{__typename login}
   statusCheckRollup{state contexts(first:100){pageInfo{hasNextPage} nodes{
     ...on StatusContext{state}
@@ -473,7 +479,8 @@ interface CheckoutPlace {
  *  that cannot be told cheaply. The status names HEAD, the index entries and
  *  the changed paths, but not what the changed files hold: each one's inode
  *  times stand for that. An untracked directory or a submodule hides changes
- *  behind one entry, and a quoted path would have to be decoded first. */
+ *  behind one entry. A quoted path would have to be decoded first, and one that
+ *  is not UTF-8 is not the name of the file any more. */
 async function diffKey(root: string, base: string, status: CommandResult): Promise<string | undefined> {
   if (status.lossy) return undefined
   const parts = [base, status.stdout]
@@ -485,7 +492,7 @@ async function diffKey(root: string, base: string, status: CommandResult): Promi
     if (fieldsBeforePath > 1 && fields[2] !== 'N...') return undefined
     // A rename lists the new path, a tab, then the old one.
     const path = fields.slice(fieldsBeforePath).join(' ').split('\t')[0] ?? ''
-    if (path.length === 0 || path.startsWith('"') || path.endsWith('/')) return undefined
+    if (path.length === 0 || path.startsWith('"') || path.includes('\uFFFD') || path.endsWith('/')) return undefined
     parts.push(await stamp(join(root, path), lstat as typeof stat))
   }
   return parts.join('\n')
@@ -535,13 +542,16 @@ export class RepositoryStatusService {
   /** Answers of Git that hold while the files in `key` do, by checkout and question. */
   readonly #facts = new Map<string, Map<string, { expiresAt: number; key: string; value: unknown }>>()
   readonly #places = new Map<string, { expiresAt: number; key: string; value: CheckoutPlace }>()
-  #gitExecutable?: Promise<string>
-  #ghExecutable?: Promise<string | undefined>
+  readonly #git: () => Promise<string>
+  readonly #gh: () => Promise<string | undefined>
   readonly #roots = new Map<string, Promise<string | undefined>>()
 
   constructor(runtime: RepositoryRuntime, cacheTtlMs = CACHE_TTL_MS) {
     this.#runtime = runtime
     this.#cacheTtlMs = cacheTtlMs
+    this.#git = memoizeExecutable(signal => runtime.resolveExecutable('git', toolPathEnv(), signal), GIT_TIMEOUT_MS)
+    const gh = memoizeExecutable(signal => runtime.resolveExecutable('gh', toolPathEnv(), signal), GIT_TIMEOUT_MS)
+    this.#gh = () => gh().catch(() => undefined)
   }
 
   /** `signal` bounds the scan itself, not just the caller's patience: the
@@ -717,18 +727,9 @@ export class RepositoryStatusService {
   #stabilize(cwd: string, next: RepositoryStatus): RepositoryStatus {
     const previous = this.#lastReady.get(cwd)
     if (next.status !== 'ready') return previous ?? next
-    const sameCheckout = previous?.status === 'ready'
-      && previous.root === next.root
-      && previous.branch === next.branch
-    const stable = sameCheckout
-      ? {
-          ...next,
-          ...(next.pullRequest === undefined && previous.pullRequest !== undefined ? { pullRequest: previous.pullRequest } : {}),
-          ...(next.pullRequest === undefined && previous.pullRequest !== undefined && previous.diff !== undefined
-            ? { diff: previous.diff }
-            : next.diff === undefined && previous.diff !== undefined ? { diff: previous.diff } : {}),
-        }
-      : next
+    const sameCheckout = previous?.root === next.root && previous?.branch === next.branch
+    // Only a diff that Git could not give is filled in: a new one is what the checkout holds now.
+    const stable = sameCheckout && next.diff === undefined && previous?.diff !== undefined ? { ...next, diff: previous.diff } : next
     this.#lastReady.set(cwd, stable)
     return stable
   }
@@ -754,16 +755,6 @@ export class RepositoryStatusService {
     return { lines: all.slice(from - 1, to), total: all.length }
   }
 
-  async #git(): Promise<string> {
-    this.#gitExecutable ??= this.#runtime.resolveExecutable('git', toolPathEnv())
-    return this.#gitExecutable
-  }
-
-  async #gh(): Promise<string | undefined> {
-    this.#ghExecutable ??= this.#runtime.resolveExecutable('gh', toolPathEnv()).catch(() => undefined)
-    return this.#ghExecutable
-  }
-
   async #inspect(cwd: string, signal?: AbortSignal): Promise<RepositoryStatus> {
     const safeCwd = bounded(cwd)
     const startedAt = Date.now()
@@ -778,13 +769,13 @@ export class RepositoryStatusService {
       if (place === undefined) return { status: 'not-repository', cwd: safeCwd }
       const { root, gitDir, commonDir } = place
       // From the root: git names the paths relative to the folder it runs in, and diffKey reads those files.
-      const statusResult = await run(this.#runtime, git, ['status', '--porcelain=v2', '--branch', '--untracked-files=normal'], root, GIT_TIMEOUT_MS)
+      const statusResult = await run(this.#runtime, git, [...PLAIN_NAMES, 'status', '--porcelain=v2', '--branch', '--untracked-files=normal'], root, GIT_TIMEOUT_MS)
       if (statusResult.exitCode !== 0) return { status: 'unavailable', cwd: safeCwd }
       const status = parseGitStatus(statusResult.stdout)
       if (status.conflicts !== undefined && normalizedPath(cwd) !== normalizedPath(root)) {
         // The session is asked to resolve these files, so they are named from its own folder.
         // Those names can be far longer than the ones above: a cut list would read as no conflict.
-        const fromCwd = await run(this.#runtime, git, ['-c', 'status.relativePaths=true', 'status', '--porcelain=v2', '--untracked-files=no'], cwd, GIT_TIMEOUT_MS, MAX_RAW_DIFF_BYTES)
+        const fromCwd = await run(this.#runtime, git, [...PLAIN_NAMES, '-c', 'status.relativePaths=true', 'status', '--porcelain=v2', '--untracked-files=no'], cwd, GIT_TIMEOUT_MS, MAX_RAW_DIFF_BYTES)
         if (fromCwd.exitCode !== 0 || fromCwd.lossy) return { status: 'unavailable', cwd: safeCwd }
         status.conflicts = parseGitStatus(fromCwd.stdout).conflicts ?? []
       }
@@ -798,9 +789,13 @@ export class RepositoryStatusService {
         const result = await answer(this.#runtime, git, ['remote', 'get-url', 'origin'], cwd, GIT_TIMEOUT_MS)
         return result.exitCode === 0 ? parseGitHubRemote(result.stdout) : undefined
       }).catch(() => undefined)
-      const pullRequest = branch === undefined || remote === undefined
+      const asked = branch === undefined || remote === undefined
         ? undefined
         : await this.#pullRequest(cwd, remote, branch, startedAt)
+      // GitHub can be out of reach for a while: the pull request it last named
+      // stays, and the diff goes on against the base of that one.
+      const last = this.#lastReady.get(cwd)
+      const pullRequest = asked ?? (last?.root === root && last.branch === branch ? last.pullRequest : undefined)
       // Without a pull request the branch is measured against origin's
       // default branch (refs/remotes/origin/HEAD), so committed work stays
       // visible before it is pushed; a checkout without that ref falls back
@@ -855,7 +850,7 @@ export class RepositoryStatusService {
     const known = this.#diffs.get(cwd)
     if (key !== undefined && known?.key === key && known.expiresAt > Date.now()) return known.value
     const startedAt = Date.now()
-    const value = await this.#diff(cwd, git, base, signal)
+    const value = await this.#diff(root, git, base, signal)
     // A diff cut short by the clock is worth another try; one that is
     // truncated for what the checkout holds comes out the same again.
     const cutShort = signal?.aborted === true || Date.now() - startedAt >= GIT_TIMEOUT_MS
@@ -864,14 +859,16 @@ export class RepositoryStatusService {
     return value
   }
 
-  async #diff(cwd: string, git: string, base: string, signal?: AbortSignal): Promise<RepositoryDiffStatus | undefined> {
+  /** Read from the root: in a folder below it, Git lists only the new files of
+   *  that folder, and names them from there. */
+  async #diff(root: string, git: string, base: string, signal?: AbortSignal): Promise<RepositoryDiffStatus | undefined> {
     try {
-      const numstat = await run(this.#runtime, git, ['diff', '--no-ext-diff', '--numstat', base, '--'], cwd, GIT_TIMEOUT_MS)
+      const numstat = await run(this.#runtime, git, ['diff', '--no-ext-diff', '--numstat', base, '--'], root, GIT_TIMEOUT_MS)
       if (numstat.exitCode !== 0 || numstat.lossy) return undefined
       const summary = parseDiffNumstat(numstat.stdout)
-      const patch = await run(this.#runtime, git, [...await diffFuncnameArgs(), 'diff', '--no-ext-diff', '--no-color', '--unified=3', base, '--'], cwd, GIT_TIMEOUT_MS, MAX_RAW_DIFF_BYTES)
+      const patch = await run(this.#runtime, git, [...PLAIN_NAMES, ...await diffFuncnameArgs(), 'diff', '--no-ext-diff', '--no-color', '--unified=3', base, '--'], root, GIT_TIMEOUT_MS, MAX_RAW_DIFF_BYTES)
       if (patch.exitCode !== 0) return { ...summary, truncated: true }
-      const untracked = await this.#untrackedDiff(cwd, git, signal)
+      const untracked = await this.#untrackedDiff(root, git, signal)
       const packed = packPatchByFile(`${patch.stdout}${untracked.patch}`)
       return {
         additions: summary.additions + untracked.additions,
@@ -886,8 +883,8 @@ export class RepositoryStatusService {
     }
   }
 
-  async #untrackedDiff(cwd: string, git: string, signal?: AbortSignal): Promise<{ additions: number; files: number; patch: string; truncated: boolean }> {
-    const listed = await run(this.#runtime, git, ['ls-files', '--others', '--exclude-standard', '-z'], cwd, GIT_TIMEOUT_MS)
+  async #untrackedDiff(root: string, git: string, signal?: AbortSignal): Promise<{ additions: number; files: number; patch: string; truncated: boolean }> {
+    const listed = await run(this.#runtime, git, ['ls-files', '--others', '--exclude-standard', '-z'], root, GIT_TIMEOUT_MS)
     if (listed.exitCode !== 0 || listed.lossy) return { additions: 0, files: 0, patch: '', truncated: listed.lossy }
     const paths = listed.stdout.split('\0').filter(path => path.length > 0)
     let additions = 0
@@ -897,8 +894,8 @@ export class RepositoryStatusService {
       // The caller is gone or the route budget elapsed: stop spawning.
       if (signal?.aborted === true) return { additions, files: paths.length, patch, truncated: true }
       const result = await run(this.#runtime, git, [
-        'diff', '--no-ext-diff', '--no-color', '--unified=3', '--numstat', '--patch', '--no-index', '--', '/dev/null', path,
-      ], cwd, GIT_TIMEOUT_MS, MAX_DIFF_BYTES)
+        ...PLAIN_NAMES, 'diff', '--no-ext-diff', '--no-color', '--unified=3', '--numstat', '--patch', '--no-index', '--', '/dev/null', path,
+      ], root, GIT_TIMEOUT_MS, MAX_DIFF_BYTES)
       if (result.exitCode !== 0 && result.exitCode !== 1) {
         truncated = true
         continue

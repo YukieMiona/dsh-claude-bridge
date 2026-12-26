@@ -8,7 +8,7 @@ import { ClaudeTeammatePanel, type ClaudeTeammatePanelInjected, type ClaudeTeamm
 import type { ClaudeCodeSettingsKey } from './locales.ts'
 import type { SnapshotSelectorHook } from '@deepseek-ai/dsh-client-ui-slots'
 import type { ClaudeTaskInfo } from '../events.ts'
-import type { ClaudeClientProjection } from './projection.ts'
+import { EMPTY_CLAUDE_PROJECTION, type ClaudeClientProjection } from './projection.ts'
 import { ClaudeTeamPanel } from './ClaudeTeamHeaderAction.tsx'
 import type { DshChild } from './dsh-children.ts'
 import { deriveTeam } from './team.ts'
@@ -148,8 +148,14 @@ type TabBodyProps<P> = Omit<P, 'closeDetails'> & ClaudeTabFace & {
   useTabInfo: UseSidebarRightTabInfo
 }
 
+/** The Host draws an open tab again after a page reload, before the first
+ *  snapshot of its session arrives. A panel closes its tab when there is
+ *  nothing to show, so it is not mounted until that is known. For the diff
+ *  this is later: the first snapshot can come before the repository is read. */
 export function ClaudeDiffTab({ useTabInfo, noteTab, ...panel }: TabBodyProps<ClaudeDiffPanelProps>) {
   const { closeDetails, params } = useClaudeTab(useTabInfo, noteTab)
+  const known = panel.useClaudeProjection(value => value !== EMPTY_CLAUDE_PROJECTION && !(value.owned && value.repository === undefined))
+  if (!known) return null
   return <ClaudeDiffPanel
     {...panel}
     closeDetails={closeDetails}
@@ -159,6 +165,8 @@ export function ClaudeDiffTab({ useTabInfo, noteTab, ...panel }: TabBodyProps<Cl
 
 export function ClaudePlanTab({ useTabInfo, noteTab, ...panel }: TabBodyProps<ClaudePlanPanelProps>) {
   const { closeDetails } = useClaudeTab(useTabInfo, noteTab)
+  const known = panel.useClaudeProjection(value => value !== EMPTY_CLAUDE_PROJECTION)
+  if (!known) return null
   return <ClaudePlanPanel {...panel} closeDetails={closeDetails} />
 }
 

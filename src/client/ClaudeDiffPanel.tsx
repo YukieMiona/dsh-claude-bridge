@@ -17,7 +17,7 @@ import { branchLabel, repositoryLabel } from './branch-label.ts'
 import type { ClaudeCodeSettingsKey } from './locales.ts'
 import type { ClaudeClientProjection } from './projection.ts'
 import { useActionToast } from './action-toast.tsx'
-import { executeRepositoryAction, generateCommitMessage, generatePullRequestText, loadRepositoryActionPreview } from './repository-action-api.ts'
+import { RepositoryActionClientError, executeRepositoryAction, generateCommitMessage, generatePullRequestText, loadRepositoryActionPreview } from './repository-action-api.ts'
 import {
   composeCommentsPrompt,
   loadMentionableUsers,
@@ -493,6 +493,9 @@ function DiffFileSection({
 
 interface ActionDialogState {
   readonly action: RepositoryActionKind
+  /** The checkout that the dialog was opened for. The panel can fall back to
+   *  another one while the dialog is open, when this one leaves the list. */
+  readonly root: string | undefined
   readonly preview?: RepositoryActionPreview
   readonly loading: boolean
   readonly submitting: boolean
@@ -584,7 +587,7 @@ export function ClaudeDiffPanel({ useClaudeProjection, t, sessionId, closeDetail
   const [prBody, setPrBody] = useState('')
   const [baseBranch, setBaseBranch] = useState('')
   const [draft, setDraft] = useState(true)
-  const [commentEditor, setCommentEditor] = useState<{ path: string } & ReviewCommentAnchor>()
+  const [commentEditor, setCommentEditor] = useState<{ path: string; root: string | undefined } & ReviewCommentAnchor>()
   const [commentDraft, setCommentDraft] = useState('')
   const [commentBusy, setCommentBusy] = useState(false)
   const [commentError, setCommentError] = useState<string>()
@@ -660,10 +663,20 @@ export function ClaudeDiffPanel({ useClaudeProjection, t, sessionId, closeDetail
     actionController.current = undefined
     setDialog(undefined)
   }, [dialog?.submitting])
+  /** What a failed request changes in the dialog. The files can have moved
+   *  since the dialog listed them: then it gets the new list, because every
+   *  try with the old one is refused. */
+  const failure = useCallback(async (error: unknown, root: string | undefined, signal?: AbortSignal): Promise<Pick<ActionDialogState, 'preview' | 'error'>> => {
+    if (error instanceof RepositoryActionClientError && error.code === 'repository-changed') {
+      const preview = await loadRepositoryActionPreview(sessionId, signal, root).catch(() => undefined)
+      if (preview !== undefined) return { preview, error: t('diffFilesChanged') }
+    }
+    return { error: error instanceof Error ? error.message : t('diffActionFailed') }
+  }, [sessionId, t])
   const openAction = useCallback((action: RepositoryActionKind) => {
     actionController.current?.abort()
     setMenuOpen(false)
-    setDialog({ action, loading: true, submitting: false })
+    setDialog({ action, root, loading: true, submitting: false })
     setMessage('')
     setPrTitle('')
     setPrBody('')
@@ -674,10 +687,10 @@ export function ClaudeDiffPanel({ useClaudeProjection, t, sessionId, closeDetail
     void loadRepositoryActionPreview(sessionId, controller.signal, root).then(async preview => {
       setIncludeUnstaged(preview.hasUnstaged || preview.hasUntracked)
       if (action === 'push') {
-        setDialog({ action, preview, loading: false, submitting: false })
+        setDialog({ action, root, preview, loading: false, submitting: false })
         return
       }
-      setDialog({ action, preview, loading: true, submitting: false })
+      setDialog({ action, root, preview, loading: true, submitting: false })
       // The dialog is usable while the text is being written, so the
       // generated text only fills fields nobody has typed into, and lands on
       // whatever state the dialog reached in the meantime.
@@ -697,10 +710,11 @@ export function ClaudeDiffPanel({ useClaudeProjection, t, sessionId, closeDetail
         setMessage(current => (current.trim() === '' ? generated : current))
       }
       setDialog(current => (current === undefined ? current : { ...current, loading: false }))
-    }).catch(error => {
-      if (!controller.signal.aborted) setDialog({ action, loading: false, submitting: false, error: error instanceof Error ? error.message : t('diffActionFailed') })
+    }).catch(async error => {
+      const failed = await failure(error, root, controller.signal)
+      if (!controller.signal.aborted) setDialog(current => (current === undefined ? current : { ...current, loading: false, ...failed }))
     })
-  }, [root, sessionId, t])
+  }, [failure, root, sessionId])
   const confirm = useCallback(async () => {
     if (dialog?.preview === undefined || (dialog.action !== 'push' && message.trim().length === 0)) return
     const { error: _error, ...pending } = dialog
@@ -712,16 +726,17 @@ export function ClaudeDiffPanel({ useClaudeProjection, t, sessionId, closeDetail
         message,
         includeUnstaged,
         ...(dialog.action === 'create-pr' ? { prTitle, prBody, ...(baseBranch.trim() === '' ? {} : { baseBranch }), draft } : {}),
-      }, root)
+      }, dialog.root)
       report(result.pullRequestUrl === undefined
         ? t(dialog.action === 'push' ? 'diffPushCompleted' : 'diffCommitCompleted', { commit: result.commit.slice(0, 8) })
         : t('diffPrCompleted'))
       setDialog(undefined)
     } catch (error) {
       const completedCommit = typeof error === 'object' && error !== null && 'commit' in error && typeof error.commit === 'string' ? error.commit : undefined
-      setDialog({ ...dialog, submitting: false, error: error instanceof Error ? error.message : t('diffActionFailed'), ...(completedCommit === undefined ? {} : { commit: completedCommit }) })
+      const failed = await failure(error, dialog.root)
+      setDialog(current => (current === undefined ? current : { ...current, submitting: false, ...failed, ...(completedCommit === undefined ? {} : { commit: completedCommit }) }))
     }
-  }, [baseBranch, dialog, draft, includeUnstaged, message, prBody, prTitle, report, root, sessionId, t])
+  }, [baseBranch, dialog, draft, failure, includeUnstaged, message, prBody, prTitle, report, sessionId, t])
   // Discarding work cannot be undone, so the file count comes from a fresh
   // preview, the reader confirms it in the panel's own dialog, and the revert
   // runs against that exact fingerprint: a tree that moved in between is
@@ -767,10 +782,10 @@ export function ClaudeDiffPanel({ useClaudeProjection, t, sessionId, closeDetail
   }, [report, revertDialog, root, sessionId, t])
   const reverting = revertDialog !== undefined
   const openCommentEditor = useCallback((path: string, anchor: ReviewCommentAnchor) => {
-    setCommentEditor({ path, ...anchor })
+    setCommentEditor({ path, root, ...anchor })
     setCommentDraft('')
     setCommentError(undefined)
-  }, [])
+  }, [root])
   const closeCommentEditor = useCallback(() => {
     setCommentEditor(undefined)
     setCommentDraft('')
@@ -787,6 +802,7 @@ export function ClaudeDiffPanel({ useClaudeProjection, t, sessionId, closeDetail
         ...(commentEditor.startLine === undefined ? {} : { startLine: commentEditor.startLine }),
         side: commentEditor.side,
         text: commentDraft.trim(),
+        ...(commentEditor.root === undefined ? {} : { root: commentEditor.root }),
       })
       setLocalComments(list => [...list, created])
       closeCommentEditor()
@@ -819,13 +835,14 @@ export function ClaudeDiffPanel({ useClaudeProjection, t, sessionId, closeDetail
       return kept.length === previous.size ? previous : new Set(kept)
     })
   }, [projection.reviewComments])
+  // Two checkouts can hold the same path, so a comment shows only on its own.
   const reviewComments = useMemo(() => {
     const merged = new Map<string, ReviewComment>()
     for (const comment of projection.reviewComments ?? []) merged.set(comment.id, comment)
     for (const comment of localComments) merged.set(comment.id, comment)
     for (const id of removedCommentIds) merged.delete(id)
-    return [...merged.values()]
-  }, [localComments, projection.reviewComments, removedCommentIds])
+    return [...merged.values()].filter(comment => comment.root === root)
+  }, [localComments, projection.reviewComments, removedCommentIds, root])
   const targets = useMemo(() => reviewTargets(files, reviewComments, ghThreads), [files, ghThreads, reviewComments])
   // Comments come and go while the panel is open; a cursor past the end would
   // otherwise report "5/3".
@@ -1004,7 +1021,7 @@ export function ClaudeDiffPanel({ useClaudeProjection, t, sessionId, closeDetail
               onReplyToThread={replyToThread}
               onThreadResolvedChange={changeThreadResolved}
               onSendThreadToAi={submitPrompt === undefined ? undefined : thread => { submitPrompt(composeCommentsPrompt([thread])) }}
-              editorAnchor={commentEditor !== undefined && commentEditor.path === file.path ? commentEditor : undefined}
+              editorAnchor={commentEditor !== undefined && commentEditor.root === root && commentEditor.path === file.path ? commentEditor : undefined}
               editorNode={commentEditorNode}
               onOpenEditor={anchor => openCommentEditor(file.path, anchor)}
               onRemoveComment={removeComment}

@@ -42,6 +42,10 @@ function runtime(results: Result[]) {
   }
 }
 
+/** What Git says of a branch whose upstream has the same name. */
+const published: Result = { stdout: 'refs/heads/feature/actions\torigin\torigin\n' }
+const push = (...options: readonly string[]) => ['C:/bin/git.exe', 'push', ...options, 'origin', 'refs/heads/feature/actions:refs/heads/feature/actions']
+
 const previewResults = (status = ' M src/a.ts\n?? src/new.ts\n?? nested/WARP.md\n'): Result[] => [
   { stdout: 'C:/repo\n' },
   { stdout: 'feature/actions\n' },
@@ -49,7 +53,7 @@ const previewResults = (status = ' M src/a.ts\n?? src/new.ts\n?? nested/WARP.md\
   { stdout: status },
   { stdout: '' },
   { stdout: 'diff --git a/src/a.ts b/src/a.ts\n@@ -1 +1 @@\n-old\n+new\n' },
-  { stdout: 'origin/feature/actions\n' },
+  published,
   { stdout: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\tUpdate repository actions\n' },
 ]
 
@@ -315,7 +319,7 @@ describe('repository action service', () => {
     const fake = runtime([
       ...previewResults(''),
       ...previewResults(''),
-      { stdout: 'origin/feature/actions\n' },
+      published,
       { stdout: '' },
     ])
     const invalidated = vi.fn()
@@ -325,7 +329,7 @@ describe('repository action service', () => {
       action: 'push', fingerprint: initial.fingerprint, message: '', includeUnstaged: false,
     })).resolves.toEqual({ commit: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', pushed: true })
     expect(fake.spawn.mock.calls.some(call => call[0].argv.includes('commit'))).toBe(false)
-    expect(fake.spawn.mock.calls.at(-1)?.[0].argv).toEqual(['C:/bin/git.exe', 'push'])
+    expect(fake.spawn.mock.calls.at(-1)?.[0].argv).toEqual(push())
     expect(invalidated).toHaveBeenCalledWith('C:/repo')
   })
 
@@ -333,7 +337,7 @@ describe('repository action service', () => {
     const fake = runtime([
       ...previewResults(''),
       ...previewResults(''),
-      { stdout: 'origin/feature/actions\n' },
+      published,
       { stdout: '' },
       { stdout: 'https://github.com/owner/repo/pull/7\n' },
     ])
@@ -359,16 +363,19 @@ describe('repository action service', () => {
       { stdout: '', exitCode: 1 },
       { stdout: '' },
       { stdout: 'cccccccccccccccccccccccccccccccccccccccc\n' },
-      { stdout: '', exitCode: 1 },
-      { stdout: '', stderr: 'private remote details', exitCode: 1 },
+      { stdout: '\t\t\n' },
+      // No push remote is set, and origin exists.
+      { stdout: '', exitCode: 1 }, { stdout: '', exitCode: 1 }, { stdout: '', exitCode: 1 }, { stdout: 'origin\n' },
+      { stdout: '', stderr: 'fatal: the remote end hung up unexpectedly\n', exitCode: 1 },
     ])
     const service = new RepositoryActionService(fake, async () => 'claude')
     const initial = await service.preview('C:/repo')
     await expect(service.execute('C:/repo', {
       action: 'commit-push', fingerprint: initial.fingerprint, message: 'Update files', includeUnstaged: false,
-    })).rejects.toEqual(expect.objectContaining({ code: 'push-failed', commit: 'cccccccccccccccccccccccccccccccccccccccc' }))
-    const push = fake.spawn.mock.calls.at(-1)?.[0].argv
-    expect(push).toEqual(['C:/bin/git.exe', 'push', '--set-upstream', 'origin', 'feature/actions'])
+    })).rejects.toEqual(expect.objectContaining({
+      code: 'push-failed', message: 'fatal: the remote end hung up unexpectedly', commit: 'cccccccccccccccccccccccccccccccccccccccc',
+    }))
+    expect(fake.spawn.mock.calls.at(-1)?.[0].argv).toEqual(push('--set-upstream'))
   })
 
   it('requires a PR description containing only Summary and Changes', async () => {
@@ -377,7 +384,7 @@ describe('repository action service', () => {
       ...previewResults('M  src/a.ts\n'),
       { stdout: '' }, { stdout: '' }, { stdout: '', exitCode: 1 }, { stdout: '' },
       { stdout: 'dddddddddddddddddddddddddddddddddddddddd\n' },
-      { stdout: 'origin/feature/actions\n' }, { stdout: '' },
+      published, { stdout: '' },
     ])
     const service = new RepositoryActionService(fake, async () => 'claude')
     const initial = await service.preview('C:/repo')
@@ -405,6 +412,24 @@ describe('repository pull request merge', () => {
     const command = fake.spawn.mock.calls.at(-1)?.[0]
     expect(command).toMatchObject({ cwd: 'C:/repo', argv: ['C:/bin/gh.exe', 'pr', 'merge', '--squash'] })
     expect(invalidated).toHaveBeenCalledWith('C:/repo')
+  })
+
+  it.each(['git', 'gh'])('finds %s when it is installed after a failed action', async tool => {
+    const refused = tool === 'gh' ? [...previewResults(), ...previewResults()] : []
+    const fake = runtime([...refused, ...previewResults(), ...previewResults(), { stdout: '' }])
+    let installed = false
+    fake.resolveExecutable.mockImplementation(async (name: string) => {
+      if (name === tool && !installed) throw new Error('not found')
+      return `C:/bin/${name}.exe`
+    })
+    const service = new RepositoryActionService(fake, async () => 'claude', vi.fn())
+    const merge = async () => {
+      const { fingerprint } = await service.preview('C:/repo')
+      return await service.execute('C:/repo', { action: 'merge-pr', fingerprint, message: '', includeUnstaged: false, mergeMethod: 'squash' })
+    }
+    await expect(merge()).rejects.toThrow(tool === 'gh' ? 'GitHub CLI is unavailable.' : 'not found')
+    installed = true
+    await expect(merge()).resolves.toMatchObject({ pushed: true })
   })
 
   it('merges as an administrator when asked, bypassing branch protection', async () => {
@@ -457,18 +482,23 @@ describe('repository branch update', () => {
   const head = 'a'.repeat(40)
   const merged = 'c'.repeat(40)
 
-  const updateResults = () => [
+  /** The branch is still as the preview read it. */
+  const unchanged: Result = { stdout: `${head}\nrefs/heads/feature/actions\n` }
+  /** What comes before a rebase: the commit on the remote is in the branch, and a push of it would pass. */
+  const mayRebase: readonly Result[] = [published, { stdout: `${head}\n` }, { stdout: '' }, published, { stdout: '' }, unchanged]
+  const updateResults = (before: readonly Result[]) => [
     ...previewResults(''),
     ...previewResults(''),
     { stdout: '' },
+    ...before,
     { stdout: '' },
     { stdout: `${merged}\n` },
-    { stdout: 'origin/feature/actions\n' },
+    published,
     { stdout: '' },
   ]
 
-  it('rebases onto the base branch by default and pushes with --force-with-lease', async () => {
-    const fake = runtime(updateResults())
+  it('rebases onto the base branch by default and replaces only the commit it knows on the remote', async () => {
+    const fake = runtime(updateResults(mayRebase))
     const service = new RepositoryActionService(fake, async () => 'claude')
     const preview = await service.preview('C:/repo')
     await expect(service.execute('C:/repo', {
@@ -477,11 +507,11 @@ describe('repository branch update', () => {
     const argv = fake.spawn.mock.calls.map(call => call[0].argv)
     expect(argv).toContainEqual(['C:/bin/git.exe', 'fetch', 'origin', '--', 'master'])
     expect(argv).toContainEqual(['C:/bin/git.exe', 'rebase', '--', 'origin/master'])
-    expect(argv.at(-1)).toEqual(['C:/bin/git.exe', 'push', '--force-with-lease'])
+    expect(argv.at(-1)).toEqual(push(`--force-with-lease=refs/heads/feature/actions:${head}`))
   })
 
   it('merges the base branch and pushes the merge commit when asked to merge', async () => {
-    const fake = runtime(updateResults())
+    const fake = runtime(updateResults([unchanged]))
     const service = new RepositoryActionService(fake, async () => 'claude')
     const preview = await service.preview('C:/repo')
     await expect(service.execute('C:/repo', {
@@ -489,7 +519,7 @@ describe('repository branch update', () => {
     })).resolves.toEqual({ commit: merged, pushed: true })
     const argv = fake.spawn.mock.calls.map(call => call[0].argv)
     expect(argv).toContainEqual(['C:/bin/git.exe', 'merge', '--no-edit', '--', 'origin/master'])
-    expect(argv.at(-1)).toEqual(['C:/bin/git.exe', 'push'])
+    expect(argv.at(-1)).toEqual(push())
   })
 
   it.each([
@@ -500,6 +530,7 @@ describe('repository branch update', () => {
       ...previewResults(''),
       ...previewResults(''),
       { stdout: '' },
+      ...mayRebase,
       { stdout: '', exitCode: 1 },
       { stdout: 'src/a.ts\0src/b.ts\0' },
     ])
@@ -531,6 +562,9 @@ describe('repository branch update', () => {
 
 describe('stopped operation resolution', () => {
   const head = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+  const remoteTip = 'a'.repeat(40)
+  /** What Git says of the remote branch before the rebase goes on. */
+  const lease: readonly Result[] = [published, { stdout: `${remoteTip}\n` }, { stdout: '' }]
 
   async function rebaseDir(): Promise<string> {
     const gitDir = await mkdtemp(join(tmpdir(), 'dsh-claude-gitdir-'))
@@ -544,10 +578,11 @@ describe('stopped operation resolution', () => {
     const fake = runtime([
       { stdout: `C:/repo\n${gitDir}\n` },
       { stdout: '' },
+      ...lease,
       { stdout: '' },
       { stdout: `${head}\n` },
       { stdout: 'feature/actions\n' },
-      { stdout: 'origin/feature/actions\n' },
+      published,
       { stdout: '' },
     ])
     const service = new RepositoryActionService(fake, async () => 'claude')
@@ -555,8 +590,9 @@ describe('stopped operation resolution', () => {
     await expect(service.execute('C:/repo', {
       action: 'resolve-continue', fingerprint: '', message: '', includeUnstaged: false, push: true,
     })).resolves.toEqual({ commit: head, pushed: true })
-    expect(fake.spawn.mock.calls[2]?.[0].argv).toEqual(['C:/bin/git.exe', '-c', 'core.editor=true', 'rebase', '--continue'])
-    expect(fake.spawn.mock.calls[6]?.[0].argv).toEqual(['C:/bin/git.exe', 'push', '--force-with-lease'])
+    const argv = fake.spawn.mock.calls.map(call => call[0].argv)
+    expect(argv).toContainEqual(['C:/bin/git.exe', '-c', 'core.editor=true', 'rebase', '--continue'])
+    expect(argv.at(-1)).toEqual(push(`--force-with-lease=refs/heads/feature/actions:${remoteTip}`))
   })
 
   it('refuses to continue while paths are still unmerged', async () => {
@@ -578,6 +614,7 @@ describe('stopped operation resolution', () => {
     const fake = runtime([
       { stdout: `C:/repo\n${gitDir}\n` },
       { stdout: '' },
+      ...lease,
       { stdout: '', exitCode: 1 },
       { stdout: 'src/b.ts\0' },
       { stdout: `${head}\n` },
