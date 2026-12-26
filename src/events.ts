@@ -151,10 +151,15 @@ const MAX_ARRAY_ITEMS = 40
 const MAX_OBJECT_KEYS = 60
 export const REDACTED = '[REDACTED]'
 export const TRUNCATED = '…[truncated]'
+
 const SECRET_ASSIGNMENT = /((?:password|passwd|secret|token|api[_-]?key|authorization|credential|private[_-]?key|session[_-]?key)\s*(?:=|:)\s*)(?:"[^"]*"|'[^']*'|[^\s,;&]+)/giu
 const BEARER_TOKEN = /(\bbearer\s+)[A-Za-z0-9._~+/=-]+/giu
 const PREFIXED_TOKEN = /\b(?:sk-(?:ant-|proj-)?|xox[baprs]-|ghp_|github_pat_)[A-Za-z0-9_-]{8,}/giu
-const JWT_TOKEN = /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/gu
+
+// Consume a failed header too: every later -eyJ in it faces the same two segments.
+// Retrying from each such start makes a single long header quadratic.
+const JWT_CANDIDATE = /\beyJ[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b)?/gu
+
 /**
  * The scheme is bounded on purpose. Unbounded, this pattern is quadratic on any
  * long unbroken run that is not a URL: at every offset the greedy scheme run
@@ -174,7 +179,7 @@ export function boundText(value: string, maxChars: number): string {
 export function redactText(value: string, maxChars = MAX_DETAIL_CHARS): string {
   return boundText(
     value
-      .replace(JWT_TOKEN, REDACTED)
+      .replace(JWT_CANDIDATE, (match, suffix: string | undefined) => suffix ? REDACTED : match)
       .replace(PREFIXED_TOKEN, REDACTED)
       .replace(BEARER_TOKEN, `$1${REDACTED}`)
       .replace(URL_USERINFO, `$1${REDACTED}@`)
