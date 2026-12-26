@@ -631,21 +631,30 @@ export class ClaudeCodeAdapter extends LlmAdapter {
     /** The text block Claude's prose streams into as it arrives (native
      *  renderer), with what it holds and whether a segment ended since. */
     let live: { index: number; text: string; broken: boolean } | undefined
-    /** Stream one piece of prose into the live block, opening it first. */
+    // The Host freezes each block at its first end. Leave thinking and the
+    // text before it open until the segment goes to rows or to the answer.
+    const held: { index: number; type: 'text' | 'reasoning'; text: string }[] = []
+    function* closeHeld(keep: boolean): Generator<StreamChunk> {
+      for (const { index, type, text } of held.splice(0)) {
+        yield { type: 'block-end', index, block: { type, text: keep ? text : '' } }
+      }
+    }
     let nextLive = 0
-    /** Wait until the next live piece may leave (LIVE_MS_PER_CHAR). */
-    const queue = events as { closed?: boolean; queued?: (match: (event: { type: string }) => boolean) => boolean }
-    /** A queued live-reset: the prose is drawn elsewhere now, so the rest of
-     *  the live pieces would only show it twice for a moment. Thinking queued
-     *  before the reset closes the prose above it, which is drawn only here. */
-    const dropLive = (): boolean => {
-      let next: string | undefined
+    const queue = events as { closed?: boolean; queued?: (match: (event: ClaudeTurnStreamEvent) => boolean) => boolean }
+    // Skip pieces already drawn in rows. A retraction clears only the last
+    // text block. Never look past a step boundary into another step's rows.
+    const dropLive = (thinking = false): boolean => {
+      let drop = false
+      let beforeThinking = thinking
       queue.queued?.(event => {
-        if (event.type !== 'live-reset' && event.type !== 'live-reasoning') return false
-        next = event.type
-        return true
+        if (event.type === 'live-reasoning') beforeThinking = true
+        if (event.type === 'live-reset') {
+          drop = event.retracted === undefined || !beforeThinking
+          return true
+        }
+        return event.type === 'blocks' || event.type === 'tool-calls'
       })
-      return next === 'live-reset'
+      return drop
     }
     /** Stopped: drain at once, so a Stop never waits behind the timers. */
     const hurry = (): boolean => signal?.aborted === true
@@ -727,6 +736,7 @@ export class ClaudeCodeAdapter extends LlmAdapter {
         if (event.type === 'tool-calls') {
           // Native steps: the step ends on Claude's calls; the loop runs the
           // proxies, and its next step resumes these events.
+          yield* closeHeld(true)
           yield* flushText()
           yield* endLive('')
           yield* closeOpened()
@@ -775,18 +785,19 @@ export class ClaudeCodeAdapter extends LlmAdapter {
           continue
         }
         if (event.type === 'live-reasoning') {
-          if (!native) continue
-          // Claude settled its thinking before the prose that follows it.
-          // Text already streaming stays as it is (the supervisor leaves it,
-          // and this thinking, out of the rows and final blocks); what
-          // follows starts a new block.
-          if (live !== undefined) yield* endLive(live.text)
+          if (!native || dropLive(true)) continue
+          if (live !== undefined) {
+            held.push({ index: live.index, type: 'text', text: live.text })
+            live = undefined
+          }
           yield* startBlock('reasoning')
-          yield { type: 'block-end', index: blockIndex, block: { type: 'reasoning', text: event.text } }
+          held.push({ index: blockIndex, type: 'reasoning', text: event.text })
+          yield { type: 'reasoning-delta', index: blockIndex, text: event.text }
           blockIndex += 1
           continue
         }
         if (event.type === 'live-reset') {
+          if (event.retracted === undefined) yield* closeHeld(false)
           yield* endLive('')
           // Without tool rows the same prose waits in the text buffer: cut
           // only the retracted tail (left there, a refused reply came back
@@ -804,6 +815,7 @@ export class ClaudeCodeAdapter extends LlmAdapter {
         if (event.type === 'blocks') {
           // Native tool rows: the final thinking and prose, already in
           // Claude's order (earlier segments went to the log as rows).
+          yield* closeHeld(true)
           yield* flushText()
           // Prose only, and all of it streamed: the live block keeps it, so
           // the answer is not drawn a second time and nothing remounts.
@@ -848,6 +860,7 @@ export class ClaudeCodeAdapter extends LlmAdapter {
           if (live !== undefined) live.broken = true
           continue
         }
+        yield* closeHeld(true)
         yield* endLive('')
         yield* closeOpened()
         completed = true
@@ -857,6 +870,7 @@ export class ClaudeCodeAdapter extends LlmAdapter {
     } catch (error) {
       if ((error as Error).name === 'AbortError') {
         completed = true
+        yield* closeHeld(true)
         yield* flushText()
         yield* endLive('')
         yield* closeOpened()

@@ -446,9 +446,8 @@ interface ActiveTurn {
   stepProse: ProseBlock[]
   /** With `rows`: thinking and prose since the last tool call, in order. */
   segment: ProseBlock[]
-  /** Prose blocks the live message already shows for good: thinking drawn
-   *  as it settled, and the text it closed. Rows and final blocks leave
-   *  them out, so nothing draws twice. */
+  /** Thinking and earlier text held open in the adapter. A row takes the
+   *  whole segment. A final message keeps these blocks in place. */
   liveDrawn: Set<ProseBlock>
   /** Text blocks the live block holds now (since it last ended). */
   liveText: Set<ProseBlock>
@@ -3713,9 +3712,9 @@ export class ClaudeSupervisor {
           // PLUGIN_DRAWN_TOOLS (Task, Agent, AskUserQuestion, Workflow) get
           // a call record instead, with their prose before it, so the card
           // draws in call order; without one it stays in the step's group.
-          const hostRow = active.rows?.call(message.toolUseId, message.toolName, message.input, rowProse(active)) === true
+          const hostRow = active.rows?.call(message.toolUseId, message.toolName, message.input, active.segment) === true
           if (hostRow) active.steps?.rowWritten(message.toolUseId)
-          const placed = hostRow ? 'row' : active.rows?.anchor(message.toolUseId, message.toolName, rowProse(active)) ?? 'none'
+          const placed = hostRow ? 'row' : active.rows?.anchor(message.toolUseId, message.toolName, active.segment) ?? 'none'
           if (placed !== 'none') {
             active.segment.length = 0
             this.#liveReset(active)
@@ -4300,7 +4299,7 @@ export class ClaudeSupervisor {
     // prose so far goes to the log now, as records and marked rows: the live
     // block is not saved, so a reload or another device showed nothing until
     // the turn ended, and a message sent meanwhile drew above it (2026-12-07).
-    if (active.rows !== undefined && active.segment.length > 0 && active.rows.settleProse(rowProse(active))) {
+    if (active.rows !== undefined && active.segment.length > 0 && active.rows.settleProse(active.segment)) {
       active.segment.length = 0
       this.#liveReset(active)
     }
@@ -4700,6 +4699,7 @@ export class ClaudeSupervisor {
   /** The live block ends empty: its prose is drawn elsewhere now. */
   #liveReset(active: ActiveTurn, retracted?: number): void {
     active.liveText.clear()
+    if (retracted === undefined) active.liveDrawn.clear()
     active.output.push(retracted === undefined ? { type: 'live-reset' } : { type: 'live-reset', retracted })
   }
 
@@ -4726,8 +4726,7 @@ export class ClaudeSupervisor {
       active.segment.push(block)
       if (type === 'text') active.liveText.add(block)
       if (type === 'reasoning') {
-        // The live block ends here with the text it holds: that text, and
-        // this thinking, stay in the step's own message.
+        // If the segment becomes the answer, the adapter keeps these blocks.
         for (const held of active.liveText) active.liveDrawn.add(held)
         active.liveText.clear()
         active.liveDrawn.add(block)
@@ -4743,7 +4742,7 @@ export class ClaudeSupervisor {
     // Prose held for a step that never went out ends the turn with the rest.
     if (active.stepProse.length > 0) active.segment.unshift(...active.stepProse.splice(0))
     if (active.rows === undefined || active.segment.length === 0) return
-    if (active.rows.prose(rowProse(active))) {
+    if (active.rows.prose(active.segment)) {
       active.segment.length = 0
       this.#liveReset(active)
     }
@@ -5231,12 +5230,6 @@ export class ClaudeSupervisor {
     }
     this.#notifyCapacityChange()
   }
-}
-
-/** The segment as a row or the final blocks carry it: without what the
- *  live message already shows, which would otherwise draw twice. */
-function rowProse(active: Pick<ActiveTurn, 'segment' | 'liveDrawn'>): ProseBlock[] {
-  return active.segment.filter(block => !active.liveDrawn.has(block))
 }
 
 /** The kind of the first output block, for `output-started`. */

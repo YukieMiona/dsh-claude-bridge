@@ -176,14 +176,14 @@ export class NativeToolRows {
    *  batch follows in the same tick: the blocks' rows, the announcement,
    *  then the call, so each record knows how far after it the call sits.
    *  Returns whether all were written; on a failure the rows draw themselves. */
-  #writeRecords(blocks: readonly ProseBlock[], turn: number, step: number, announced = true): boolean {
+  #writeRecords(blocks: readonly ProseBlock[], turn: number, step: number, target: 'tool' | 'card' | 'progress'): boolean {
     const record = this.#record
     if (record === undefined || blocks.length === 0) return false
     try {
       for (const [at, block] of blocks.entries()) {
-        // Records left after this one, then the rows, the announcement (none
-        // before a call record), the call.
-        const toCall = (blocks.length - at) + blocks.length + (announced ? 1 : 0)
+        // A tool has an announcement before its call. Progress has no call:
+        // use the last row so the next live chunk (row seq + 0.5) follows it.
+        const toCall = (blocks.length - at) + blocks.length + (target === 'tool' ? 1 : target === 'card' ? 0 : -1)
         record(PROSE_RECORD_TYPE, { turn, step, kind: block.type, text: block.text, toCall, at, of: blocks.length })
       }
       return true
@@ -245,7 +245,7 @@ export class NativeToolRows {
     const blocks = prose.filter(block => block.text.trim() !== '')
     // The record draws the block; the row stays for the model and the
     // loader, and on a reload it is claimed but not drawn again.
-    const recorded = this.#writeRecords(blocks, turn, step)
+    const recorded = this.#writeRecords(blocks, turn, step, 'tool')
     const proseRows = blocks.map((block, at) => ['assistant/message', {
       turn,
       step,
@@ -280,7 +280,7 @@ export class NativeToolRows {
     if (!this.#stepOpen || !PLUGIN_DRAWN_TOOLS.has(toolName) || this.#record === undefined || this.#anchored.has(toolUseId)) return 'none'
     const { turn, step } = this.#cursor()
     const blocks = prose.filter(block => block.text.trim() !== '')
-    const recorded = this.#writeRecords(blocks, turn, step, false)
+    const recorded = this.#writeRecords(blocks, turn, step, 'card')
     if (blocks.length > 0 && !recorded) return 'none'
     const drawn = blocks.length > 0 ? 'prose' : 'none'
     try {
@@ -308,7 +308,7 @@ export class NativeToolRows {
   }
 
   /** Write prose that no tool call follows yet (the turn waits on background
-   *  tasks) as records and marked rows, anchored just after the last row.
+   *  tasks) as records and marked rows, anchored at the last row.
    *  Returns whether the records were written; when not, nothing is written
    *  and the prose stays with the caller. */
   settleProse(prose: readonly ProseBlock[]): boolean {
@@ -316,7 +316,7 @@ export class NativeToolRows {
     const blocks = prose.filter(block => block.text.trim() !== '')
     if (blocks.length === 0) return true
     const { turn, step } = this.#cursor()
-    if (!this.#writeRecords(blocks, turn, step, false)) return false
+    if (!this.#writeRecords(blocks, turn, step, 'progress')) return false
     try {
       this.#session.append(blocks.map((block, at) => ['assistant/message', {
         turn,

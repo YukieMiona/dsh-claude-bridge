@@ -1,3 +1,4 @@
+import type { MutableSessionEventSource, SessionEventSource } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { ChatConversationViewNode } from '@deepseek-ai/dsh-client-ui-chat/client'
 import type { ConversationMatch, ConversationNodeDefinition } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type { TurnTailOwnerProps } from '@deepseek-ai/dsh-client-ui-chat/client'
@@ -1048,6 +1049,27 @@ function proseOf(event: ProseEvent): ClaudeProseState | undefined {
   if ((block?.type !== 'text' && block?.type !== 'reasoning') || typeof block.text !== 'string') return undefined
   const hidden = typeof mark === 'object' && (mark as { record?: unknown }).record === true
   return { anchorSeq: proseAnchor(event.seq, mark), block: { kind: block.type, text: block.text }, hidden }
+}
+
+/** The Host keeps the first visible chunk's position even after an empty
+ *  block-end. When records take over, retire their prefix with the Host's
+ *  settlement operation. The next chunk starts a fresh live anchor
+ *  on the same assistant node. A replay already gives chunks new positions. */
+export function watchClaudeProse(source: SessionEventSource): () => void {
+  const feed = source as SessionEventSource & Partial<Pick<MutableSessionEventSource, 'settleAssistant'>>
+  if (typeof feed.settleAssistant !== 'function') return () => {}
+  return feed.subscribe(() => {
+    const window = feed.getSnapshot()
+    if (window.change.kind !== 'append') return
+    for (const { event } of window.change.entries) {
+      if ((event.type as string) !== PROSE_RECORD_TYPE || proseOf(event) === undefined) continue
+      const { turn, step, at } = event.data as unknown as Record<string, unknown>
+      if (at !== 0) continue
+      const live = window.entries.find(entry => entry.type === 'transient' && entry.event.seq < event.seq
+        && entry.event.data.turn === turn && entry.event.data.step === step)
+      if (live?.type === 'transient') feed.settleAssistant?.(live.event.data.attemptId)
+    }
+  })
 }
 
 /** Claude's thinking and prose between the Host's tool cards. The Host keeps
