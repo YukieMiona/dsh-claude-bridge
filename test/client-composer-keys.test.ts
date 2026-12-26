@@ -304,6 +304,21 @@ describe('prompt history reads', () => {
     expect((await all(history, 's0')).slice(0, 3)).toEqual(['s0', 's39', 's38'])
   })
 
+  it('keeps what a session said before while the Host does not give it again', async () => {
+    let down = false
+    const page = vi.fn(async (sessionId: string) => {
+      if (sessionId === 's39' && down) throw new Error('timeout')
+      return [userEvent(sessionId, Number(sessionId.slice(1)))]
+    })
+    let list = rows
+    const history = new PromptHistory({ rows: () => list, page })
+    await all(history, 's0')
+    down = true
+    list = rows.map(row => row.sessionId === 's39' ? { ...row, updatedAt: 100 } : row)
+    for (const _round of ['first', 'second']) expect((await all(history, 's0')).slice(0, 3)).toEqual(['s0', 's39', 's38'])
+    expect(page.mock.calls.filter(call => call[0] === 's39')).toHaveLength(3)
+  })
+
   it('lists newest first in a step, folds a repeat, and stops at the prompt limit', async () => {
     const page = async (sessionId: string) => sessionId === 's1'
       ? [userEvent('older', 1), userEvent('again', 6), userEvent('again', 7)]
