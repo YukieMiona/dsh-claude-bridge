@@ -32,7 +32,7 @@ import { ClaudeWorkingDock, type ClaudeWorkingDockInjected } from './ClaudeWorki
 import { ClaudeCompactCard, type ClaudeCompactCardInjected } from './ClaudeCompactCard.tsx'
 import { ClaudeReviewComments, type ClaudeReviewCommentsInjected } from './ClaudeReviewComments.tsx'
 import { CLAUDE_TAB_KINDS, registerClaudeSidebarTabs } from './sidebar-tabs.tsx'
-import { dshChildrenHook } from './dsh-children.ts'
+import { dshChildrenHook, type ChildModelStore } from './dsh-children.ts'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar-right/client'
 import { ClaudeSelectionAsk } from './ClaudeSelectionAsk.tsx'
 import { claudeBootCheckFindings } from './boot-check.ts'
@@ -368,9 +368,15 @@ export function apply(ctx: Context): void {
     childStatus = (inner.get('uiSession') as { sessionStatus?: ChildStatusTable } | undefined)?.sessionStatus
     inner.effect(() => () => { childStatus = undefined }, 'dsh-claude: subagent status table')
   })
+  let childModels: ChildModelStore | undefined
+  if (sessions !== undefined && typeof document !== 'undefined') ctx.inject(['modelDirectories'], inner => {
+    childModels = (inner.get('modelDirectories') as { catalogState?: ChildModelStore } | undefined)?.catalogState
+    inner.effect(() => () => { childModels = undefined }, 'dsh-claude: subagent model catalog')
+  })
   const useDshChildren = dshChildrenHook(
     sessions?.list as unknown as Parameters<typeof dshChildrenHook>[0],
     () => childStatus,
+    () => childModels,
   )
   const sidebarTabs = registerClaudeSidebarTabs(ctx, {
     t,
