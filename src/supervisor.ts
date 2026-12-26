@@ -121,11 +121,12 @@ const ENDS_THAT_SPARE_A_QUESTION: ReadonlySet<string | undefined> = new Set([
 export const CLAUDE_FOREGROUND_BASH_BACKGROUND_MS = 5 * 60_000
 /** How long a request to move a command to the background may go unanswered. */
 export const CLAUDE_BACKGROUND_REQUEST_TIMEOUT_MS = 8_000
-/** Bound on messages steered into one turn, so a misbehaving caller cannot
- *  grow the ownership set without limit. A long turn that waits on DSH
- *  subagents takes two notices per child, so 16 ran out. A message past the
- *  bound is not lost: it opens the next turn. */
-export const MAX_STEERED_PROMPTS_PER_TURN = 64
+/** Bound on steered messages that Claude has not read yet, so a misbehaving
+ *  caller cannot fill the CLI's input without limit. It does not count the
+ *  messages of the whole turn: a turn of two hours with subagents took 64, and
+ *  from then on each notice waited for its end. A message past the bound is
+ *  not lost: it opens the next turn. */
+export const MAX_UNREAD_STEERED_PROMPTS = 64
 
 /** DSH message ids kept per Claude session (see #received). */
 const MAX_STEERED_MESSAGE_IDS = 500
@@ -466,11 +467,12 @@ interface ActiveTurn {
    *  steered message delivered into it while it ran. A result naming one of
    *  these is this turn's own; anything else is stale or a protocol violation. */
   ownedPromptUuids: Set<string>
-  /** Messages steered into this turn. The steering bound counts these, not
-   *  ownedPromptUuids: a turn reattached after a restart inherits every prompt
-   *  the process had open, and on 2026-12-10 that alone shut steering off,
-   *  so a subagent's notice waited for a turn that a /goal kept from ending. */
-  steeredCount: number
+  /** Messages steered into this turn that Claude has not read (`#acknowledge`).
+   *  The steering bound counts these, not ownedPromptUuids: a turn reattached
+   *  after a restart inherits every prompt the process had open, and on
+   *  2026-12-10 that alone shut steering off, so a subagent's notice waited
+   *  for a turn that a /goal kept from ending. */
+  unreadSteered: Set<string>
   deferredForGateway?: Set<string>
   /** `preparing`: DSH shows the turn, but it gave Claude nothing yet and draws
    *  nothing that Claude does (`claudeWorks`). The prompt goes out seconds
@@ -1312,7 +1314,7 @@ export class ClaudeSupervisor {
     if (entry === undefined || active === undefined || entry.state !== 'running' || active.aborted) return false
     // Claude would read the message before the prompt of the turn.
     if (active.phase === 'preparing') return false
-    return active.steeredCount < MAX_STEERED_PROMPTS_PER_TURN
+    return active.unreadSteered.size < MAX_UNREAD_STEERED_PROMPTS
   }
 
   #loop(sessionId: string): LoopState {
@@ -1865,7 +1867,7 @@ export class ClaudeSupervisor {
     if (goal?.kind === 'set') this.#goals.set(sessionId, { condition: goal.condition, setAt: Date.now(), rounds: 0 })
     else if (goal?.kind === 'clear') this.#goals.delete(sessionId)
     active.ownedPromptUuids.add(uuid)
-    active.steeredCount += 1
+    active.unreadSteered.add(uuid)
     active.promptSent = true
     entry.sentPrompts.add(uuid)
     this.#writePrompt(entry, prompt, uuid)
@@ -1937,6 +1939,7 @@ export class ClaudeSupervisor {
    *  the same session reads it from there. Before that, the prompt lives
    *  only in this process's input queue and dies with it (S8). */
   #acknowledge(entry: SupervisorEntry, uuid: string): void {
+    entry.active?.unreadSteered.delete(uuid)
     const ids = entry.pendingIds.get(uuid)
     if (ids === undefined || entry.claudeSessionId === undefined) return
     entry.pendingIds.delete(uuid)
@@ -2471,7 +2474,7 @@ export class ClaudeSupervisor {
       output: new AsyncQueue<ClaudeTurnStreamEvent>(),
       promptUuid,
       ownedPromptUuids: new Set(),
-      steeredCount: 0,
+      unreadSteered: new Set(),
       phase: 'preparing',
       sawActivity: false,
       sawTextDelta: false,

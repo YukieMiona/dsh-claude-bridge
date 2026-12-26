@@ -38,7 +38,7 @@ import {
   ClaudeProcessLimitError,
   ClaudeSupervisor,
   ClaudeTurnBusyError,
-  MAX_STEERED_PROMPTS_PER_TURN,
+  MAX_UNREAD_STEERED_PROMPTS,
   PLAN_MODE_HANDOFF_PROMPT,
   SYSTEM_PROMPT_APPEND,
   systemPromptAppend,
@@ -2429,7 +2429,7 @@ describe('Claude supervisor', () => {
     const runtime = supervisor(transport.create)
     const output = await runtime.runTurn({ agent: owner.agent, prompt: 'long task' })
     transport.queries[0]!.push(init())
-    for (let index = 0; index < MAX_STEERED_PROMPTS_PER_TURN; index += 1) {
+    for (let index = 0; index < MAX_UNREAD_STEERED_PROMPTS; index += 1) {
       expect(runtime.deliverSteering('dsh-session-1', `notice ${index}`)).toBe('delivered')
     }
     await runtime.dispose()
@@ -2438,7 +2438,7 @@ describe('Claude supervisor', () => {
     const next = new ClaudeSidecarRepository({ root: sidecarRoots.at(-1)! })
     await next.appendActivity('dsh-session-1', { kind: 'status', phase: 'completed', title: 'first row after the reload', turn: 2, step: 1, ordinal: 0 })
     const { activities } = await next.read('dsh-session-1')
-    expect(activities.filter(row => row.kind === 'steering')).toHaveLength(MAX_STEERED_PROMPTS_PER_TURN)
+    expect(activities.filter(row => row.kind === 'steering')).toHaveLength(MAX_UNREAD_STEERED_PROMPTS)
     expect(activities.at(-1)?.title).toBe('first row after the reload')
   })
 
@@ -3793,12 +3793,12 @@ describe('Claude supervisor', () => {
     const query = transport.queries[0]!
     query.push(init())
     expect(runtime.canSteer('dsh-session-1')).toBe(true)
-    // The bound counts the messages steered into this turn, not the prompts
-    // the turn owns: a reattached turn inherits those (2026-12-10).
-    for (let index = 0; index < MAX_STEERED_PROMPTS_PER_TURN; index += 1) {
+    // The bound counts the steered messages that Claude did not read, not the
+    // prompts the turn owns: a reattached turn inherits those (2026-12-10).
+    for (let index = 0; index < MAX_UNREAD_STEERED_PROMPTS; index += 1) {
       expect(runtime.deliverSteering('dsh-session-1', `steer ${index}`)).toBe('delivered')
     }
-    // The ownership set is bounded: past the cap the caller keeps its message.
+    // Past the bound the caller keeps its message.
     expect(runtime.canSteer('dsh-session-1')).toBe(false)
     expect(runtime.deliverSteering('dsh-session-1', 'one too many')).toBe('unavailable')
     // At its bound the turn still holds the session: a new turn is refused
@@ -3808,6 +3808,28 @@ describe('Claude supervisor', () => {
     await collect(output)
     expect(runtime.deliverSteering('dsh-session-1', 'turn is over')).toBe('unavailable')
     expect(runtime.isBusy('dsh-session-1')).toBe(false)
+    await runtime.dispose()
+  })
+
+  it('takes more messages in a long turn once Claude has read the earlier ones', async () => {
+    const transport = factory()
+    const owner = fakeAgent()
+    const runtime = supervisor(transport.create)
+    const output = await runtime.runTurn({ agent: owner.agent, prompt: 'long task' })
+    const query = transport.queries[0]!
+    query.push(init())
+    const sent = query.input[Symbol.asyncIterator]()
+    await sent.next()
+    for (let index = 0; index < 3 * MAX_UNREAD_STEERED_PROMPTS; index += 1) {
+      expect(runtime.deliverSteering('dsh-session-1', `notice ${index}`, [`message-${index}`])).toBe('delivered')
+      const uuid = ((await sent.next()).value as { uuid: string }).uuid
+      query.push({ type: 'command_lifecycle', command_uuid: uuid, state: 'started', session_id: 'claude-session-1' } as unknown as SDKMessage)
+      await vi.waitFor(() => { expect(runtime.wasSteered('dsh-session-1', `message-${index}`)).toBe(true) })
+      await new Promise<void>(resolve => { setImmediate(resolve) })
+    }
+    expect(runtime.canSteer('dsh-session-1')).toBe(true)
+    query.push(result('done'))
+    await collect(output)
     await runtime.dispose()
   })
 

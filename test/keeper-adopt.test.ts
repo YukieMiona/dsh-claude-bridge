@@ -20,7 +20,7 @@ import { mountClaudeSteering } from '../src/steering.ts'
 import { HeldSidecar } from './fixtures/held-sidecar.ts'
 import { HostProcess, pageMessage, textOf } from './fixtures/host-queue.ts'
 import { closeTraceServers, proxyServer, traceServer } from './region-trace.ts'
-import { ClaudeSupervisor, MAX_STEERED_PROMPTS_PER_TURN, type ClaudeQueryFactory, type ClaudeTurnStreamEvent } from '../src/supervisor.ts'
+import { ClaudeSupervisor, MAX_UNREAD_STEERED_PROMPTS, type ClaudeQueryFactory, type ClaudeTurnStreamEvent } from '../src/supervisor.ts'
 
 const KEEPER = join(import.meta.dirname, '..', 'src', 'keeper.ts')
 
@@ -424,7 +424,7 @@ describe('Claude across a Host restart', { timeout: 20_000 }, () => {
     await until(() => first.queries.length === 1)
     first.queries[0]!.push(init)
     await until(() => first.queries[0]!.sent.length === 1)
-    for (let index = 0; index < MAX_STEERED_PROMPTS_PER_TURN; index += 1) first.supervisor.deliverSteering(first.agent.id as string, `notice ${index}`)
+    for (let index = 0; index < MAX_UNREAD_STEERED_PROMPTS; index += 1) first.supervisor.deliverSteering(first.agent.id as string, `notice ${index}`)
     expect(first.supervisor.canSteer(first.agent.id as string)).toBe(false)
     await until(() => readKeeperInfo(first.queries[0]!.process.dir) !== undefined)
     await first.supervisor.dispose()
