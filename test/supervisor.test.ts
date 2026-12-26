@@ -167,6 +167,7 @@ function supervisor(
   suppliedSidecar?: ClaudeSidecarRepository,
   renderMode: ClaudeRenderMode = 'plugin',
   warnings?: string[],
+  userQuestions: ConstructorParameters<typeof ClaudeSupervisor>[0]['userQuestions'] = { ask: async () => ({ answers: [] }) },
 ) {
   const root = join(tmpdir(), `dsh-claude-supervisor-${randomUUID()}`)
   sidecarRoots.push(root)
@@ -181,7 +182,7 @@ function supervisor(
   const runtime = new ClaudeSupervisor({
     runtime: { spawn: () => { throw new Error('fake query must not spawn') } },
     approval: { request: async () => 'rejected' },
-    userQuestions: { ask: async () => ({ answers: [] }) },
+    userQuestions,
     config,
     queryFactory: create,
     sidecar,
@@ -2206,6 +2207,36 @@ describe('Claude supervisor', () => {
     transport.queries[0]!.push(init())
     transport.queries[0]!.push(result('one'))
     await collect(first)
+    await runtime.dispose()
+  })
+
+  it('publishes the process wait for the whole queue until cancellation or admission', async () => {
+    const transport = factory()
+    const runtime = supervisor(transport.create, 1)
+    const changes: [string, unknown][] = []
+    const unsub = runtime.subscribeProcessWait(id => { changes.push([id, runtime.processWait(id)]) })
+    const first = await runtime.runTurn({ agent: fakeAgent('one').agent, prompt: 'one' })
+    const second = runtime.runTurn({ agent: fakeAgent('two').agent, prompt: 'two' })
+    const wait = { busy: 1, limit: 1 }
+    await vi.waitFor(() => expect(runtime.processWait('two')).toEqual(wait))
+    const controller = new AbortController()
+    const third = runtime.runTurn({ agent: fakeAgent('three').agent, prompt: 'three', signal: controller.signal })
+    expect(runtime.processWait('one')).toBeUndefined()
+    expect(runtime.processWait('three')).toEqual(wait)
+    controller.abort()
+    await expect(third).rejects.toMatchObject({ name: 'AbortError' })
+    expect(runtime.processWait('three')).toBeUndefined()
+    expect((await projection(runtime, 'three')).activities).toEqual([])
+    transport.queries[0]!.push(init())
+    transport.queries[0]!.push(result('one'))
+    await collect(first)
+    const output = await second
+    expect(runtime.processWait('two')).toBeUndefined()
+    expect(changes).toEqual([['two', wait], ['three', wait], ['three', undefined], ['two', undefined]])
+    unsub()
+    transport.queries[1]!.push(init('claude-session-2'))
+    transport.queries[1]!.push(result('two', 'claude-session-2'))
+    await collect(output)
     await runtime.dispose()
   })
 
@@ -4653,6 +4684,8 @@ describe('Claude native renderer mirroring', () => {
     query.push(delta('Listing first.'))
     query.push(toolCallMessage)
     query.push(toolResultMessage)
+    query.push({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id: 'ask-2', name: 'AskUserQuestion', input: { questions: [{ question: 'Proceed?' }] } }] } } as SDKMessage)
+    query.push({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'ask-2', content: 'Answered' }] }, tool_use_result: { questions: [{ question: 'Proceed?' }], answers: { 'Proceed?': 'Yes' } } } as SDKMessage)
     query.push({ ...toolCallMessage, message: { role: 'assistant', content: [{ type: 'tool_use', id: 'tool-2', name: 'Read', input: { file_path: '/a' } }] } } as SDKMessage)
     query.push(result('done'))
     await collect(output)
@@ -4681,8 +4714,10 @@ describe('Claude native renderer mirroring', () => {
       restore.decodeRow(line)
     }
     expect(() => loader.assertRelationships(restore.finish())).not.toThrow()
+    expect(JSON.stringify(rowsOf(owner.events))).toContain('Yes')
     expect(rowsOf(owner.events).map(row => row.type)).toEqual([
       'assistant/message', 'tool/call', 'tool/result', 'assistant/message', 'tool/call', 'tool/result',
+      'assistant/message', 'tool/call', 'tool/result',
     ])
   })
 
@@ -4945,7 +4980,48 @@ describe('Claude native renderer mirroring', () => {
     await runtime.dispose()
   })
 
-  it('leaves Task and AskUserQuestion cards to the plugin', async () => {
+  it('shows one native question with the selected and custom answers after a command', async () => {
+    const transport = factory()
+    const owner = fakeAgent()
+    const runtime = supervisor(transport.create, 4, 60_000, undefined, 'native', undefined, {
+      ask: async () => ({ answers: [
+        { id: 'ask-1:1', selected: [], custom: 'token=sample-value' },
+        { id: 'ask-1:0', selected: ['Red', 'Blue'], custom: 'Gray' },
+      ] }),
+    })
+    Object.assign(configs.get(runtime)!, { nativeToolRows: () => ({ ok: true, reason: '' }) })
+    const output = await runtime.runTurn({ agent: owner.agent, prompt: 'choose colors' })
+    const query = transport.queries[0]!
+    const input = { questions: [
+      { question: 'Which colors?', multiSelect: true, options: [{ label: 'Red' }, { label: 'Blue' }] },
+      { question: 'Any notes?' },
+    ] }
+    query.push(init())
+    query.push(toolCallMessage)
+    query.push(toolResultMessage)
+    query.push({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id: 'ask-1', name: 'AskUserQuestion', input }] } } as SDKMessage)
+    await vi.waitFor(async () => expect((await projection(runtime)).activities.some(row => row.toolUseId === 'ask-1')).toBe(true))
+    const calls = rowsOf(owner.events).filter(row => row.type === 'tool/call')
+    expect(calls.map(row => row.data.name)).toEqual(['bash', 'ask_user_question'])
+    await query.options.canUseTool?.('AskUserQuestion', input, {
+      signal: new AbortController().signal, toolUseID: 'ask-1', requestId: 'request-1',
+    })
+    query.push({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'ask-1', content: 'User answered' }] } } as SDKMessage)
+    query.push(result('done'))
+    await collect(output)
+    const answer = rowsOf(owner.events).at(-1)!.data.message as { content: { text: string }[] }
+    const text = answer.content[0]!.text
+    expect(text).not.toContain('sample-value')
+    expect(JSON.parse(text).answers).toEqual([
+      { id: 'ask-1:0', selected: ['Red', 'Blue'], custom: 'Gray' },
+      { id: 'ask-1:1', selected: [], custom: expect.stringContaining('token=') },
+    ])
+    const activities = (await projection(runtime)).activities.filter(row => row.toolUseId === 'ask-1')
+    expect(activities.every(activity => activity.renderer === 'native' && !activity.anchored)).toBe(true)
+    await runtime.dispose()
+  })
+
+  it('leaves Task cards to the plugin', async () => {
     const transport = factory()
     const owner = fakeAgent()
     const runtime = nativeRows(transport.create)

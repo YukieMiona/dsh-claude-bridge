@@ -55,7 +55,7 @@ const TEAM_CSS = [
   '.dsh-claude-team-member-name{align-items:center;gap:5px;min-width:0;display:inline-flex}',
   '.dsh-claude-team-member-name-text,.dsh-claude-team-member-text small{white-space:nowrap;text-overflow:ellipsis;overflow:hidden}',
   '.dsh-claude-team-member-text small,.dsh-claude-team-meta{color:var(--dsw-alias-label-tertiary);font-size:11px}',
-  '.dsh-claude-team-tag{flex:0 999 auto;min-width:0;padding:0 4px;border-radius:4px;font-size:10px;line-height:15px;display:inline-block;overflow:hidden;text-overflow:ellipsis;',
+  '.dsh-claude-team-tag{flex:none;max-width:50%;white-space:nowrap;min-width:0;padding:0 4px;border-radius:4px;font-size:10px;line-height:15px;display:inline-block;overflow:hidden;text-overflow:ellipsis;',
     'background:color-mix(in srgb, var(--dsw-alias-state-business-primary) 16%, transparent);color:var(--dsw-alias-state-business-primary)}',
   '.dsh-claude-team-tasks{flex-direction:column;gap:7px;display:flex}',
   '.dsh-claude-team-empty{color:var(--dsw-alias-label-tertiary);margin:16px 0 0 4px;font-size:12px}',
@@ -217,7 +217,7 @@ export function ClaudeTeamPanel({ t, team, openTeammate, leadRunning = false, ds
               <span className="dsh-claude-team-member-text">
                 <span className="dsh-claude-team-member-name">
                   <span className="dsh-claude-team-member-name-text">{child.label}</span>
-                  <span className="dsh-claude-team-tag">DSH</span>
+                  {child.modelName ? <span className="dsh-claude-team-tag" title={child.modelName}>{child.modelName}</span> : null}
                 </span>
                 <small>{t(childStatusKey(child.status))}</small>
               </span>

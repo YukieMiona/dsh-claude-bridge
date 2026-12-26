@@ -230,12 +230,17 @@ describe('ClaudeTeamPanel', () => {
     expect(markup).not.toContain('Unowned')
   })
 
-  it('lists the DSH subagents with the members, and opens one on click', () => {
+  it('tags children with known picker names and omits unknown models', () => {
     const markup = renderToStaticMarkup(<ClaudeTeamPanel t={t} team={deriveTeam([], [])} openTeammate={vi.fn()} openChild={vi.fn()}
-      dshChildren={[{ id: 'c-1', label: 'code-review', status: 'running', mode: 'continuable' }]} />)
+      dshChildren={[
+        { id: 'c-1', label: 'code-review', status: 'running', mode: 'continuable', modelName: 'Example model' },
+        { id: 'c-2', label: 'research', status: 'inactive', mode: 'continuable' },
+      ]} />)
     expect(markup).toContain('code-review')
-    expect(markup).toContain('>DSH<')
-    expect(markup).toMatch(/team-count">2</)
+    expect(markup).toContain('>Example model<')
+    expect(markup).not.toContain('>DSH<')
+    expect(markup.match(/class="dsh-claude-team-tag"/g)).toHaveLength(2)
+    expect(markup).toMatch(/team-count">3</)
   })
 
   it('shows the lead as running while its own turn is in flight', () => {

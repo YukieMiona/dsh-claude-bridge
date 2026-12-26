@@ -227,15 +227,31 @@ describe('native tool rows', () => {
     expect(rows.anchor('toolu_b', 'Agent', [])).toBe('none')
   })
 
-  it('leaves Task, Agent, AskUserQuestion and Workflow to the plugin', () => {
+  it('gives the Host question card the same stable ids as the answer panel', () => {
+    const input = { questions: [{ question: 'Which files?', multiSelect: true, options: [{ label: 'Logs' }] }] }
+    expect(hostToolName('AskUserQuestion')).toBe('ask_user_question')
+    expect(argumentsOf('AskUserQuestion', input)).toEqual({
+      questions: [{ id: 'toolu_1:0', question: 'Which files?', multi_select: true, options: [{ label: 'Logs' }] }],
+    })
+  })
+
+  it('leaves Task, Agent and Workflow to the plugin', () => {
     const session = recordingSession()
     const rows = new NativeToolRows(session, cursor, source)
-    for (const name of ['Task', 'Agent', 'AskUserQuestion', 'Workflow']) {
+    for (const name of ['Task', 'Agent', 'Workflow']) {
       expect(rows.call(`toolu_${name}`, name, {})).toBe(false)
       expect(rows.draws(name)).toBe(false)
     }
     expect(session.rows).toEqual([])
     expect(rows.draws('Bash')).toBe(true)
+  })
+
+  it('uses the job output card only for the DSH bridge and leaves incompatible tools alone', () => {
+    expect(hostToolName('mcp__dsh__job_output', true)).toBe('job_output')
+    expect(hostToolName('mcp__dsh__job_output', false)).toBe('mcp__dsh__job_output')
+    for (const name of ['TaskCreate', 'TaskUpdate', 'TaskGet', 'TaskList', 'TaskStop', 'ToolSearch', 'Skill', 'SendMessage', 'mcp__other__job_output']) {
+      expect(hostToolName(name, true)).toBe(name)
+    }
   })
 
   it('maps Claude tools to the Host card names and keeps unknown names', () => {

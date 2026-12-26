@@ -364,6 +364,41 @@ describe('Claude sidecar projection route', () => {
     await second.leave()
   })
 
+  it('sends the process wait on first read and resume and clears it without a log change', async () => {
+    const ctx = context()
+    const sidecar = repository({
+      read: async () => ({ schemaVersion: 1 as const, revision: 0, activities: [] }),
+      subscribe: () => () => undefined,
+    })
+    let wait: { busy: number; limit: number } | undefined = { busy: 4, limit: 4 }
+    let notify: ((id: string) => void) | undefined
+    const waits = {
+      processWait: (id: string) => id === 'other' ? undefined : wait,
+      subscribeProcessWait: (listener: (id: string) => void) => {
+        notify = listener
+        return () => { notify = undefined }
+      },
+    }
+    registerClaudeProjectionRoute(ctx, sidecar, () => true, undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined, waits)
+    const res = response()
+    const pending = ctx.handler(request(`${multi('session', 'other', 'held')}&have=held:host:0`), res)
+    await settled()
+    try {
+      expect(lines(res).find(line => line.session === 'session')).toMatchObject({ type: 'snapshot', processWait: wait })
+      expect(lines(res).find(line => line.session === 'other')).not.toHaveProperty('processWait')
+      expect(lines(res)).toContainEqual(expect.objectContaining({ type: 'meta', session: 'held', processWait: wait }))
+      wait = undefined
+      notify!('session')
+      expect(lines(res).at(-1)).toMatchObject({ type: 'meta', session: 'session' })
+      expect(lines(res).at(-1)).not.toHaveProperty('processWait')
+    } finally {
+      for (const callback of res.closeHandlers) callback()
+      await pending
+    }
+    expect(notify).toBeUndefined()
+  })
+
   it('pushes ownership the moment a preset switch settles, without waiting for the sweep', async () => {
     const ctx = context()
     const sidecar = repository({

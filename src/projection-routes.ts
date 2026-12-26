@@ -12,6 +12,7 @@ import type { ReviewComment } from './review-comments.ts'
 import type { ClaudePermissionModeView, ClaudePermissionSelector } from './permission-mode.ts'
 import type { ClaudeLoopView } from './loop-schedule.ts'
 import type { SideQuestionStore, SideQuestionView } from './side-question.ts'
+import type { ClaudeSupervisor } from './supervisor.ts'
 
 const MAX_SESSION_ID_CHARS = 1_024
 /** Slow-moving metadata refresh and stream heartbeat cadence; deliberately off
@@ -226,10 +227,14 @@ export function registerClaudeProjectionRoute(
   /** Read as each line is written, and pushed as it changes: a probe that
    *  started before the answer must not write the older state over it. */
   sideQuestions: Pick<SideQuestionStore, 'get' | 'subscribe'> = { get: () => undefined, subscribe: () => () => undefined },
+  waits?: Pick<ClaudeSupervisor, 'processWait' | 'subscribeProcessWait'>,
 ): void {
   const info = (message: string): void => {
     ctx.logger?.info?.(message)
   }
+
+  // Read at send time. A slow repository probe must not restore a past wait.
+  const waitOf = (sessionId: string) => ({ processWait: waits?.processWait(sessionId) })
 
   const sideQuestionOf = (sessionId: string): { sideQuestion?: SideQuestionView } => {
     const value = sideQuestions.get(sessionId)
@@ -360,6 +365,7 @@ export function registerClaudeProjectionRoute(
       writeLine({
         type: 'meta',
         session: sessionId,
+        ...waitOf(sessionId),
         owned: meta.owned,
         commands: meta.commands,
         ...(meta.repository === undefined ? {} : { repository: meta.repository }),
@@ -412,6 +418,7 @@ export function registerClaudeProjectionRoute(
         ...state,
         ...(changed.length === 0 ? {} : { changed }),
         ...sideQuestionOf(sessionId),
+        ...waitOf(sessionId),
       })
     }
     const writeSnapshot = async (sessionId: string): Promise<void> => {
@@ -487,6 +494,10 @@ export function registerClaudeProjectionRoute(
     }))
     unsubscribes.push(sideQuestions.subscribe(sessionId => {
       if (sessionIds.includes(sessionId)) writeSideQuestion(sessionId)
+    }))
+    if (waits !== undefined) unsubscribes.push(waits.subscribeProcessWait(sessionId => {
+      const meta = metas.get(sessionId)
+      if (meta !== undefined) writeMeta(sessionId, meta)
     }))
     // Per-session, in parallel: a wedged repository probe costs its own lane
     // its first paint, not everyone else's.
@@ -564,7 +575,7 @@ export function registerClaudeProjectionRoute(
       info(`dsh-claude: projection poll for ${target.sessionId.slice(0, 64)}`)
       try {
         const projection = await sidecar.read(target.sessionId)
-        const body = { ...envelope(projection, await assembleMeta(target.sessionId, projection.activities)), ...sideQuestionOf(target.sessionId) }
+        const body = { ...envelope(projection, await assembleMeta(target.sessionId, projection.activities)), ...sideQuestionOf(target.sessionId), ...waitOf(target.sessionId) }
         res.writeHead(200, {
           'content-type': 'application/json; charset=utf-8',
           'cache-control': 'no-store',

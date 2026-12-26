@@ -26,8 +26,8 @@ export function nativeStepsEnabled(env: NodeJS.ProcessEnv = process.env): boolea
 }
 
 /** Claude tools whose calls become DSH tool calls: every tool the Host has
- *  a card of its own for (HOST_TOOL_NAMES), except the to-do list, which the
- *  plugin keeps in the Host's dock, plus frequent tools with no card and no
+ *  a card of its own for (HOST_TOOL_NAMES), except the to-do list and
+ *  questions, plus frequent tools with no card and no
  *  presentation mirror (a mirror of the same name would collide). A call of any other tool is written as a
  *  Host row inside the step, and the prose before it moves from the live
  *  block to a row above its card; with these as steps that prose stays where
