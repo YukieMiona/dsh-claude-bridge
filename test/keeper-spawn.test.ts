@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -8,6 +9,7 @@ import { dropKeeperSpec, keeperHost, readKeeperInfo, writeKeeperSpec } from '../
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import { detachedKeepers, KEEPER_ORPHAN_MS, KeeperClaudeProcess, keeperSupported, pruneKeeperDirs, startKeeper } from '../src/keeper-spawn.ts'
 import { dirname } from 'node:path'
+import { processStart } from '../src/keeper.ts'
 import { createManagedClaudeSpawner } from '../src/spawn.ts'
 
 const ENTRY = join(import.meta.dirname, '..', 'src', 'keeper.ts')
@@ -275,6 +277,29 @@ describe('Claude through a keeper', () => {
     expect(await reply).toEqual(['echo:new turn'])
     expect(existsSync(join(root, 'late-prompt'))).toBe(false)
   }, 12_000)
+
+  it.runIf(process.platform === 'linux')('starts again when the keeper, its Claude and its Host ended but were never collected', async () => {
+    const { root, script } = fixture()
+    // The shell becomes a sleep, which never collects its ended child.
+    const parent = spawn('sh', ['-c', 'true & echo $!; exec sleep 30'], { stdio: ['ignore', 'pipe', 'ignore'] })
+    try {
+      const pid = Number(await new Promise<string>(resolve => { parent.stdout.once('data', (data: Buffer) => { resolve(data.toString()) }) }))
+      await vi.waitFor(() => { expect(readFileSync(`/proc/${String(pid)}/stat`, 'utf8')).toMatch(/\) Z /) })
+      const start = processStart(pid)
+      const left = join(root, 'left')
+      mkdirSync(left)
+      writeFileSync(join(left, 'keeper.json'), JSON.stringify({
+        pid, keeperStart: start, claudePid: pid, sessionId: 'same', owner: { ...keeperHost(), pid, start }, attached: true, exit: null, endedBy: null,
+      }))
+      const kept = new KeeperClaudeProcess(startKeeper({ command: process.execPath, args: [script], cwd: root, env: {}, sessionId: 'same' }, { root, scope: false, entry: ENTRY }))
+      processes.push(kept)
+      const reply = nextLines(kept, 1)
+      kept.stdin.write('again\n')
+      expect(await reply).toEqual(['echo:again'])
+    } finally {
+      parent.kill()
+    }
+  })
 
   it('refuses a second start before the first keeper can report its PID', async () => {
     const { root, script } = fixture()

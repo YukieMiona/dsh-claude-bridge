@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
+import { processRuns } from './keeper.ts'
 import { isClaudePermissionMode, type ClaudePermissionMode } from './permission-mode.ts'
 import { chmod, mkdir, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { existsSync, type BigIntStats } from 'node:fs'
@@ -471,22 +472,13 @@ interface SessionLock {
   readonly owner: string
 }
 
-function processExists(pid: number): boolean {
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'EPERM'
-  }
-}
-
 function staleLock(text: string, age: number, maxAge = LOCK_STALE_MS): boolean {
   if (age > maxAge) return true
   const [host, pid] = text.split('\n')
   const id = Number(pid)
   // Creating the file and writing its owner are two steps.
   if (!host || !Number.isSafeInteger(id) || id <= 0) return age > UNWRITTEN_LOCK_STALE_MS
-  return host === hostname() && !processExists(id)
+  return host === hostname() && !processRuns(id)
 }
 
 // A writer that read a stale lock can act after another writer replaced it. So only the holder of
