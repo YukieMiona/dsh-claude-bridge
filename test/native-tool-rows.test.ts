@@ -194,7 +194,7 @@ describe('native tool rows', () => {
     expect(new NativeToolRows(recordingSession(), cursor, source).anchorRow(7)).toBe(false)
   })
 
-  it('settles prose with no call after it as records pointing past its rows', () => {
+  it('places progress before any transient chunks following the last marked row', () => {
     const session = recordingSession()
     const records: Array<{ type: string; data: Record<string, unknown>; seq: number }> = []
     const writer = (type: string, data: object) => {
@@ -206,8 +206,8 @@ describe('native tool rows', () => {
     expect(rows.settleProse([{ type: 'text', text: 'Report.' }, { type: 'text', text: 'More.' }])).toBe(true)
     const last = session.rows.at(-1)!
     expect(last.type).toBe('assistant/message')
-    // Each record anchors just before the seq after the last marked row.
-    expect(records.map(record => record.seq + (record.data.toCall as number))).toEqual([last.seq + 1, last.seq + 1])
+    // The first live chunk after this batch can have seq last.seq + 0.5.
+    expect(records.map(record => record.seq + (record.data.toCall as number))).toEqual([last.seq, last.seq])
     expect(new NativeToolRows(recordingSession(), cursor, source).settleProse([{ type: 'text', text: 'x' }])).toBe(false)
   })
 

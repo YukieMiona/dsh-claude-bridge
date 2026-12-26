@@ -4743,15 +4743,13 @@ describe('Claude native renderer mirroring', () => {
     const rows = rowsOf(owner.events)
     const prose = (owner.events as Row[]).filter(event => event.type === 'assistant/message'
       && (event.data.message as { content: { type: string }[] }).content[0]?.type !== 'tool-call')
-    // The thinking was drawn live in the step's own message as it settled
-    // (live-reasoning), so the row holds only the text.
+    // Thinking belongs with the text before the call, including on reload.
     expect(prose.map(row => (row.data.message as { content: unknown[] }).content)).toEqual([
+      [{ type: 'reasoning', text: 'Need a listing.' }],
       [{ type: 'text', text: 'Listing first.' }],
     ])
-    // Written in the call's batch, with its place, right before the
-    // announcement and the call (the client anchors on that).
-    expect(prose.map(row => (row.data.message as { source: Record<string, unknown> }).source.dshClaudeProse)).toEqual([{ at: 0, of: 1 }])
-    expect(prose.map(row => row.seq)).toEqual([rows[0]!.seq - 1])
+    expect(prose.map(row => (row.data.message as { source: Record<string, unknown> }).source.dshClaudeProse)).toEqual([{ at: 0, of: 2 }, { at: 1, of: 2 }])
+    expect(prose.map(row => row.seq)).toEqual([rows[0]!.seq - 2, rows[0]!.seq - 1])
     expect(events.filter(event => event.type === 'text-delta' || event.type === 'thinking')).toEqual([])
     // The prose also streams live; once the call's rows hold it, it is reset.
     expect(events.filter(event => event.type === 'live-reasoning' || event.type === 'live-text' || event.type === 'live-reset')).toEqual([

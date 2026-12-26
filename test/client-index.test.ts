@@ -3,7 +3,11 @@ import { describe, expect, it, vi } from 'vitest'
 import { apply } from '../src/client/index.tsx'
 import { __resetPluginTransport, __setPluginFetch } from '../src/client/plugin-transport.ts'
 import { awayRecapOn, setAwayRecapSetting } from '../src/client/away-recap.ts'
-import { CLAUDE_GLOBAL_SETTINGS_PATH } from '../src/constants.ts'
+import { CLAUDE_GLOBAL_SETTINGS_PATH, PROSE_RECORD_TYPE } from '../src/constants.ts'
+import { assistantDefinition } from '@deepseek-ai/dsh-client-ui-chat/src/client/conversation-nodes/assistant.ts'
+import { toolDefinition } from '@deepseek-ai/dsh-client-ui-chat/src/client/conversation-nodes/tool.ts'
+import { MutableSessionEventSource } from '@deepseek-ai/dsh-api-session-controller/src/client/contract/events.ts'
+import { loadConversationNodeAssembler } from './conversation-assembler.ts'
 
 
 function conversationCapture() {
@@ -37,6 +41,101 @@ function conversationCapture() {
   }
   return { ctx, definitions, registrations }
 }
+
+describe('native text order within a single step', () => {
+  it.each(['progress then Bash', 'progress then answer', 'MCP between texts'])('%s, live and after reload', async scenario => {
+    const source = new MutableSessionEventSource()
+    const captured = conversationCapture()
+    const providers: Array<{ resolve(binding: unknown): unknown }> = []
+    const uiSession = { provide(provider: typeof providers[number]) { providers.push(provider); return () => {} } }
+    const ctx = { ...captured.ctx, get: (name: string) => name === 'uiSession' ? uiSession : captured.ctx.get(name) }
+    apply(ctx as never)
+    const previousWindow = globalThis.window
+    const Assembler = await loadConversationNodeAssembler().finally(() => {
+      if (previousWindow === undefined) Reflect.deleteProperty(globalThis, 'window')
+      else globalThis.window = previousWindow
+    })
+    const nodes = new Map()
+    const assembler = new Assembler({
+      entries: () => [assistantDefinition, toolDefinition, ...captured.definitions] as never,
+      fallbackEntry: () => undefined,
+    }, { entries: () => [{ target: 'chat', create: () => ({
+      empty: [],
+      replace(input) { nodes.clear(); for (const node of input.nodes) nodes.set(node.key, node); return [...nodes.values()] },
+      apply(input) { for (const node of input.upserts) nodes.set(node.key, node); return [...nodes.values()] },
+    }) }] })
+    assembler.activateTarget('chat')
+    source.subscribe(() => {
+      const { change } = source.getSnapshot()
+      if (change.kind === 'replace') assembler.replaceWindow(change.entries, false)
+      if (change.kind === 'append') for (const entry of change.entries) assembler.append(entry)
+      if (change.kind === 'settle-assistant') assembler.settleAssistant(change.attemptId, change.entry)
+      assembler.flush()
+    })
+    for (const provider of providers) provider.resolve({ sessionId: 'session-1', eventSource: source, ctx })
+    const step = { turn: 1, step: 1 }
+    const history: object[] = []
+    const append = (seq: number, type: string, data: object) => {
+      const entry = { type: 'event', event: { type, seq, time: seq, data, surfaceOp: 'append' } }
+      history.push(entry)
+      // The Web client holds intermediate assistant messages until reload.
+      if (type !== 'assistant/message' || seq === 12) source.append(entry as never)
+    }
+    const live = (seq: number, chunk: object) => source.append({ type: 'transient', event: {
+      type: 'assistant/live-chunk', seq, time: seq, data: { ...step, attemptId: 'attempt', chunk },
+    } } as never)
+    const visible = () => [...nodes.values()].filter(node => node.visibility !== 'hidden').sort((a, b) => a.anchorSeq - b.anchorSeq)
+    const order = () => visible().flatMap(node => {
+      if (node.kind === 'claude-prose') return [node.data.text]
+      if (node.kind === 'tool-call') return [node.id]
+      if (node.kind === 'assistant-step') return node.data.blocks.flatMap((block: { text?: string }) => block.text ? [block.text] : [])
+      return []
+    })
+    const text = (text: string) => ({ type: 'text', text })
+    const message = (id: string, content: object[], mark = false) => ({ ...step, stream: id === 'final' ? [{ type: 'chunk' }] : [], message: {
+      role: 'assistant', id, content, source: { kind: 'model', provider: 'claude', model: 'default', ...(mark ? { dshClaudeProse: { at: 0, of: 1, record: true } } : {}) },
+    } })
+    const mcp = scenario === 'MCP between texts'
+    const bash = scenario === 'progress then Bash'
+    append(1, 'turn/start', { turn: 1 })
+    append(2, 'step/start', step)
+    append(3, 'tool/call', { ...step, callId: 'first', name: 'read', arguments: '{}' })
+    live(3.5, { type: 'block-start', index: 0, blockType: 'text' })
+    live(3.7, { type: 'text-delta', index: 0, text: 'Waiting.' })
+    expect(order()).toEqual(['first', 'Waiting.'])
+    append(4, PROSE_RECORD_TYPE, { ...step, kind: 'text', text: 'Waiting.', at: 0, of: 1, toCall: mcp ? 3 : 1 })
+    expect.soft(order(), 'the first record replaces the live text immediately').toEqual(['first', 'Waiting.'])
+    append(5, 'assistant/message', message('row', [text('Waiting.')], true))
+    if (mcp) {
+      append(6, 'assistant/message', message('announce', [{ type: 'tool-call', id: 'mcp', name: 'lookup', arguments: '{}' }]))
+      append(7, 'tool/call', { ...step, callId: 'mcp', name: 'lookup', arguments: '{}' })
+    }
+    live(7.5, { type: 'block-end', index: 0, block: text('') })
+    const prefix = ['first', 'Waiting.', ...(mcp ? ['mcp'] : [])]
+    expect(order()).toEqual(prefix)
+    const reasoning = { type: 'reasoning', text: 'Checking.' }
+    live(8.1, { type: 'block-start', index: 1, blockType: 'reasoning' })
+    live(8.2, { type: 'block-end', index: 1, block: reasoning })
+    live(8.3, { type: 'block-start', index: 2, blockType: 'text' })
+    live(8.4, { type: 'text-delta', index: 2, text: 'Ready.' })
+    const key = visible().find(node => node.kind === 'assistant-step')?.key
+    const expected = [...prefix, 'Checking.', 'Ready.']
+    expect.soft(order(), `streamed order: ${order().join(' / ')}`).toEqual(expected)
+    live(8.5, { type: 'block-end', index: 2, block: text('Ready.') })
+    const call = { type: 'tool-call', id: 'bash', name: 'bash', arguments: '{}' }
+    if (bash) live(8.6, { type: 'block-end', index: 3, block: call })
+    append(12, 'assistant/message', message('final', [text(''), reasoning, text('Ready.'), ...(bash ? [call] : [])]))
+    if (bash) append(13, 'tool/call', { ...step, callId: 'bash', name: 'bash', arguments: '{}' })
+    if (bash) expected.push('bash')
+    expect.soft(order(), `settled order: ${order().join(' / ')}`).toEqual(expected)
+    expect(visible().find(node => node.kind === 'assistant-step')).toMatchObject({ key, data: { finalNode: { messageId: 'final' } } })
+    append(14, 'step/end', step)
+    source.settleAssistant('attempt' as never)
+    expect(order()).toEqual(expected)
+    source.replace(history as never, false)
+    expect(order()).toEqual(expected)
+  })
+})
 
 describe('client settings at boot', () => {
   it('recovers settings after the first GET times out without opening the settings panel', async () => {
