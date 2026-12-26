@@ -257,7 +257,8 @@ describe('prompt history', () => {
     const records = [{ type: 'event', event: { type: 'user/message', seq: 1, time: 1,
       data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'fix the bug' }] } } }]
     const events = vi.fn(async () => ({ ok: true, value: { records, hasMore: false } }))
-    const legacy = vi.fn(events)
+    // A mock made from a mock shares its calls.
+    const legacy = vi.fn(() => events())
     const host = page({ events, ...(alias ? { page: legacy } : {}) })
     const Search = host.entry('claude-history-search').component as () => ReactElement<{ read(id: string): AsyncIterable<readonly string[]> }>
     const prompts = []
