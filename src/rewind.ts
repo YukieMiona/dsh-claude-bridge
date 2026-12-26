@@ -87,6 +87,12 @@ export function isRewound(ranges: readonly ClaudeRewindRange[], seq: number): bo
   return ranges.some(range => seq >= range.start && seq <= range.end)
 }
 
+/** DSH ids of the messages that a rewind took back. The Host keeps them in its
+ *  log and in what it gives the model. */
+export function rewoundMessageIds(ranges: readonly ClaudeRewindRange[], events: readonly SessionEvent[]): Set<string> {
+  return new Set(events.flatMap(event => (event.type === 'user/message' && isRewound(ranges, event.seq) ? [event.data.id as string] : [])))
+}
+
 /** Record one completed turn's last chain entry, replacing a re-run turn. */
 export function recordRewindAnchor(
   state: ClaudeRewindState,

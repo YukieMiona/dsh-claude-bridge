@@ -48,17 +48,9 @@ export function noticeText(kind: string, text: string): string {
 
 /** The messages one turn sends to Claude: every input after the last
  *  assistant message, in order. With no assistant message in view (a new or
- *  compacted context), only the newest input, as before. An answer in view
- *  and no input after it: nothing. Falling back to the newest input then
- *  sent an input Claude had answered already (2026-12-13). */
+ *  compacted context) no input in view has an answer: taking only the newest
+ *  one lost the first prompt of a session when a restart or a Stop came before
+ *  Claude had it. The supervisor leaves out what Claude has already. */
 export function turnInputs<T extends SourcedMessage>(messages: readonly T[]): T[] {
-  let lastAnswer = -1
-  for (let at = messages.length - 1; at >= 0; at -= 1) {
-    if (messages[at]!.role === 'assistant') { lastAnswer = at; break }
-  }
-  if (lastAnswer >= 0) return messages.slice(lastAnswer + 1).filter(isPromptMessage)
-  for (let at = messages.length - 1; at >= 0; at -= 1) {
-    if (isPromptMessage(messages[at]!)) return [messages[at]!]
-  }
-  return []
+  return messages.slice(messages.findLastIndex(message => message.role === 'assistant') + 1).filter(isPromptMessage)
 }

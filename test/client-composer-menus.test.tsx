@@ -99,8 +99,8 @@ describe('history search', () => {
   it('filters by substring and puts the pick in the composer without sending', async () => {
     const channel = createOverlayChannel()
     const setDraft = vi.fn()
-    const load = vi.fn(async () => ['fix the tests', 'add docs', 'Fix lint'])
-    mount(<ClaudeHistorySearch t={t} channel={channel} load={load} setDraft={setDraft} />)
+    const read = async function* () { yield ['fix the tests', 'add docs', 'Fix lint'] }
+    mount(<ClaudeHistorySearch t={t} channel={channel} read={read} setDraft={setDraft} />)
     await act(async () => { channel.open('s1') })
     expect(rows()).toEqual(['fix the tests', 'add docs', 'Fix lint'])
     const field = document.querySelector<HTMLInputElement>('input[type="search"]')!
@@ -114,5 +114,27 @@ describe('history search', () => {
     key(field, 'Enter')
     expect(setDraft).toHaveBeenCalledWith('s1', 'Fix lint')
     expect(channel.getSnapshot()).toBeUndefined()
+  })
+
+  it('lists the prompts of more sessions as the Host gives them, and reads no further once closed', async () => {
+    const channel = createOverlayChannel()
+    let give: (() => void) | undefined
+    const steps: string[] = []
+    const read = async function* () {
+      for (const list of [['new'], ['new', 'older'], ['new', 'older', 'oldest'], ['never']]) {
+        steps.push(list.at(-1)!)
+        await new Promise<void>(resolve => { give = resolve })
+        yield list
+      }
+    }
+    mount(<ClaudeHistorySearch t={t} channel={channel} read={read} setDraft={vi.fn()} />)
+    await act(async () => { channel.open('s1') })
+    await act(async () => { give!() })
+    expect(rows()).toEqual(['new'])
+    await act(async () => { give!() })
+    expect(rows()).toEqual(['new', 'older'])
+    await act(async () => { channel.close() })
+    await act(async () => { give!() })
+    expect(steps).toEqual(['new', 'older', 'oldest'])
   })
 })

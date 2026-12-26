@@ -116,12 +116,12 @@ describe('log reads', () => {
 })
 
 describe('summarizeAway', () => {
-  it('runs one tool-less turn on the Claude subscription haiku tier outside any project', async () => {
+  it('runs one tool-less turn on the haiku tier outside any project', async () => {
     const calls: QueryParams[] = []
     const text = await summarizeAway('/bin/claude', { context: '<user>\nhi\n</user>', route: 'claude' }, params => {
       calls.push(params)
       return fakeQuery(success('  测试通过。\n等你审阅。  '))
-    }, recapRoutes('claude', '/nonexistent/settings.json', { PATH: '/usr/bin', ANTHROPIC_BASE_URL: 'http://elsewhere' }))
+    }, recapRoutes('claude', '/nonexistent/settings.json', { PATH: '/usr/bin' }))
     expect(text).toBe('测试通过。 等你审阅。')
     expect(calls).toHaveLength(1)
     const options = calls[0]!.options
@@ -133,7 +133,6 @@ describe('summarizeAway', () => {
     expect(options.persistSession).toBe(false)
     expect(options.maxTurns).toBe(1)
     expect(options.env?.OPENVIKING_MEMORY_ENABLED).toBe('0')
-    expect(options.env?.ANTHROPIC_BASE_URL).toBeUndefined()
     expect(options.env?.PATH).toBe('/usr/bin')
     expect(options.settingSources).toEqual([])
     expect(options.pathToClaudeCodeExecutable).toBe('/bin/claude')
@@ -141,21 +140,41 @@ describe('summarizeAway', () => {
     expect(calls[0]!.prompt).toContain('in the language the user writes in')
   })
 
-  it('offers only the Claude route by default, which no settings env block can move', async () => {
+  it('sends the recap where the conversations of the user go, and nowhere else by default', async () => {
     const root = await mkdtemp(join(tmpdir(), 'dsh-claude-recap-route-'))
     try {
       const file = join(root, 'settings.json')
       // The Go key is set up: only the choice keeps the session text away from Go.
       const keyFile = join(root, 'key')
       await writeFile(keyFile, 'go-key\n')
-      // No gateway: the CLI's own Claude sign-in, with no inherited route variable.
-      expect(recapRoutes('claude', file, { PATH: '/bin', CLAUDE_GO_KEY_FILE: keyFile, ANTHROPIC_DEFAULT_HAIKU_MODEL: 'auto/claude-haiku-5-5', CLAUDE_CODE_USE_BEDROCK: '1' }))
-        .toEqual([{ model: 'haiku', env: { OPENVIKING_MEMORY_ENABLED: '0', PATH: '/bin', CLAUDE_GO_KEY_FILE: keyFile } }])
-      // A gateway: its address and token, and the subscription id, never the alias.
-      await writeFile(file, JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:8080', ANTHROPIC_AUTH_TOKEN: 't', ANTHROPIC_DEFAULT_HAIKU_MODEL: 'auto/claude-haiku-5-5[1m]', ANTHROPIC_SMALL_FAST_MODEL: 'auto/x' } }))
-      expect(recapRoutes('claude', file, { PATH: '/bin', ANTHROPIC_BASE_URL: 'http://other' }))
-        .toEqual([{ model: GATEWAY_RECAP_MODEL, env: { OPENVIKING_MEMORY_ENABLED: '0', PATH: '/bin', ANTHROPIC_BASE_URL: 'http://127.0.0.1:8080', ANTHROPIC_AUTH_TOKEN: 't' } }])
+      const route = (base: Record<string, string>) => {
+        const routes = recapRoutes('claude', file, { PATH: '/bin', CLAUDE_GO_KEY_FILE: keyFile, ...base })
+        expect(routes).toHaveLength(1)
+        const { PATH, OPENVIKING_MEMORY_ENABLED, ...env } = routes[0]!.env!
+        expect([PATH, OPENVIKING_MEMORY_ENABLED]).toEqual(['/bin', '0'])
+        return { model: routes[0]!.model, env }
+      }
+      // No settings file.
+      expect(route({})).toEqual({ model: 'haiku', env: {} })
+      const bedrock = { CLAUDE_CODE_USE_BEDROCK: '1', AWS_REGION: 'eu-west-1', ANTHROPIC_DEFAULT_HAIKU_MODEL: 'arn:profile' }
+      expect(route(bedrock)).toEqual({ model: 'haiku', env: bedrock })
+      // Behind a gateway: the subscription id, never the alias.
+      const address = { ANTHROPIC_BASE_URL: 'http://127.0.0.1:8080' }
+      expect(route({ ...address, ANTHROPIC_DEFAULT_HAIKU_MODEL: 'auto/claude-haiku-5-5' })).toEqual({ model: GATEWAY_RECAP_MODEL, env: address })
+      // Neither the API itself nor a cloud provider knows that id.
+      expect(route({ ANTHROPIC_BASE_URL: 'https://api.anthropic.com' }).model).toBe('haiku')
+      expect(route({ ...address, ...bedrock })).toEqual({ model: 'haiku', env: { ...address, ...bedrock } })
+      // A credential of the Host is not one of the conversations.
+      expect(route({ ANTHROPIC_API_KEY: 'host', ANTHROPIC_AUTH_TOKEN: 'host', CLAUDE_CODE_OAUTH_TOKEN: 'host', AWS_SECRET_ACCESS_KEY: 'host' })).toEqual({ model: 'haiku', env: {} })
       expect(GATEWAY_RECAP_MODEL).toBe('claude/claude-haiku-5-5')
+
+      // The user settings go over the environment, as they do in a conversation.
+      const gateway = { ...address, ANTHROPIC_AUTH_TOKEN: 't', HTTPS_PROXY: 'http://proxy:3128' }
+      await writeFile(file, JSON.stringify({ env: { ...gateway, ANTHROPIC_DEFAULT_HAIKU_MODEL: 'auto/claude-haiku-5-5[1m]', ANTHROPIC_SMALL_FAST_MODEL: 'auto/x', CLAUDE_CODE_PLUGIN_DIRS: '/plugins' } }))
+      expect(route({ ANTHROPIC_BASE_URL: 'http://other', ANTHROPIC_API_KEY: 'host', ANTHROPIC_MODEL: 'auto/y' })).toEqual({ model: GATEWAY_RECAP_MODEL, env: gateway })
+      const direct = { ANTHROPIC_API_KEY: 'k', ANTHROPIC_BASE_URL: '', HTTPS_PROXY: 'http://proxy:3128' }
+      await writeFile(file, JSON.stringify({ env: direct }))
+      expect(route({ ANTHROPIC_BASE_URL: 'http://other' })).toEqual({ model: 'haiku', env: direct })
     } finally {
       await rm(root, { recursive: true, force: true })
     }
@@ -191,7 +210,7 @@ describe('summarizeAway', () => {
       expect(failed.text).toBe('From Claude.')
       expect(failed.calls.map(call => call.options.model)).toEqual(['opencode-go/claude-haiku-5-5', 'haiku'])
       expect(failed.calls[1]!.options.env?.ANTHROPIC_AUTH_TOKEN).toBeUndefined()
-      expect(failed.calls[1]!.options.env?.CLAUDE_CODE_OAUTH_TOKEN).toBe('sign-in')
+      expect(JSON.stringify(failed.calls[1]!.options.env)).not.toMatch(/sign-in|plan/u)
       expect(warn.mock.calls).toEqual([[expect.stringMatching(/recap on opencode-go\/claude-haiku-5-5 failed, haiku is next: .*no recap/u)]])
     } finally {
       warn.mockRestore()

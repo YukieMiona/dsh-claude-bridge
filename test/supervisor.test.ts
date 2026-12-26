@@ -14,6 +14,7 @@ import type {
   SDKUserMessage,
 } from '@anthropic-ai/claude-agent-sdk'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import type { SubprocessHandle } from '@deepseek-ai/dsh-subprocess'
 import { ToolCallId, createAssistantMessage, createToolResultMessage, createUserMessage, type Message, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import { ClaudeCodeAdapter } from '../src/adapter.ts'
@@ -21,6 +22,7 @@ import { STEP_GATE_TIMEOUT_MS, proxyToolDefinitions } from '../src/native-steps.
 import { hostLogLoader } from '../src/native-tool-rows.ts'
 import { AsyncQueue } from '../src/async-queue.ts'
 import { latestClaudeModels, resetClaudeModels } from '../src/model-catalog.ts'
+import { EMPTY_REWIND_STATE, planRewind } from '../src/rewind.ts'
 import { ClaudeSidecarRepository } from '../src/sidecar.ts'
 import { WorkflowTranscripts } from '../src/workflow-transcripts.ts'
 import { deriveTeam } from '../src/client/team.ts'
@@ -4531,6 +4533,93 @@ describe('Claude native renderer mirroring', () => {
     await runtime.dispose()
   })
 
+  describe('an answer whose result names no prompt', () => {
+    const namesPrompts = { ...init() as object, capabilities: ['msg_lifecycle_v1'] } as SDKMessage
+    const ended = (uuid: string | undefined) => ({ type: 'command_lifecycle', command_uuid: uuid, state: 'completed', session_id: 'claude-session-1' }) as unknown as SDKMessage
+    const task = (type: 'task_started' | 'task_notification') => ({
+      type: 'system', subtype: type, task_id: 'task-1', task_type: 'local_bash', description: 'Build', status: 'completed', summary: 'built', session_id: 'claude-session-1',
+    }) as SDKMessage
+    /** All text that streams onto the page. */
+    const streamed = (events: readonly ClaudeTurnStreamEvent[]) => events.flatMap(event => (event.type === 'live-text' ? [event.text] : []))
+    const start = async () => {
+      const transport = factory()
+      const runtime = nativeRows(transport.create)
+      const collected = collect(await runtime.runTurn({ agent: fakeAgent().agent, prompt: 'tidy the root' }))
+      const query = transport.queries[0]!
+      const input = query.input[Symbol.asyncIterator]()
+      const prompt = (await input.next()).value as { uuid?: string }
+      query.push(namesPrompts)
+      return { runtime, collected, query, input, uuid: prompt.uuid }
+    }
+
+    it('is drawn once, and closes the turn', async () => {
+      const { runtime, collected, query, uuid } = await start()
+      query.push(delta('Here is the plan.'))
+      query.push(result('Here is the plan.'))
+      query.push(ended(uuid))
+
+      const events = await collected
+      expect(streamed(events)).toEqual(['Here is the plan.'])
+      expect(events.filter(event => event.type === 'live-reset')).toEqual([])
+      expect(events).toContainEqual({ type: 'blocks', blocks: [{ type: 'text', text: 'Here is the plan.' }] })
+      expect(events.at(-1)).toEqual({ type: 'complete', text: 'Here is the plan.' })
+      await runtime.dispose()
+    })
+
+    it('is drawn once when the turn then waits for a background task', async () => {
+      const { runtime, collected, query, input, uuid } = await start()
+      query.push(task('task_started'))
+      query.push({ type: 'system', subtype: 'background_tasks_changed', tasks: [{ task_id: 'task-1', task_type: 'local_bash', description: 'Build' }], session_id: 'claude-session-1' } as SDKMessage)
+      query.push(delta('Here is the plan.'))
+      query.push(result('Here is the plan.'))
+      query.push(ended(uuid))
+      query.push(task('task_notification'))
+      const report = (await input.next()).value as { uuid?: string }
+      query.push(delta('It is built.'))
+      query.push({ ...result('It is built.') as object, user_message_uuid: report.uuid } as SDKMessage)
+
+      expect(streamed(await collected)).toEqual(['Here is the plan.', 'It is built.'])
+      await runtime.dispose()
+    })
+
+    const started = { type: 'stream_event', event: { type: 'message_start', message: {} } } as unknown as SDKMessage
+    const said = (text: string) => ({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text }] } }) as SDKMessage
+    const refused = { type: 'user', message: { role: 'user', content: [{ type: 'text', text: 'Stop hook feedback:\nRewrite the same reply.\n[dsh-claude replace-reply]' }] } } as SDKMessage
+
+    it.each([
+      ['a Stop hook refuses the reply after it', [delta('A longer draft of the plan.'), said('A longer draft of the plan.'), refused]],
+      ['Claude Code retries the response after it', [delta('<bro')]],
+    ])('leaves the answer whole when %s', async (_case, dropped) => {
+      const { runtime, collected, query, uuid } = await start()
+      for (const message of [started, delta('A task was stopped.'), said('A task was stopped.'), result('A task was stopped.')]) query.push(message)
+      for (const message of [started, ...dropped]) query.push(message)
+      for (const message of [started, delta('Here is the plan.'), said('Here is the plan.')]) query.push(message)
+      query.push({ ...result('Here is the plan.') as object, user_message_uuid: uuid } as SDKMessage)
+
+      const events = await collected
+      expect(events).toContainEqual({ type: 'segment-complete', text: 'A task was stopped.' })
+      expect(events.at(-1)).toEqual({ type: 'complete', text: 'Here is the plan.' })
+      const retracted = events.flatMap(event => (event.type === 'live-reset' && event.retracted !== undefined ? [event.retracted] : []))
+      expect(retracted).toEqual([dropped.length === 1 ? 4 : 27])
+      await runtime.dispose()
+    })
+
+    it('stays as progress when Claude goes on to the answer', async () => {
+      const { runtime, collected, query, uuid } = await start()
+      query.push(delta('A task was stopped.'))
+      query.push(result('A task was stopped.'))
+      query.push(delta('Here is the plan.'))
+      query.push({ ...result('Here is the plan.') as object, user_message_uuid: uuid } as SDKMessage)
+      query.push(ended(uuid))
+
+      const events = await collected
+      expect(streamed(events)).toEqual(['A task was stopped.', 'Here is the plan.'])
+      expect(events).toContainEqual({ type: 'segment-complete', text: 'A task was stopped.' })
+      expect(events.at(-1)).toEqual({ type: 'complete', text: 'Here is the plan.' })
+      await runtime.dispose()
+    })
+  })
+
   // The rows a real turn writes, with the step the Host closes around them,
   // must load through the Host installed on this machine (issue #57).
   it.runIf(existsSync(HOST_ENTRY))('writes rows that the installed Host loads', async () => {
@@ -5860,6 +5949,46 @@ describe('inputs a turn sends, bound to the Claude session that received them', 
     const third = await runtime.runTurn({ agent: owner.agent, inputs: inputs([{ id: 'm-2', prompt: 'new' }]) })
     expect(await collect(third)).toEqual([{ type: 'complete', text: ALREADY_SENT_TO_CLAUDE, visible: true }])
     expect(transport.queries).toHaveLength(1)
+    await runtime.dispose()
+  })
+
+  it.each([
+    ['the first prompt of a session', false],
+    ['a later prompt', true],
+  ] as const)('does not send %s again that was stopped before Claude had it and then rewound', async (_prompt, answeredBefore) => {
+    const root = join(tmpdir(), `dsh-claude-supervisor-${randomUUID()}`)
+    sidecarRoots.push(root)
+    let stop: AbortController | undefined
+    const sidecar = new HookedSidecar(root, activity => { if (activity.phase === 'started') stop?.abort() })
+    const transport = factory()
+    const owner = fakeAgent()
+    const runtime = supervisor(transport.create, 4, 60_000, sidecar)
+    if (answeredBefore) {
+      const first = await runtime.runTurn({ agent: owner.agent, inputs: inputs([{ id: 'h-1', prompt: 'hi' }]) })
+      transport.queries[0]!.push(init())
+      transport.queries[0]!.push(result('hello'))
+      await collect(first)
+    }
+    const events = owner.events as unknown as SessionEvent[]
+    const log = (type: string, data: unknown) => { owner.events.push({ type, data, seq: owner.events.length, time: Date.now() }) }
+    log('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    log('turn/start', { turn: 2 })
+    log('step/start', { turn: 2, step: 1 })
+    log('user/message', { id: DEPLOY.id })
+    const deployed = events.at(-1)!.seq
+    stop = new AbortController()
+    await collect(await runtime.runTurn({ agent: owner.agent, inputs: inputs([DEPLOY]), signal: stop.signal })).catch(() => undefined)
+    stop = undefined
+    // What the rewind route does.
+    await sidecar.writeRewind('dsh-session-1', planRewind((await sidecar.read('dsh-session-1')).rewind ?? EMPTY_REWIND_STATE, events, deployed)!, 2)
+    await runtime.disposeSession('dsh-session-1', 'rewind reset')
+    log('user/message', { id: 'd-2' })
+    const again = await runtime.runTurn({ agent: owner.agent, inputs: inputs([DEPLOY, { id: 'd-2', prompt: 'deploy Y' }]) })
+    const query = transport.queries.at(-1)!
+    expect((await reader(query).next()).value?.message.content).toBe('deploy Y')
+    query.push(init())
+    query.push(result('ok'))
+    await collect(again)
     await runtime.dispose()
   })
 

@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
-  caretEdge, doublePress, extendWalk, IDLE_WALK, mergeHistory, PromptHistory, promptsOfRecords, recallStep, searchHistory,
-  HISTORY_SESSION_LIMIT, type HistorySessionRow,
+  caretEdge, doublePress, IDLE_WALK, PromptHistory, promptsOfRecords, recallStep, searchHistory,
+  HISTORY_PROMPT_LIMIT, HISTORY_SESSION_LIMIT, type HistorySessionRow,
 } from '../src/client/prompt-history.ts'
 import { REATTACHED_TURN_LABEL, SUPERVISOR_TURN_LABELS } from '../src/turn-labels.ts'
 import { installComposerKeys, registerFixedRows, watchEscapeSequence, type FixedInput } from '../src/client/composer-keys.ts'
@@ -27,30 +27,6 @@ describe('prompt history rules', () => {
     const records = [userEvent('fix the bug', 1), ...[...SUPERVISOR_TURN_LABELS].map((label, index) => userEvent(label, index + 2))]
     expect(promptsOfRecords('s', records).map(prompt => prompt.text)).toEqual(['fix the bug'])
     expect(SUPERVISOR_TURN_LABELS.has(REATTACHED_TURN_LABEL)).toBe(true)
-  })
-
-  it('moves a walk from the first batch onto the filled list at the entry it shows', () => {
-    const first = recallStep(IDLE_WALK, 'up', '', ['mine'])
-    expect(recallStep(first.walk, 'up', 'mine', first.walk.entries).set).toBeUndefined()
-    const extended = extendWalk(first.walk, ['other newer', 'mine', 'older'])
-    expect(extended.index).toBe(1)
-    expect(recallStep(extended, 'up', 'mine', extended.entries).set).toBe('older')
-    expect(extendWalk(first.walk, ['mine'])).toBe(first.walk)
-    expect(extendWalk(first.walk, undefined)).toBe(first.walk)
-    expect(extendWalk(first.walk, ['a', 'b'])).toBe(first.walk)
-  })
-
-  it('merges newest first, the current session first on a tie, repeats folded, bounded', () => {
-    const merged = mergeHistory([
-      { text: 'old', time: 1, sessionId: 'b' },
-      // Listed first, so only the tie rule puts it ahead.
-      { text: 'mine', time: 5, sessionId: 'a' },
-      { text: 'other', time: 5, sessionId: 'b' },
-      { text: 'again', time: 6, sessionId: 'a' },
-      { text: 'again', time: 7, sessionId: 'a' },
-    ], 'a')
-    expect(merged).toEqual(['again', 'mine', 'other', 'old'])
-    expect(mergeHistory([{ text: 'x', time: 1, sessionId: 'a' }, { text: 'y', time: 2, sessionId: 'a' }], 'a', 1)).toEqual(['y'])
   })
 
   it('walks like the CLI: the unsent draft comes back past the newest entry', () => {
@@ -123,7 +99,7 @@ interface Harness {
   dispose: () => void
 }
 
-function harness(options: { owned?: boolean; searchBound?: boolean; draft?: string; editable?: boolean } = {}): Harness {
+function harness(options: { owned?: boolean; searchBound?: boolean; draft?: string; editable?: boolean; pages?: Record<string, readonly unknown[]> } = {}): Harness {
   document.body.innerHTML = '<div data-conversation-session="s1"><div data-composer-card><div data-composer-input contenteditable="true"><p><span>x</span></p></div></div></div>'
   const input = document.querySelector<HTMLElement>('[data-composer-input]')!
   const drafts = new Map([['s1', options.draft ?? '']])
@@ -136,8 +112,9 @@ function harness(options: { owned?: boolean; searchBound?: boolean; draft?: stri
   input.addEventListener('keydown', event => { hostKeys.push(event.key) })
   const setDraft = vi.fn((sessionId: string, text: string) => { drafts.set(sessionId, text) })
   const openSearch = vi.fn()
-  const page = vi.fn(async (sessionId: string) => sessionId === 's1' ? [userEvent('first', 1), userEvent('second', 2)] : [])
-  const history = new PromptHistory({ rows: () => [{ sessionId: 's1', updatedAt: 1, cwd: '/repo' }], page })
+  const pages = options.pages ?? { s1: [userEvent('first', 1), userEvent('second', 2)] }
+  const page = vi.fn(async (sessionId: string) => pages[sessionId] ?? [])
+  const history = new PromptHistory({ rows: () => Object.keys(pages).map((sessionId, index) => ({ sessionId, updatedAt: 9 - index, cwd: '/repo' })), page })
   const dispose = installComposerKeys({
     document,
     owns: () => options.owned ?? true,
@@ -173,6 +150,59 @@ describe('composer keys', () => {
     press(current.input, 'ArrowDown')
     press(current.input, 'ArrowDown')
     expect(current.setDraft).toHaveBeenLastCalledWith('s1', '')
+  })
+
+  it('reads nothing from the Host until a key asks for a prompt', async () => {
+    current = harness()
+    current.input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }))
+    await Promise.resolve()
+    expect(current.page).not.toHaveBeenCalled()
+  })
+
+  it('goes on to the other sessions of the directory when Up passes the oldest prompt of this one', async () => {
+    current = harness({ pages: { s1: [userEvent('mine', 5)], s2: [userEvent('theirs', 9)] } })
+    press(current.input, 'ArrowUp')
+    await vi.waitFor(() => { expect(current!.drafts.get('s1')).toBe('mine') })
+    expect(current.page).toHaveBeenCalledTimes(1)
+    press(current.input, 'ArrowUp')
+    await vi.waitFor(() => { expect(current!.drafts.get('s1')).toBe('theirs') })
+    press(current.input, 'ArrowDown')
+    expect(current.drafts.get('s1')).toBe('mine')
+    press(current.input, 'ArrowDown')
+    expect(current.drafts.get('s1')).toBe('')
+  })
+
+  it('still reaches the prompts that arrived while the person had moved on', async () => {
+    current = harness({ pages: { s1: [userEvent('mine', 5), userEvent('newest', 6)], s2: [userEvent('theirs', 9)] } })
+    const shown = async (key: string, text: string): Promise<void> => {
+      press(current!.input, key)
+      await vi.waitFor(() => { expect(current!.drafts.get('s1')).toBe(text) })
+    }
+    await shown('ArrowUp', 'newest')
+    await shown('ArrowUp', 'mine')
+    press(current.input, 'ArrowUp')
+    press(current.input, 'ArrowDown')
+    expect(current.drafts.get('s1')).toBe('newest')
+    await vi.waitFor(() => { expect(current!.page).toHaveBeenCalledTimes(2) })
+    await new Promise(resolve => { setTimeout(resolve, 0) })
+    await shown('ArrowUp', 'mine')
+    await shown('ArrowUp', 'theirs')
+  })
+
+  it('asks the Host once while Up is held', async () => {
+    current = harness()
+    for (let repeat = 0; repeat < 5; repeat += 1) press(current.input, 'ArrowUp')
+    await vi.waitFor(() => { expect(current!.drafts.get('s1')).toBe('second') })
+    expect(current.page).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps a draft that was typed while the Host answered', async () => {
+    current = harness()
+    press(current.input, 'ArrowUp')
+    current.drafts.set('s1', 'typed')
+    await vi.waitFor(() => { expect(current!.page).toHaveBeenCalledTimes(1) })
+    await new Promise(resolve => { setTimeout(resolve, 0) })
+    expect(current.setDraft).not.toHaveBeenCalled()
   })
 
   it('leaves a session it does not own to the Host', () => {
@@ -217,57 +247,85 @@ describe('composer keys', () => {
   })
 })
 
-describe('prompt history cache', () => {
-  it('reads at most the bounded sessions of one cwd, once until marked stale', async () => {
-    const rows: HistorySessionRow[] = [
-      ...Array.from({ length: 40 }, (_, index) => ({ sessionId: `s${index}`, updatedAt: index, cwd: '/repo' })),
-      { sessionId: 'elsewhere', updatedAt: 99, cwd: '/other' },
-      { sessionId: 'child', updatedAt: 99, cwd: '/repo', parentSessionId: 's1' },
-    ]
-    let suffix = ''
-    const page = vi.fn(async (sessionId: string) => [userEvent(sessionId + suffix, Number(sessionId.slice(1)))])
-    const history = new PromptHistory({ rows: () => rows, page })
-    // The first batch answers: this session and the two newest others.
-    const early = await history.load('/repo', 's0')
-    expect(early.slice(0, 3)).toEqual(['s39', 's38', 's0'])
-    await vi.waitFor(() => { expect(page).toHaveBeenCalledTimes(HISTORY_SESSION_LIMIT) })
-    await vi.waitFor(() => { expect(history.peek('/repo')?.length).toBe(HISTORY_SESSION_LIMIT) })
-    const entries = history.peek('/repo')!
-    expect(page).toHaveBeenCalledTimes(HISTORY_SESSION_LIMIT)
-    expect(page.mock.calls.map(call => call[0])).not.toContain('elsewhere')
-    expect(page.mock.calls.map(call => call[0])).not.toContain('child')
-    expect(page.mock.calls[0]?.[0]).toBe('s0')
-    expect(entries[0]).toBe('s39')
-    await history.load('/repo', 's0')
-    expect(page).toHaveBeenCalledTimes(HISTORY_SESSION_LIMIT)
-    history.markStale()
-    suffix = ' later'
-    // A stale list answers at once and is read again behind it.
-    expect(await history.load('/repo', 's0')).toEqual(entries)
-    await vi.waitFor(() => { expect(page).toHaveBeenCalledTimes(HISTORY_SESSION_LIMIT * 2) })
+describe('prompt history reads', () => {
+  const rows: HistorySessionRow[] = [
+    ...Array.from({ length: 40 }, (_, index) => ({ sessionId: `s${index}`, updatedAt: index, cwd: '/repo' })),
+    { sessionId: 'elsewhere', updatedAt: 99, cwd: '/other' },
+    { sessionId: 'child', updatedAt: 99, cwd: '/repo', parentSessionId: 's1' },
+  ]
+  const all = async (history: PromptHistory, sessionId: string): Promise<readonly string[]> => {
+    let last: readonly string[] = []
+    for await (const entries of history.read('/repo', sessionId)) last = entries
+    return last
+  }
+
+  it('gives this session first, then the sessions used last, and reads no further than asked', async () => {
+    const page = vi.fn(async (sessionId: string) => [userEvent(sessionId, Number(sessionId.slice(1)))])
+    const read = new PromptHistory({ rows: () => rows, page }).read('/repo', 's0')
+    expect((await read.next()).value).toEqual(['s0'])
+    expect(page.mock.calls.map(call => call[0])).toEqual(['s0'])
+    expect((await read.next()).value).toEqual(['s0', 's39', 's38', 's37'])
+    expect(page).toHaveBeenCalledTimes(4)
   })
 
-  it('reads again when the list changed during a read', async () => {
-    let release: (() => void) | undefined
-    const rows: HistorySessionRow[] = [{ sessionId: 's1', updatedAt: 1, cwd: '/repo' }]
-    let prompt = 'old'
+  it('reads at most the bounded sessions of one directory, and an unchanged one only once', async () => {
+    const page = vi.fn(async (sessionId: string) => [userEvent(sessionId, Number(sessionId.slice(1)))])
+    let list = rows
+    const history = new PromptHistory({ rows: () => list, page })
+    const entries = await all(history, 's0')
+    expect(entries).toHaveLength(HISTORY_SESSION_LIMIT)
+    expect(entries).not.toContain('elsewhere')
+    expect(entries).not.toContain('child')
+    expect(page).toHaveBeenCalledTimes(HISTORY_SESSION_LIMIT)
+    page.mockClear()
+    list = rows.map(row => row.sessionId === 's20' ? { ...row, updatedAt: 100 } : row)
+    expect((await all(history, 's0')).slice(0, 4)).toEqual(['s0', 's39', 's38', 's20'])
+    // This session, whose newest prompt the list may not show yet, and the one that changed.
+    expect(page.mock.calls.map(call => call[0])).toEqual(['s0', 's20'])
+  })
+
+  it('asks once for a session whose page is still on the way to another reader', async () => {
+    const page = vi.fn(async (sessionId: string) => [userEvent(sessionId, Number(sessionId.slice(1)))])
+    const history = new PromptHistory({ rows: () => rows.slice(0, 2), page })
+    const [first, second] = await Promise.all([all(history, 's0'), all(history, 's0')])
+    expect(second).toEqual(first)
+    expect(page.mock.calls.filter(call => call[0] === 's1')).toHaveLength(1)
+  })
+
+  it('goes on past a session that the Host does not give, and asks for it again next time', async () => {
+    let down = true
     const page = vi.fn(async (sessionId: string) => {
-      const records = [userEvent(`${sessionId} ${prompt}`, 1)]
-      if (page.mock.calls.length === 2) await new Promise<void>(resolve => { release = resolve })
-      return records
+      if (sessionId === 's39' && down) throw new Error('timeout')
+      return [userEvent(sessionId, Number(sessionId.slice(1)))]
     })
     const history = new PromptHistory({ rows: () => rows, page })
-    await history.load('/repo', 's1')
-    history.markStale()
-    prompt = 'new'
-    void history.load('/repo', 's1')
-    await vi.waitFor(() => { expect(release).toBeDefined() })
-    // A send lands while that read runs.
-    history.markStale()
-    release!()
-    await vi.waitFor(() => { expect(history.peek('/repo')?.[0]).toBe('s1 new') })
-    await history.load('/repo', 's1')
-    await vi.waitFor(() => { expect(page).toHaveBeenCalledTimes(3) })
+    expect((await all(history, 's0')).slice(0, 3)).toEqual(['s0', 's38', 's37'])
+    down = false
+    expect((await all(history, 's0')).slice(0, 3)).toEqual(['s0', 's39', 's38'])
+  })
+
+  it('keeps what a session said before while the Host does not give it again', async () => {
+    let down = false
+    const page = vi.fn(async (sessionId: string) => {
+      if (sessionId === 's39' && down) throw new Error('timeout')
+      return [userEvent(sessionId, Number(sessionId.slice(1)))]
+    })
+    let list = rows
+    const history = new PromptHistory({ rows: () => list, page })
+    await all(history, 's0')
+    down = true
+    list = rows.map(row => row.sessionId === 's39' ? { ...row, updatedAt: 100 } : row)
+    for (const _round of ['first', 'second']) expect((await all(history, 's0')).slice(0, 3)).toEqual(['s0', 's39', 's38'])
+    expect(page.mock.calls.filter(call => call[0] === 's39')).toHaveLength(3)
+  })
+
+  it('lists newest first in a step, folds a repeat, and stops at the prompt limit', async () => {
+    const page = async (sessionId: string) => sessionId === 's1'
+      ? [userEvent('older', 1), userEvent('again', 6), userEvent('again', 7)]
+      : Array.from({ length: 300 }, (_, index) => userEvent(`p${index}`, index))
+    const entries = await all(new PromptHistory({ rows: () => rows.slice(0, 2), page }), 's1')
+    expect(entries.slice(0, 3)).toEqual(['again', 'older', 'p299'])
+    expect(entries).toHaveLength(HISTORY_PROMPT_LIMIT)
   })
 })
 

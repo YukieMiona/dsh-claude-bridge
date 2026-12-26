@@ -10,7 +10,7 @@
 
 import { SUPERVISOR_TURN_LABELS } from '../turn-labels.ts'
 
-/** Upper bounds: sessions read per refresh, messages per session page, prompts kept. */
+/** Upper bounds: sessions read, messages per session page, prompts listed. */
 export const HISTORY_SESSION_LIMIT = 30
 export const HISTORY_PAGE_MESSAGES = 60
 export const HISTORY_PROMPT_LIMIT = 200
@@ -46,22 +46,13 @@ export function promptsOfRecords(sessionId: string, records: readonly unknown[])
   return prompts
 }
 
-/** Newest first; the current session wins a tie so its own last prompt comes
- *  back first; a prompt sent twice in a row is kept once, as a shell does. */
-export function mergeHistory(prompts: readonly HistoryPrompt[], currentSessionId: string | undefined, limit = HISTORY_PROMPT_LIMIT): string[] {
-  const sorted = prompts
+/** The texts of one batch of sessions, newest first. */
+function newestFirst(prompts: readonly HistoryPrompt[]): string[] {
+  return prompts
     .map((prompt, index) => ({ prompt, index }))
-    .sort((left, right) => right.prompt.time - left.prompt.time
-      || Number(right.prompt.sessionId === currentSessionId) - Number(left.prompt.sessionId === currentSessionId)
-      // Same session and time: later in the log is newer.
-      || right.index - left.index)
-  const texts: string[] = []
-  for (const { prompt } of sorted) {
-    if (texts.at(-1) === prompt.text) continue
-    texts.push(prompt.text)
-    if (texts.length >= limit) break
-  }
-  return texts
+    // Same time: later in the log is newer.
+    .sort((left, right) => right.prompt.time - left.prompt.time || right.index - left.index)
+    .map(({ prompt }) => prompt.text)
 }
 
 /** Walk state: `index` -1 means the user's own draft is shown, saved in `draft`. */
@@ -97,16 +88,6 @@ export function recallStep(walk: RecallWalk, key: 'up' | 'down', draft: string, 
   const index = current.index - 1
   const text = current.entries[index] ?? ''
   return { walk: { ...current, index, shown: text }, set: text }
-}
-
-/** A walk read from the first batch of a list that has since filled: move
- *  it onto the fuller list, at the entry it shows, so Up goes on to the
- *  older prompts. The walk is returned unchanged when `latest` is no longer
- *  or does not hold the entry shown. */
-export function extendWalk(walk: RecallWalk, latest: readonly string[] | undefined): RecallWalk {
-  if (latest === undefined || latest.length <= walk.entries.length || walk.shown === undefined) return walk
-  const index = latest.indexOf(walk.shown)
-  return index < 0 ? walk : { ...walk, entries: latest, index }
 }
 
 /** Substring match, case-insensitive, order kept (newest first). */
@@ -180,95 +161,64 @@ export interface HistorySessionRow {
 export interface PromptHistoryDeps {
   /** Top-level sessions with their working directory. */
   rows(): readonly HistorySessionRow[]
-  /** One page of a session's log, newest messages. */
+  /** One page of a session's log, newest messages. Rejects when the Host gives none. */
   page(sessionId: string, maxMessages: number): Promise<readonly unknown[]>
 }
 
-/** Prompt lists cached per working directory; refreshed on demand, never on a timer. */
+/** The prompts of a working directory, read from the Host only as far as
+ *  someone asks. A page of a session that is not open makes the Host read and
+ *  parse that session's whole log on its main thread, so nothing is read
+ *  ahead of a key press. */
 export class PromptHistory {
-  readonly #cache = new Map<string, { entries: readonly string[]; stale: boolean; read?: boolean; loading?: Promise<readonly string[]> }>()
+  /** What a session said at its `updatedAt`; an unchanged one is not read
+   *  again, nor asked for twice while its page is on the way. */
+  readonly #read = new Map<string, { readonly updatedAt: number; readonly prompts: Promise<readonly HistoryPrompt[]> }>()
 
   constructor(private readonly deps: PromptHistoryDeps) {}
 
-  /** A session list change: every list may hold a new prompt now. The read
-   *  waits for the next use, so a busy list costs nothing. */
-  markStale(): void {
-    for (const entry of this.#cache.values()) entry.stale = true
-  }
-
-  /** The cached list right away (maybe stale), or undefined before the first read. */
-  peek(cwd: string): readonly string[] | undefined {
-    return this.#cache.get(cwd)?.entries
-  }
-
-  /** The list. A stale one that was read before answers at once and is read
-   *  again behind it, so a recall right after a send does not wait on up to
-   *  30 session pages; only the first read of a directory is waited for.
-   *  Concurrent callers share one read. */
-  load(cwd: string, currentSessionId: string | undefined): Promise<readonly string[]> {
-    const cached = this.#cache.get(cwd)
-    if (cached !== undefined && !cached.stale) return Promise.resolve(cached.entries)
-    if (cached?.read === true) {
-      if (cached.loading === undefined) void this.#refresh(cwd, currentSessionId, cached)
-      return Promise.resolve(cached.entries)
-    }
-    if (cached?.loading !== undefined) return cached.loading
-    const entry = cached ?? { entries: [], stale: true }
-    this.#cache.set(cwd, entry)
-    return this.#refresh(cwd, currentSessionId, entry)
-  }
-
-  #refresh(cwd: string, currentSessionId: string | undefined, entry: { entries: readonly string[]; stale: boolean; read?: boolean; loading?: Promise<readonly string[]> }): Promise<readonly string[]> {
-    // A list change during the read leaves the result stale: it may lack
-    // the prompt that caused the change.
-    entry.stale = false
-    // The first batch (this session and the two newest others) answers the
-    // caller; the older sessions fill the list behind it. Reading all 30
-    // first took over 10 s live (2026-12-06).
-    let first: ((entries: readonly string[]) => void) | undefined
-    const answered = new Promise<readonly string[]>(resolve => { first = resolve })
-    const partial = (entries: readonly string[]): void => {
-      if (entry.loading !== loading) return
-      entry.entries = entries
-      entry.read = true
-      first?.(entries)
-      first = undefined
-    }
-    const loading: Promise<readonly string[]> = this.#read(cwd, currentSessionId, partial).then(entries => {
-      if (entry.loading === loading) {
-        entry.entries = entries
-        entry.read = true
-        delete entry.loading
-      }
-      first?.(entries)
-      return entries
-    }, () => {
-      if (entry.loading === loading) {
-        entry.stale = true
-        delete entry.loading
-      }
-      first?.(entry.entries)
-      return entry.entries
-    })
-    entry.loading = loading
-    return answered
-  }
-
-  async #read(cwd: string, currentSessionId: string | undefined, partial: (entries: readonly string[]) => void): Promise<readonly string[]> {
+  /** The list, longer with each step: this session's prompts, then those of
+   *  the three sessions used last, and so on, newest first in each step.
+   *  Entries that were given keep their place. A prompt sent twice in a row
+   *  is kept once, as a shell does. */
+  async *read(cwd: string, currentSessionId: string): AsyncGenerator<readonly string[], void> {
     const rows = this.deps.rows()
       .filter(row => row.cwd === cwd && row.parentSessionId === undefined)
       .sort((left, right) => Number(right.sessionId === currentSessionId) - Number(left.sessionId === currentSessionId)
         || right.updatedAt - left.updatedAt)
       .slice(0, HISTORY_SESSION_LIMIT)
-    const prompts: HistoryPrompt[] = []
+    const own = rows[0]?.sessionId === currentSessionId ? 1 : 0
+    let entries: readonly string[] = []
     // Three reads at a time keeps the Host responsive on a small box.
-    for (let start = 0; start < rows.length; start += 3) {
-      const pages = await Promise.all(rows.slice(start, start + 3).map(row =>
-        this.deps.page(row.sessionId, HISTORY_PAGE_MESSAGES).then(records => promptsOfRecords(row.sessionId, records), () => [])))
-      for (const page of pages) prompts.push(...page)
-      if (start + 3 < rows.length) partial(mergeHistory(prompts, currentSessionId))
+    for (let start = 0, end = own; start < rows.length && entries.length < HISTORY_PROMPT_LIMIT; start = end, end += 3) {
+      const batch = await Promise.all(rows.slice(start, end).map(row => this.#prompts(row, currentSessionId)))
+      const longer = [...entries]
+      for (const text of newestFirst(batch.flat())) if (longer.at(-1) !== text) longer.push(text)
+      entries = longer.slice(0, HISTORY_PROMPT_LIMIT)
+      yield entries
     }
-    return mergeHistory(prompts, currentSessionId)
+  }
+
+  async #prompts(row: HistorySessionRow, currentSessionId: string): Promise<readonly HistoryPrompt[]> {
+    const known = this.#read.get(row.sessionId)
+    // This session is open, so its page is cheap, and it may have a prompt
+    // that the list does not show yet.
+    if (row.sessionId !== currentSessionId && known?.updatedAt === row.updatedAt) return known.prompts
+    const read = {
+      updatedAt: row.updatedAt,
+      prompts: this.deps.page(row.sessionId, HISTORY_PAGE_MESSAGES).then(
+        records => promptsOfRecords(row.sessionId, records),
+        () => {
+          // Asked for again next time; until then what it said before.
+          if (this.#read.get(row.sessionId) === read) {
+            if (known === undefined) this.#read.delete(row.sessionId)
+            else this.#read.set(row.sessionId, { ...known, updatedAt: Number.NaN })
+          }
+          return known?.prompts ?? []
+        },
+      ),
+    }
+    this.#read.set(row.sessionId, read)
+    return read.prompts
   }
 }
 

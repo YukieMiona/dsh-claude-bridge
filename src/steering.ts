@@ -39,7 +39,7 @@ function joinsRunningTurn(message: { readonly role: string; readonly source?: { 
  */
 export function mountClaudeSteering(
   ctx: Context,
-  supervisor: SteeringTarget,
+  supervisor: SteeringTarget & Pick<ClaudeSupervisor, 'turnPrepared'>,
   attachments: AttachmentStore,
   /** Whether DSH draws this session itself; the plugin transcript is not drawn
    *  then, so the steered message needs a node on DSH’s own surface. */
@@ -118,11 +118,19 @@ export function mountClaudeSteering(
     && supervisor.canSteer(agent.id as string)
     && agent.inbox.nextStep.some(pending => pending.id === message.id)
 
-  return ctx.on('agent/inbox/inserted', ({ agent, message }) => {
+  const steer = (agent: Agent, message: UserMessage): void => {
     // A session with no running Claude turn is left alone: `deliverSteering`
     // would refuse it anyway, and taking it out of the inbox would strand it.
     if (!steerable(agent, message)) return
     void deliver(agent, message)
+  }
+
+  return ctx.on('agent/inbox/inserted', ({ agent, message }) => {
+    // The prompt of a turn that is being prepared goes to Claude first. Until
+    // then the message stays in the inbox, where a Stop or a restart leaves it.
+    const prepared = supervisor.turnPrepared(agent.id as string)
+    if (prepared === undefined) steer(agent, message)
+    else void prepared.then(() => { steer(agent, message) })
   })
 }
 

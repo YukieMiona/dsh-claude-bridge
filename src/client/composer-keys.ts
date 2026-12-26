@@ -6,7 +6,7 @@
  *
  *  Ported in part from oh-my-claude (MIT, lcestou): recall.ts, edit-last.ts,
  *  shortcut-rows.ts. */
-import { caretEdge, doublePress, extendWalk, IDLE_WALK, recallStep, type PromptHistory, type RecallWalk } from './prompt-history.ts'
+import { caretEdge, doublePress, IDLE_WALK, recallStep, type PromptHistory, type RecallWalk } from './prompt-history.ts'
 
 /** The Host's modal and popup selector (dsh-client-ui-primitives useModalLayer). */
 const OVERLAY = '[role="dialog"][aria-modal="true"], [data-menu-popup], [role="menu"]'
@@ -72,7 +72,30 @@ const plain = (event: KeyboardEvent): boolean =>
 
 export function installComposerKeys(deps: ComposerKeysDeps): () => void {
   const { document, history } = deps
-  let walk: RecallWalk & { sessionId?: string } = IDLE_WALK
+  let walk: RecallWalk & { sessionId?: string; older?: ReturnType<PromptHistory['read']> } = IDLE_WALK
+
+  /** The draft that a read runs for: a held key must not start more of them. */
+  let reading: { readonly sessionId: string; readonly from: string } | undefined
+
+  /** Up past the entries read so far: read on until there is one more. */
+  const recallOlder = async (sessionId: string, from: string): Promise<void> => {
+    const { older } = walk
+    if (older === undefined) return
+    const mine = reading = { sessionId, from }
+    for (let next = await older.next(); next.done !== true; next = await older.next()) {
+      if (reading !== mine) break
+      // Kept also when the draft has moved on: this step is not read again.
+      walk = { ...walk, entries: next.value }
+      // Typing during the read wins over the recall.
+      if (deps.draft(sessionId)?.text !== from) break
+      const move = recallStep(walk, 'up', from, next.value)
+      walk = { ...walk, ...move.walk }
+      if (move.set === undefined) continue
+      deps.setDraft(sessionId, move.set)
+      break
+    }
+    if (reading === mine) reading = undefined
+  }
 
   const recall = (event: KeyboardEvent, input: Element, sessionId: string): void => {
     const state = deps.draft(sessionId)
@@ -83,16 +106,19 @@ export function installComposerKeys(deps: ComposerKeysDeps): () => void {
     const edge = caretEdge(input, document.getSelection())
     // Not on the edge line: the browser moves the caret.
     if (key === 'up' ? !edge.first : !edge.last) return
+    if (key === 'up' && reading?.sessionId === sessionId && reading.from === state.text) {
+      event.preventDefault()
+      return
+    }
     const live = walk.sessionId === sessionId && walk.index >= 0 && walk.shown === state.text
     if (live) {
-      // The first Up may have answered from the first batch of the list.
-      const cwd = deps.cwd(sessionId)
-      const extended = key === 'up' && cwd !== undefined ? extendWalk(walk, history.peek(cwd)) : walk
-      walk = { ...extended, sessionId }
       const move = recallStep(walk, key, state.text, walk.entries)
-      if (move.set === undefined) return
+      if (move.set === undefined) {
+        if (key === 'up') void recallOlder(sessionId, state.text)
+        return
+      }
       event.preventDefault()
-      walk = { ...move.walk, sessionId }
+      walk = { ...walk, ...move.walk }
       deps.setDraft(sessionId, move.set)
       return
     }
@@ -100,15 +126,8 @@ export function installComposerKeys(deps: ComposerKeysDeps): () => void {
     const cwd = deps.cwd(sessionId)
     if (cwd === undefined) return
     event.preventDefault()
-    const from = state.text
-    void history.load(cwd, sessionId).then(entries => {
-      // Typing during the read wins over the recall.
-      if (deps.draft(sessionId)?.text !== from) return
-      const move = recallStep(IDLE_WALK, 'up', from, entries)
-      if (move.set === undefined) return
-      walk = { ...move.walk, sessionId }
-      deps.setDraft(sessionId, move.set)
-    })
+    walk = { ...IDLE_WALK, sessionId, older: history.read(cwd, sessionId) }
+    void recallOlder(sessionId, state.text)
   }
 
   const onKeyDown = (event: KeyboardEvent): void => {
@@ -131,22 +150,8 @@ export function installComposerKeys(deps: ComposerKeysDeps): () => void {
     }
   }
 
-  const onFocusIn = (event: FocusEvent): void => {
-    const target = event.target as Element | null
-    if (target === null || typeof target.closest !== 'function' || target.closest(COMPOSER) === null) return
-    const sessionId = sessionOf(target)
-    if (sessionId === undefined || !deps.owns(sessionId)) return
-    const cwd = deps.cwd(sessionId)
-    // Warm the list so the first Up after a send needs no wait.
-    if (cwd !== undefined) void history.load(cwd, sessionId)
-  }
-
   document.addEventListener('keydown', onKeyDown, true)
-  document.addEventListener('focusin', onFocusIn, true)
-  return () => {
-    document.removeEventListener('keydown', onKeyDown, true)
-    document.removeEventListener('focusin', onFocusIn, true)
-  }
+  return () => { document.removeEventListener('keydown', onKeyDown, true) }
 }
 
 /** Esc Esc in an idle, empty Claude composer opens the rewind menu. It reads
