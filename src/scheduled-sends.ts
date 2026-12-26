@@ -19,6 +19,9 @@ export interface ScheduledSend {
   at: number
   /** Present on a repeating send: the gap between sends. */
   repeatMs?: number
+  /** A script sends it: DSH draws a notice, and Claude reads that it is not
+   *  from the owner. */
+  automatic?: true
   createdAt: number
 }
 
@@ -52,7 +55,7 @@ export interface ScheduledSendStoreOptions {
   /** The JSON file the pending sends are kept in. */
   file: string
   /** Hand one message to the session. `unavailable` keeps it for a later tick. */
-  deliver: (sessionId: string, text: string) => ScheduledSendDelivery
+  deliver: (sessionId: string, text: string, automatic: boolean) => ScheduledSendDelivery
   now?: () => number
   logger?: { warn: (message: string) => void }
 }
@@ -127,7 +130,7 @@ export class ScheduledSendStore {
     return this.#sends.some(item => item.sessionId === sessionId)
   }
 
-  add(sessionId: string, text: string, at: number, repeatMs?: number): ScheduledSend | 'invalid' | 'full' {
+  add(sessionId: string, text: string, at: number, repeatMs?: number, automatic = false): ScheduledSend | 'invalid' | 'full' {
     const now = this.#now()
     const trimmed = text.trim()
     if (trimmed.length === 0 || trimmed.length > SCHEDULED_SEND_MAX_TEXT_CHARS) return 'invalid'
@@ -141,6 +144,7 @@ export class ScheduledSendStore {
       // A time already past means "now": the next tick sends it.
       at: Math.max(at, now),
       ...(repeatMs === undefined ? {} : { repeatMs: Math.round(repeatMs) }),
+      ...(automatic ? { automatic: true } : {}),
       createdAt: now,
     }
     this.#sends.push(send)
@@ -166,7 +170,7 @@ export class ScheduledSendStore {
       if (send.at > now) continue
       let outcome: ScheduledSendDelivery
       try {
-        outcome = this.#deliver(send.sessionId, send.text)
+        outcome = this.#deliver(send.sessionId, send.text, send.automatic === true)
       } catch (error) {
         this.#logger?.warn(`dsh-claude: scheduled send ${send.id} failed: ${error instanceof Error ? error.message : String(error)}`)
         outcome = 'unavailable'
@@ -265,7 +269,7 @@ export function scheduledSendWaker(options: ScheduledSendWakerOptions): (session
   }
 }
 
-/** `POST <path>` with `{ sessionId, action: 'add', text, at, repeatMs? }` or
+/** `POST <path>` with `{ sessionId, action: 'add', text, at, repeatMs?, automatic? }` or
  *  `{ sessionId, action: 'cancel', id }`. Either answers the session's list. */
 export function registerScheduledSendRoute(
   ctx: Context,
@@ -292,10 +296,10 @@ export function registerScheduledSendRoute(
           return { status: 200, value: { sends: store.list(sessionId) } }
         }
         if (input?.action === 'add') {
-          if (typeof input.text !== 'string' || typeof input.at !== 'number' || (input.repeatMs !== undefined && typeof input.repeatMs !== 'number')) {
+          if (typeof input.text !== 'string' || typeof input.at !== 'number' || (input.repeatMs !== undefined && typeof input.repeatMs !== 'number') || (input.automatic !== undefined && typeof input.automatic !== 'boolean')) {
             return { status: 400, value: { error: 'invalid-request' } }
           }
-          const added = store.add(sessionId, input.text, input.at, input.repeatMs as number | undefined)
+          const added = store.add(sessionId, input.text, input.at, input.repeatMs as number | undefined, input.automatic === true)
           if (added === 'invalid') return { status: 400, value: { error: 'invalid-request' } }
           if (added === 'full') return { status: 409, value: { error: 'too-many' } }
           return { status: 200, value: { sends: store.list(sessionId) } }

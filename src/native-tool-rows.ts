@@ -1,7 +1,7 @@
 import { existsSync, realpathSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { ToolCallId, createAssistantMessage, createToolResultMessage } from '@deepseek-ai/dsh-llm'
+import { ToolCallId, createAssistantMessage, createToolResultMessage, type TokenUsage } from '@deepseek-ai/dsh-llm'
 import { NO_LIMITS, redactText, redactValue, safeDetail } from './events.ts'
 import { CALL_RECORD_TYPE, PROSE_MARK, PROSE_RECORD_TYPE } from './constants.ts'
 
@@ -152,6 +152,7 @@ export class NativeToolRows {
   /** Cleared after a record write fails: rows then draw themselves again. */
   #record: ProseRecordWriter | undefined
   readonly #step: NativeRowStep
+  readonly #usage: () => TokenUsage | undefined
 
   constructor(
     session: NativeRowSession,
@@ -159,12 +160,16 @@ export class NativeToolRows {
     source: { provider: string; model: string },
     record?: ProseRecordWriter,
     step: NativeRowStep = { waits: () => true, open: () => true },
+    /** The size of the newest model request: a step that only has rows (MCP
+     *  tools, a long turn with no proxied call) moves the DSH meter with it. */
+    usage: () => TokenUsage | undefined = () => undefined,
   ) {
     this.#session = session
     this.#cursor = cursor
     this.#source = source
     this.#record = record
     this.#step = step
+    this.#usage = usage
   }
 
   /** Write one record per block of the next batch, just before it. The
@@ -247,10 +252,11 @@ export class NativeToolRows {
       message: createAssistantMessage({ content: [{ ...block }], source: { ...this.#source, [PROSE_MARK]: { at, of: blocks.length, ...(recorded ? { record: true } : {}) } } } as never),
       stream: [],
     }, { surfaceOp: 'append' }] as const)
+    const usage = this.#usage()
     try {
       const written = this.#session.append([
         ...proseRows,
-        ['assistant/message', { turn, step, message: announcement, stream: [] }, { surfaceOp: 'append' }],
+        ['assistant/message', { turn, step, message: announcement, stream: [], ...(usage === undefined ? {} : { usage }) }, { surfaceOp: 'append' }],
         ['tool/call', { turn, step, callId, name, arguments: args }],
       ])
       const call = written.at(-1)
@@ -491,7 +497,7 @@ export function sampleLog(version: number): { header: unknown; rows: unknown[] }
       // Events carry plain JSON in the log.
       return push(type, JSON.parse(JSON.stringify(data)), opts)
     }),
-  }, () => ({ turn: 1, step: 1 }), { provider: 'claude', model: 'probe' })
+  }, () => ({ turn: 1, step: 1 }), { provider: 'claude', model: 'probe' }, undefined, undefined, () => ({ inputTokens: 1, outputTokens: 0, cacheReadTokens: 2 }))
   writer.call('toolu_probe_1', 'Bash', { command: 'true' }, [{ type: 'reasoning', text: 'Checking.' }, { type: 'text', text: 'Listing first.' }])
   writer.result('toolu_probe_1', 'ok', false)
   writer.call('toolu_probe_2', 'Read', { file_path: '/tmp/x' })

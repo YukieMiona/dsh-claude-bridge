@@ -5598,6 +5598,52 @@ describe('Claude native steps', () => {
     await runtime.dispose()
   })
 
+  it('gives each step the size of its own request, also after a compaction inside the turn', async () => {
+    const transport = factory()
+    const owner = fakeAgent()
+    const runtime = supervisor(transport.create, 4, 60_000, undefined, 'native')
+    Object.assign(configs.get(runtime)!, { nativeToolRows: () => ({ ok: true, reason: '' }) })
+    const output = await runtime.runTurn({ agent: owner.agent, prompt: 'work for long', proxiedTools: new Set(['Bash']) })
+    const query = transport.queries[0]!
+    const request = (cached: number) => ({
+      type: 'stream_event',
+      parent_tool_use_id: null,
+      event: { type: 'message_delta', usage: { input_tokens: 2, output_tokens: 40, cache_read_input_tokens: cached, cache_creation_input_tokens: 100 } },
+    }) as unknown as SDKMessage
+    const iterator = output[Symbol.asyncIterator]()
+    const step = async (): Promise<ClaudeTurnStreamEvent[]> => {
+      const seen: ClaudeTurnStreamEvent[] = []
+      for (;;) {
+        const next = await iterator.next()
+        expect(next.done).toBe(false)
+        seen.push(next.value)
+        if (next.value.type === 'tool-calls') return seen
+      }
+    }
+    const usageOf = (events: readonly ClaudeTurnStreamEvent[]) => events.filter(event => event.type === 'usage')
+    query.push(init())
+    query.push(assistantCall('msg-1', 'tool-1', 'Bash', { command: 'make' }))
+    query.push(request(650_000))
+    query.push(toolResultFor('tool-1', 'built'))
+    expect(usageOf(await step())).toEqual([
+      { type: 'usage', usage: { inputTokens: 2, outputTokens: 0, cacheReadTokens: 650_000, cacheCreationTokens: 100 } },
+    ])
+    await runtime.proxyResult(owner.agent, output, 'tool-1', new AbortController().signal)
+    owner.events.push(
+      { type: 'step/end', data: { turn: 1, step: 1 }, seq: owner.events.length, time: Date.now() },
+      { type: 'step/start', data: { turn: 1, step: 2 }, seq: owner.events.length + 1, time: Date.now() },
+    )
+    expect(runtime.continueTurn(owner.agent)).toBe(true)
+    query.push({ type: 'system', subtype: 'compact_boundary', compact_metadata: { trigger: 'auto', pre_tokens: 650_000 } } as unknown as SDKMessage)
+    query.push(assistantCall('msg-2', 'tool-2', 'Bash', { command: 'make test' }))
+    query.push(request(58_000))
+    query.push(toolResultFor('tool-2', 'passed'))
+    expect(usageOf(await step())).toEqual([
+      { type: 'usage', usage: { inputTokens: 2, outputTokens: 0, cacheReadTokens: 58_000, cacheCreationTokens: 100 } },
+    ])
+    await runtime.dispose()
+  })
+
   it('files a background subagent\'s later calls under the step of its Agent card', async () => {
     const transport = factory()
     const owner = fakeAgent()

@@ -55,6 +55,8 @@ import { ClaudeSidecarRepository, type ClaudeSidecarProjection } from './sidecar
 import { claudePermissionMode, type ClaudePermissionMode, type ClaudePermissionSelector } from './permission-mode.ts'
 import { normalizeSdkMessage, type NormalizedSdkMessage } from './sdk-messages.ts'
 import { NativeToolRows, type NativeRowsSupport, type ProseBlock } from './native-tool-rows.ts'
+import { CLAUDE_TURN_SOURCE } from './prompt-sources.ts'
+import { promptUsage, tokenUsage } from './token-usage.ts'
 import { NativeSteps, type ProxyResult, type StepToolCall } from './native-steps.ts'
 import { claudeTasksDir, readClaudeTaskRecords, todosOf, type ClaudeTaskRecord } from './claude-tasks.ts'
 import { syncClaudeTree, type DshToolCall, type TimelineProgressMode } from './timeline-sync.ts'
@@ -1792,7 +1794,7 @@ export class ClaudeSupervisor {
       agent.followup({
         id: id as any,
         role: 'user' as const,
-        source: { kind: 'user' as const },
+        source: { kind: CLAUDE_TURN_SOURCE } as never,
         content: [{ type: 'text' as const, text }],
       })
       return id
@@ -2493,6 +2495,7 @@ export class ClaudeSupervisor {
           waits: () => active.steps?.between !== true,
           open: () => active.steps?.between !== true || stepIsOpen(request.agent.session.snapshotEvents(), active.cursor),
         },
+        () => active.requestUsage === undefined ? undefined : tokenUsage(promptUsage(active.requestUsage)),
       )
     }
     if (active.native && request.proxiedTools !== undefined && request.proxiedTools.size > 0) {
@@ -2501,6 +2504,10 @@ export class ClaudeSupervisor {
         const prose = [...active.stepProse.splice(0), ...active.segment.splice(0)].filter(block => !active.liveDrawn.has(block))
         active.liveText.clear()
         if (prose.length > 0) active.output.push({ type: 'blocks', blocks: prose })
+        // The step carries the size of the request that made it, so the DSH
+        // meter follows a long turn, also after a compaction inside it. The
+        // output of the turn goes out once, with its last step.
+        if (active.requestUsage !== undefined) active.output.push({ type: 'usage', usage: promptUsage(active.requestUsage) })
         active.output.push({ type: 'tool-calls', calls })
       })
       this.#nativeTurns.set(sessionId, {
