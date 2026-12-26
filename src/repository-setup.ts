@@ -700,8 +700,12 @@ export class RepositorySetupService {
     if (await allIn(kept)) return
     // This clone still lists a remote branch that was deleted since the last
     // fetch. Origin first: another remote that is unreachable has no say then.
-    const origin = await this.#run(git, ['-c', 'credential.interactive=never', 'fetch', '--prune', 'origin'], cwd, GIT_FETCH_TIMEOUT_MS)
-    if (origin.exitCode === 0 && await allIn(['--remotes=origin', ...kept])) return
+    // Only when that fetch covers every branch: it prunes no others.
+    const covered = await this.#run(git, ['config', '--get-all', 'remote.origin.fetch'], cwd)
+    if (covered.stdout.trim() === '+refs/heads/*:refs/remotes/origin/*') {
+      const origin = await this.#run(git, ['-c', 'credential.interactive=never', 'fetch', '--prune', 'origin'], cwd, GIT_FETCH_TIMEOUT_MS)
+      if (origin.exitCode === 0 && await allIn(['--remotes=origin', ...kept])) return
+    }
     await this.#fetchRemotes(git, cwd)
     if (!await allIn(['--remotes', ...kept])) {
       throw new RepositorySetupError('unpushed-commits', 'The branch has commits that are neither in the pull request nor on a remote. Nothing was removed. Push or discard them first.')
