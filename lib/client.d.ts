@@ -628,6 +628,7 @@ declare const en: {
   readonly workingWriting: "Writing";
   readonly workingTool: "Running {name}";
   readonly workingWaitingTasks: "Waiting for background tasks";
+  readonly workingWaitingProcess: "Waiting for a free Claude process ({busy}/{limit})";
   readonly workingWaitingYou: "Waiting for you";
   readonly closingDone: "Took {duration}";
   readonly compactCardContext: "Context {percent}%";
