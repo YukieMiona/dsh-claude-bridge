@@ -199,7 +199,9 @@ describe('repository setup cleanup route', () => {
     expect(registry.delete.mock.calls).toEqual(deleted ? [['ws']] : [])
   })
 
-  it.each([false, true])('archives by the physical path before deleting the workspace, archive refused: %s', async refuse => {
+  it.each([
+    { refuse: false, fromLease: false }, { refuse: true, fromLease: false }, { refuse: false, fromLease: true },
+  ])('archives both path spellings before deleting the workspace: %j', async ({ refuse, fromLease }) => {
     const root = await mkdtemp(join(tmpdir(), 'dsh-claude-route-'))
     try {
       const path = join(root, 'link')
@@ -210,7 +212,7 @@ describe('repository setup cleanup route', () => {
       const calls: string[] = []
       const workspace = {
         id: 'ws', path: cwd, sessionIds: ['source', 'other'],
-        getSessionHeaders: () => [{ id: 'source', cwd }, { id: 'other', cwd }],
+        getSessionHeaders: () => [{ id: 'source', cwd }, { id: 'other', cwd: join(path, 'src') }],
       }
       const registry = {
         list: () => [workspace],
@@ -224,12 +226,13 @@ describe('repository setup cleanup route', () => {
       const service = { cleanupMerged: async () => {
         await unlink(path)
         calls.push('removed')
-        return { mode: 'worktree', root, branch: 'feature' }
+        return { mode: 'worktree', root, branch: 'feature', ...(fromLease ? { linkedPath: path } : {}) }
       } }
       registerRepositorySetupRoute(ctx, service as unknown as RepositorySetupService)
       const res = response()
-      await ctx.handler(request('POST', `${CLAUDE_REPOSITORY_SETUP_PATH}/cleanup`, { path, sessionId: 'source' }), res)
+      await ctx.handler(request('POST', `${CLAUDE_REPOSITORY_SETUP_PATH}/cleanup`, { path: fromLease ? cwd : path, sessionId: 'source' }), res)
       expect(res.statusCode).toBe(200)
+      expect(JSON.parse(res.body)).not.toHaveProperty('linkedPath')
       expect(calls).toEqual(['removed', 'archive:source', 'archive:other', ...(refuse ? [] : ['delete:ws'])])
     } finally {
       await rm(root, { recursive: true, force: true })

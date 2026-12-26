@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, unlink, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -699,6 +699,8 @@ describe('repository setup service', () => {
       { stdout: '' },
       { stdout: '' },
       { stdout: '' },
+      { stdout: `worktree ${root}\nbranch refs/heads/main\n` },
+      { stdout: '' },
     ])
     const service = new RepositorySetupService(fake, { leasePath, worktreeRoot, cleanupGraceMs: 0 })
     const result = await service.setup(root, 'main', true)
@@ -726,8 +728,56 @@ describe('worktrees below a symbolic link', () => {
     const leases = async () => JSON.parse(await readFile(leasePath, 'utf8')).leases
     const fake = runtime([{ stdout: '' }, { stdout: '0\n' }, {}, {}])
     const service = new RepositorySetupService(fake, { leasePath, worktreeRoot, cleanupGraceMs: 0 })
-    return { root, disk, path, physical, leasePath, save, leases, fake, service }
+    return { root, disk, path, physical, leasePath, worktreeRoot, save, leases, fake, service }
   }
+
+  it('still sweeps if a former parent of a registered directory is now a file', async () => {
+    const { root, path, service, leases } = await linked()
+    await mkdir(path)
+    await writeFile(join(root, 'file'), '')
+    await service.cleanupOrphans([join(root, 'file', 'old')])
+    expect(await leases()).toEqual([])
+  })
+
+  it.each(['sweep', 'manual', 'root'])('isolates an unreadable lease during cleanup: %s', async mode => {
+    const { root, path, physical, leasePath, service, leases } = await linked()
+    await mkdir(path)
+    const cycle = join(root, 'loop')
+    await symlink(cycle, cycle, 'dir')
+    const [good] = await leases()
+    const bad = { ...good, id: 'bad', branch: 'other', path: join(cycle, 'other') }
+    if (mode === 'root') {
+      bad.root = cycle
+      bad.path = join(root, 'other')
+      await mkdir(bad.path)
+    }
+    await writeFile(leasePath, JSON.stringify({ schemaVersion: 1, leases: [bad, good] }))
+    if (mode === 'manual') await service.cleanupMerged(physical)
+    else await service.cleanupOrphans([])
+    expect((await leases()).map((item: { id: string }) => item.id)).toEqual(['bad'])
+  })
+
+  it('keeps a lease when its link disappears but Git still lists the branch', async () => {
+    const { root, path, physical, worktreeRoot, leasePath, leases } = await linked()
+    await mkdir(path)
+    await unlink(worktreeRoot)
+    const fake = runtime([{}, { stdout: `worktree ${physical}\nbranch refs/heads/feature\n` }])
+    const archive = vi.fn(async () => {})
+    await new RepositorySetupService(fake, { leasePath, worktreeRoot, cleanupGraceMs: 0 }).cleanupOrphans([physical], archive)
+    expect(await leases()).toHaveLength(1)
+    expect(archive).not.toHaveBeenCalled()
+    expect(fake.spawn.mock.calls.map(([call]) => [call.cwd, ...call.argv.slice(1)])).toEqual([
+      [root, 'worktree', 'prune'], [root, 'worktree', 'list', '--porcelain'],
+    ])
+  })
+
+  it('archives both spellings of a removed worktree', async () => {
+    const { path, physical, service } = await linked()
+    await mkdir(path)
+    const archive = vi.fn(async () => {})
+    await service.cleanupOrphans([], archive)
+    expect(archive.mock.calls).toEqual([[physical], [path]])
+  })
 
   it.each([true, false])('keeps a lease claimed by its physical directory, present: %s', async present => {
     const { path, physical, fake, service, leases } = await linked()
@@ -767,7 +817,7 @@ describe('worktrees below a symbolic link', () => {
     await mkdir(path)
     const cycle = join(root, 'loop')
     await symlink(cycle, cycle, 'dir')
-    await service.cleanupOrphans([cycle])
+    await expect(service.cleanupOrphans([cycle])).resolves.toBe('unresolved')
     expect(fake.spawn).not.toHaveBeenCalled()
     expect(await leases()).toHaveLength(1)
   })
@@ -794,7 +844,7 @@ describe('worktrees below a symbolic link', () => {
   it('finds the lease when manual cleanup names the physical directory', async () => {
     const { root, path, physical, service, leases } = await linked()
     await mkdir(path)
-    await expect(service.cleanupMerged(physical)).resolves.toEqual({ mode: 'worktree', root, branch: 'feature' })
+    await expect(service.cleanupMerged(physical)).resolves.toEqual({ mode: 'worktree', root, branch: 'feature', linkedPath: path })
     expect(await leases()).toEqual([])
   })
 })
