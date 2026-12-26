@@ -27,7 +27,9 @@ const KEEPER = join(import.meta.dirname, '..', 'src', 'keeper.ts')
 /** Stands in for the CLI behind the keeper; the SDK side is FakeQuery. */
 const FAKE_CLAUDE = `
 const rl = require('node:readline').createInterface({ input: process.stdin })
-rl.on('line', () => {})
+rl.on('line', line => {
+  if (line.startsWith('answer ')) process.stdout.write(line.slice(7) + '\\n')
+})
 rl.on('close', () => process.exit(0))
 process.on('SIGTERM', () => process.exit(143))
 `
@@ -66,9 +68,10 @@ afterEach(async () => {
   for (const supervisor of supervisors.splice(0)) await supervisor.dispose()
   // A detached keeper outlives its supervisor: end it through its scope-less pid.
   for (const root of roots.splice(0)) {
-    for (const { dir } of detachedKeepers(join(root, 'keepers'))) {
-      const info = readKeeperInfo(dir)
-      if (info !== undefined) {
+    // A crash can also leave a keeper without an adoption record.
+    for (const name of readdirSync(join(root, 'keepers'))) {
+      const info = readKeeperInfo(join(root, 'keepers', name))
+      if (info?.exit === null) {
         try {
           process.kill(info.claudePid!, 'SIGKILL')
           process.kill(info.pid, 'SIGKILL')
@@ -176,6 +179,84 @@ async function drain(stream: AsyncIterable<ClaudeTurnStreamEvent>): Promise<Clau
 }
 
 describe('Claude across a Host restart', { timeout: 20_000 }, () => {
+  it('takes the same Claude and its buffered result on a turn after a Host crash', async () => {
+    const root = fixtureRoot()
+    const first = harness(root)
+    const original = await first.supervisor.runTurn({ agent: first.agent, prompt: 'first', messageId: 'alpha', model: 'opus' })
+    const query = first.queries[0]!
+    await until(() => query.sent.length === 1)
+    const prompt = query.sent[0]!
+    // The SDK sent the prompt but never consumed its result. Drop only the
+    // socket, as in a crash: no supervisor unload and no adopt record from it.
+    query.process.stdin.write(`${JSON.stringify(prompt)}\n`)
+    const buffered = new Promise<void>(resolve => { query.process.stdout.once('data', () => { resolve() }) })
+    query.process.stdin.write(`answer ${JSON.stringify(result('kept answer', prompt.uuid))}\n`)
+    await buffered
+    const dir = query.process.dir
+    const pid = readKeeperInfo(dir)!.claudePid
+    query.process.detach()
+    await query.process.waitForExit(AbortSignal.timeout(5_000))
+    await first.supervisor.dispose()
+    await drain(original).catch(() => undefined)
+
+    const second = harness(root)
+    const stream = await second.supervisor.runTurn({ agent: second.agent, model: 'opus', inputs: {
+      parts: [{ id: 'alpha', prompt: 'first' }, { id: 'resume', prompt: 'resume', autoResume: true }],
+      compose: () => 'unexpected duplicate',
+    } })
+    const adopted = second.queries[0]!
+    expect(adopted.process.dir).toBe(dir)
+    expect(readKeeperInfo(dir)!.claudePid).toBe(pid)
+    const replay = await new Promise<Buffer>(resolve => { adopted.process.stdout.once('data', resolve) })
+    adopted.push(init)
+    adopted.push(JSON.parse(replay.toString()) as SDKMessage)
+    expect((await drain(stream)).at(-1)).toMatchObject({ type: 'complete', text: 'kept answer' })
+    expect(adopted.sent).toEqual([])
+    const next = await second.supervisor.runTurn({ agent: second.agent, prompt: 'second', model: 'opus' })
+    await until(() => adopted.sent.length === 1)
+    adopted.push(result('second answer', adopted.sent[0]!.uuid))
+    expect((await drain(next)).at(-1)).toMatchObject({ type: 'complete', text: 'second answer' })
+    expect(readdirSync(join(root, 'keepers'))).toHaveLength(1)
+  })
+
+  it('adopts an idle Claude after a Host crash without asking for a turn', async () => {
+    const root = fixtureRoot()
+    const first = harness(root)
+    const original = await first.supervisor.runTurn({ agent: first.agent, prompt: 'first', messageId: 'alpha' })
+    const query = first.queries[0]!
+    await until(() => query.sent.length === 1)
+    query.process.stdin.write(`${JSON.stringify(query.sent[0])}\n`)
+    query.push(init)
+    query.push(result('done', query.sent[0]!.uuid))
+    await drain(original)
+    query.process.detach()
+    await query.process.waitForExit(AbortSignal.timeout(5_000))
+    await first.supervisor.dispose()
+    const second = harness(root)
+    await second.supervisor.adoptKeepers(async () => second.agent, join(root, 'keepers'))
+    expect(second.queries[0]?.process.dir).toBe(query.process.dir)
+    expect(second.followups).toEqual([])
+    await second.supervisor.disposeSession('kept-session')
+  })
+
+  it('does not start a second Claude or take a live Host’s keeper for the same session', async () => {
+    const root = fixtureRoot()
+    const first = harness(root)
+    const original = await first.supervisor.runTurn({ agent: first.agent, prompt: 'first' })
+    const query = first.queries[0]!
+    await until(() => query.sent.length === 1)
+    await query.process.startProxy()
+    const second = harness(root)
+    await second.supervisor.adoptKeepers(async () => second.agent, join(root, 'keepers'))
+    expect(second.queries).toEqual([])
+    await expect(second.supervisor.supportedCommands(second.agent)).rejects.toThrow(/keeper/)
+    expect(readdirSync(join(root, 'keepers'))).toHaveLength(1)
+    query.push(init)
+    query.push(result('still here', query.sent[0]!.uuid))
+    expect((await drain(original)).at(-1)).toMatchObject({ type: 'complete', text: 'still here' })
+    await first.supervisor.disposeSession('kept-session')
+  })
+
   it('leaves a mid-turn Claude running on unload and records the turn for the next Host', async () => {
     const root = fixtureRoot()
     const first = harness(root)

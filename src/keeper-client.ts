@@ -2,7 +2,14 @@ import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node
 import { connect, type Socket } from 'node:net'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
-import type { KeeperInfo, KeeperSpec } from './keeper.ts'
+import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
+import { processStart, type KeeperInfo, type KeeperOwner, type KeeperSpec } from './keeper.ts'
+
+const hostStart = processStart(process.pid)
+
+export function keeperHost(): KeeperOwner {
+  return { pid: process.pid, start: hostStart, home: dshHomePath() }
+}
 
 /**
  * The plugin's side of a keeper (keeper.ts): write its spec, start it, and
@@ -76,8 +83,10 @@ export function attachKeeper(sockPath: string, timeoutMs: number, dir?: string):
       }
       // 'error' can fire more than once on a failed connect; fail is idempotent.
       sock.on('error', fail)
+      sock.once('close', fail)
+      sock.setTimeout(Math.max(1, deadline - Date.now()), fail)
       sock.once('connect', () => {
-        sock.write(`${JSON.stringify({ t: 'hello' })}\n`)
+        sock.write(`${JSON.stringify({ t: 'hello', owner: keeperHost() })}\n`)
       })
       const lines = createInterface({ input: sock, crlfDelay: Infinity })
       // readline passes the socket's errors on; the socket handlers own them.
@@ -91,11 +100,19 @@ export function attachKeeper(sockPath: string, timeoutMs: number, dir?: string):
           connection.deliver(message)
           return
         }
+        if (settled) return
+        if (message.t === 'busy') {
+          settled = true
+          sock.destroy()
+          reject(new Error('dsh-claude: keeper busy or attached to another Host'))
+          return
+        }
         if (message.t !== 'hello') {
           early.push(message)
           return
         }
         settled = true
+        sock.setTimeout(0)
         sock.off('error', fail)
         sock.on('error', () => {})
         connection = new KeeperBound(sock, {

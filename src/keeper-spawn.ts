@@ -1,13 +1,13 @@
 import { spawn as spawnChild, type ChildProcess } from 'node:child_process'
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { EventEmitter } from 'node:events'
-import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { constants, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough, Writable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
-import { attachKeeper, dropKeeperSpec, keeperSocketPath, readKeeperInfo, writeKeeperSpec, type KeeperConnection } from './keeper-client.ts'
-import type { KeeperSpec } from './keeper.ts'
+import { attachKeeper, dropKeeperSpec, keeperHost, keeperSocketPath, readKeeperInfo, writeKeeperSpec, type KeeperConnection } from './keeper-client.ts'
+import { keeperOwnership, type KeeperInfo, type KeeperSpec } from './keeper.ts'
 import type { ClaudeProcess } from './spawn.ts'
 
 interface PromptWriteTiming {
@@ -23,7 +23,7 @@ interface PromptWriteTiming {
 
 /** How long a new keeper has to listen and answer the hello. */
 export const KEEPER_ATTACH_TIMEOUT_MS = 10_000
-/** Nobody attached and Claude silent this long: the keeper ends Claude. Longer
+/** Nobody attached this long: the keeper ends Claude. Longer
  *  than a Host restart, so the next Host can attach again; short enough that a
  *  Host that never comes back does not leave Claude running for long. */
 export const KEEPER_ORPHAN_MS = 10 * 60_000
@@ -100,10 +100,44 @@ export function startKeeper(
     : [node, entry, dir]
   // systemd-run's own errors (no bus, a unit name in use) land here, where the
   // attach failure can quote them.
+  const owner = keeperHost()
+  // Publish before scanning: two concurrent starts cannot both miss the other.
+  // A Host that dies before launch leaves only a short reservation.
+  const marker = `starting-${createHash('sha256').update(JSON.stringify([owner.home, spec.sessionId])).digest('hex')}`
+  const reservation = join(dir, marker)
+  writeFileSync(reservation, '', { mode: 0o600 })
+  try {
+    for (const item of readdirSync(root, { withFileTypes: true })) {
+      if (!item.isDirectory()) continue
+      const name = item.name
+      const other = join(root, name)
+      if (other === dir) continue
+      const stamp = statSync(join(other, marker), { throwIfNoEntry: false })
+      const info = readKeeperInfo(other)
+      if (info === undefined) {
+        if (stamp && Date.now() - stamp.mtimeMs < KEEPER_ATTACH_TIMEOUT_MS) throw new Error('dsh-claude: keeper already starting for this session')
+        continue
+      }
+      if (info.exit !== null || info.sessionId !== spec.sessionId || !alive(info.pid)) continue
+      const status = info.owner === undefined ? 'unknown' : keeperOwnership(info.owner, owner)
+      if (status === 'foreign') continue
+      if (status === 'unknown' || (status !== 'busy' && info.attached === false && info.endedBy == null && !hasAdoptRecord(other))) {
+        const warning = `dsh-claude: keeper ${name} has no verified owner or recovery record. Starting a new Claude without disturbing it.`
+        launch.log?.(warning)
+        keeperTrace(warning, root)
+        continue
+      }
+      throw new Error('dsh-claude: a keeper already runs Claude for this session')
+    }
+  } catch (error) {
+    rmSync(reservation, { force: true })
+    rmdirSync(dir)
+    throw error
+  }
   const launchLog = openSync(join(dir, 'launch.log'), 'a', 0o600)
   let child: ChildProcess | undefined
   try {
-    writeKeeperSpec(dir, { ...spec, orphanMs: launch.orphanMs ?? KEEPER_ORPHAN_MS })
+    writeKeeperSpec(dir, { ...spec, owner, orphanMs: launch.orphanMs ?? KEEPER_ORPHAN_MS })
     child = spawnChild(argv[0]!, argv.slice(1), {
       cwd: dir,
       detached: true,
@@ -113,6 +147,7 @@ export function startKeeper(
     child.on('error', error => { launch.log?.(`dsh-claude: keeper ${id} did not start: ${error.message}`) })
     child.unref()
   } catch (error) {
+    rmSync(reservation, { force: true })
     dropKeeperSpec(dir)
     throw error
   } finally {
@@ -134,7 +169,7 @@ export function startKeeper(
       const tail = errorLine(join(dir, 'launch.log'))
       throw new Error(`${error instanceof Error ? error.message : String(error)}${tail === '' ? '' : `; launch: ${tail}`}`)
     },
-  )
+  ).finally(() => { rmSync(reservation, { force: true }) })
   return { dir, connection }
 }
 
@@ -168,16 +203,32 @@ export interface KeeperAdoptRecord {
 const strings = (value: unknown): boolean => Array.isArray(value) && value.every(item => typeof item === 'string')
 
 const ADOPT_FILE = 'adopt.json'
+const RECOVERY_FILE = 'recovery.json'
 
-export function writeAdoptRecord(dir: string, record: KeeperAdoptRecord): void {
-  const path = join(dir, ADOPT_FILE)
+export function writeAdoptRecord(dir: string, record: KeeperAdoptRecord, recovery = false): void {
+  const path = join(dir, recovery ? RECOVERY_FILE : ADOPT_FILE)
   const temporary = `${path}.${String(process.pid)}.tmp`
   writeFileSync(temporary, JSON.stringify(record), { mode: 0o600 })
   renameSync(temporary, path)
 }
 
+/** A normal handoff takes precedence. Never treat a legacy socket as a crash record. */
+function handoffFile(dir: string, info: KeeperInfo): string | undefined {
+  if (info.attached || info.endedBy != null) return
+  if (info.owner !== undefined) {
+    const status = keeperOwnership(info.owner, keeperHost())
+    if (status !== 'ours' && status !== 'gone') return
+  }
+  const handoff = join(dir, ADOPT_FILE)
+  if (existsSync(handoff)) return handoff
+  if (info.owner !== undefined && info.attached === false) return join(dir, RECOVERY_FILE)
+}
+
 export function hasAdoptRecord(dir: string): boolean {
-  return existsSync(join(dir, ADOPT_FILE))
+  const info = readKeeperInfo(dir)
+  if (!info) return existsSync(join(dir, ADOPT_FILE))
+  const file = handoffFile(dir, info)
+  return file !== undefined && existsSync(file)
 }
 
 export function removeAdoptRecord(dir: string): void {
@@ -242,15 +293,17 @@ export function detachedKeepers(root = defaultKeeperRoot()): Array<{
     const dir = join(root, name)
     const info = readKeeperInfo(dir)
     if (info === undefined || info.exit !== null || !alive(info.pid)) continue
+    const file = handoffFile(dir, info)
+    if (file === undefined) continue
     let record: unknown
     let writtenAt: number
     try {
-      record = JSON.parse(readFileSync(join(dir, ADOPT_FILE), 'utf8'))
-      writtenAt = statSync(join(dir, ADOPT_FILE)).mtimeMs
+      record = JSON.parse(readFileSync(file, 'utf8'))
+      writtenAt = statSync(file).mtimeMs
     } catch {
       continue
     }
-    if (isAdoptRecord(record)) found.push({ dir, record, startedAt: info.startedAt, writtenAt })
+    if (isAdoptRecord(record) && info.sessionId === record.sessionId) found.push({ dir, record, startedAt: info.startedAt, writtenAt })
   }
   // Newest first: when one session left two keepers (a second CLI started
   // before adoption), the newer holds its latest state; the older ends at
@@ -273,6 +326,7 @@ export function endedKeeperRecords(root = defaultKeeperRoot()): Array<{ readonly
     const dir = join(root, name)
     const info = readKeeperInfo(dir)
     if (info === undefined || (info.exit === null && alive(info.pid))) continue
+    if (info.owner !== undefined && info.owner.home !== keeperHost().home) continue
     let record: unknown
     try {
       record = JSON.parse(readFileSync(join(dir, ADOPT_FILE), 'utf8'))
@@ -632,6 +686,11 @@ export class KeeperClaudeProcess extends EventEmitter implements ClaudeProcess {
       if (signal.aborted) this.kill('SIGTERM')
       else signal.addEventListener('abort', () => { this.kill('SIGTERM') }, { once: true })
     }
+  }
+
+  /** Only the winner of the keeper's hello can consume a handoff. */
+  async claimed(): Promise<void> {
+    await this.#connection
   }
 
   /** Leave the proxy Claude started with, null for none, for a later Host. */

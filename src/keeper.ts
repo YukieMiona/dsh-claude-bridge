@@ -20,7 +20,7 @@
  * Host, and must not resolve anything next to it.
  */
 import { spawn } from 'node:child_process'
-import { appendFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createServer, type Socket } from 'node:net'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -34,13 +34,45 @@ const EXIT_LINGER_MS = 3_000
 /** SIGTERM to SIGKILL, on a kill message and at the orphan end. */
 const KILL_ESCALATION_MS = 5_000
 
+export interface KeeperOwner {
+  readonly pid: number
+  readonly start: string | null
+  readonly home: string
+}
+
+/** Linux stat field 22, in ticks since boot. The command can contain spaces and parentheses. */
+export function processStart(pid: number): string | null {
+  try {
+    const stat = readFileSync(`/proc/${String(pid)}/stat`, 'utf8')
+    return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19] ?? null
+  } catch {
+    return null
+  }
+}
+
+/** A missing start time cannot prove that a live PID changed hands. */
+export function keeperOwnership(owner: KeeperOwner, host: KeeperOwner): 'ours' | 'gone' | 'busy' | 'unknown' | 'foreign' {
+  if (owner.home !== host.home) return 'foreign'
+  if (!Number.isSafeInteger(owner.pid) || owner.pid <= 0) return 'unknown'
+  if (owner.pid === host.pid && owner.start === host.start) return 'ours'
+  try {
+    process.kill(owner.pid, 0)
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ESRCH' ? 'gone' : 'unknown'
+  }
+  const start = processStart(owner.pid)
+  if (!owner.start || !start) return 'unknown'
+  return owner.start === start ? 'busy' : 'gone'
+}
+
 export interface KeeperSpec {
   readonly command: string
   readonly args: readonly string[]
   readonly cwd: string
   readonly env: Readonly<Record<string, string>>
   readonly sessionId: string
-  /** End Claude after this long with nobody attached and no output. Absent: never. */
+  readonly owner?: KeeperOwner
+  /** End after this much silence or three such intervals without a Host. */
   readonly orphanMs?: number
   /** Socket path; absent means `<dir>/keeper.sock`. */
   readonly sock?: string
@@ -48,6 +80,8 @@ export interface KeeperSpec {
 
 /** What `keeper.json` records, for the boot that finds this keeper. */
 export interface KeeperInfo {
+  readonly owner?: KeeperOwner
+  readonly attached?: boolean
   readonly pid: number
   readonly claudePid: number | undefined
   readonly sessionId: string
@@ -133,11 +167,22 @@ export function runKeeper(dir: string): void {
   let proxy: string | null | undefined
   let dropped = 0
   let orphanTimer: ReturnType<typeof setTimeout> | undefined
+  let orphanDeadline: ReturnType<typeof setTimeout> | undefined
+  const clearOrphan = (): void => {
+    clearTimeout(orphanTimer)
+    clearTimeout(orphanDeadline)
+    orphanTimer = orphanDeadline = undefined
+  }
   const attached = (): boolean => client !== undefined && !client.destroyed
 
+  let owner = spec.owner
   function writeInfo(): void {
-    const info: KeeperInfo = { pid: process.pid, claudePid: child.pid, sessionId: spec.sessionId, startedAt, exit: exit ?? null, endedBy }
-    writeFileSync(infoPath, JSON.stringify(info))
+    const info: KeeperInfo = {
+      pid: process.pid, claudePid: child.pid, sessionId: spec.sessionId, startedAt, exit: exit ?? null, endedBy,
+      ...(owner === undefined ? {} : { owner }), attached: attached(),
+    }
+    writeFileSync(`${infoPath}.tmp`, JSON.stringify(info), { mode: 0o600 })
+    renameSync(`${infoPath}.tmp`, infoPath)
   }
 
   const escalate = (): void => {
@@ -150,22 +195,23 @@ export function runKeeper(dir: string): void {
     }, KILL_ESCALATION_MS).unref()
   }
 
-  // Nobody attached and Claude silent for orphanMs: the Host that started
-  // this keeper is gone for good. Closing stdin ends a stream-json CLI cleanly;
-  // SIGTERM and SIGKILL catch one that does not.
-  const endOrphan = (): void => {
-    if (attached() || exit !== undefined) return
-    log(`orphan: nobody attached and no output for ${String(spec.orphanMs)} ms, ending claude`)
+  const endOrphan = (reason: string): void => {
+    if (attached() || exit !== undefined || endedBy !== null) return
+    clearOrphan()
+    log(`orphan: ${reason}, ending claude`)
     endedBy = 'orphan'
     child.stdin.end()
     setTimeout(() => {
       if (exit === undefined) escalate()
     }, KILL_ESCALATION_MS).unref()
+    writeInfo()
   }
   const armOrphan = (): void => {
-    clearTimeout(orphanTimer)
-    if (spec.orphanMs !== undefined && spec.orphanMs > 0 && !attached() && exit === undefined) {
-      orphanTimer = setTimeout(endOrphan, spec.orphanMs)
+    clearOrphan()
+    if (spec.orphanMs !== undefined && spec.orphanMs > 0 && !attached() && exit === undefined && endedBy === null) {
+      // Ten minutes of silence or thirty minutes without a Host, whichever comes first.
+      orphanTimer = setTimeout(endOrphan, spec.orphanMs, 'no output')
+      orphanDeadline = setTimeout(endOrphan, 3 * spec.orphanMs, 'reconnect deadline')
     }
   }
 
@@ -185,7 +231,7 @@ export function runKeeper(dir: string): void {
     lastOut += 1
     const line = `${JSON.stringify({ t: 'out', line: text, n: lastOut })}\n`
     if (attached()) client!.write(line)
-    else armOrphan()
+    else orphanTimer?.refresh()
     if (unacked.size >= KEEPER_BUFFER_LINES) {
       const oldest = unacked.keys().next().value
       if (oldest !== undefined) unacked.delete(oldest)
@@ -197,7 +243,7 @@ export function runKeeper(dir: string): void {
     if (exit !== undefined) return
     exit = { code, signal }
     endedBy ??= 'child'
-    clearTimeout(orphanTimer)
+    clearOrphan()
     log(why)
     writeInfo()
     send({ t: 'exit', code, signal })
@@ -220,18 +266,16 @@ export function runKeeper(dir: string): void {
   armOrphan()
 
   const server = createServer(sock => {
-    // One client at a time: a new Host replaces the old one.
-    if (client !== undefined && !client.destroyed) client.destroy()
-    client = sock
-    clearTimeout(orphanTimer)
     sock.on('error', () => {})
-    log(`attach unacked=${String(unacked.size)} buffered=${String(buffer.length)} dropped=${String(dropped)}`)
-    sock.on('close', () => {
+    const release = (): void => {
       if (client !== sock) return
       client = undefined
       log(`detach unacked=${String(unacked.size)} buffered=${String(buffer.length)}`)
       armOrphan()
-    })
+      writeInfo()
+    }
+    sock.on('end', release)
+    sock.on('close', release)
     const reader = createInterface({ input: sock, crlfDelay: Infinity })
     // readline passes socket errors on (ECONNRESET from a Host that died).
     reader.on('error', () => {})
@@ -243,6 +287,30 @@ export function runKeeper(dir: string): void {
         return
       }
       if (!isRecord(message)) return
+      if (client !== sock) {
+        if (message.t !== 'hello' || sock.writableEnded) return
+        const next = message.owner
+        if (!isRecord(next) || typeof next.home !== 'string' || typeof next.pid !== 'number'
+          || !(typeof next.start === 'string' || next.start === null)) {
+          sock.end('{"t":"busy"}\n')
+          return
+        }
+        // The keeper serializes claims. Recheck here: a scan can predate a
+        // different Host's claim, even if that Host disconnected since then.
+        const host = { pid: next.pid, home: next.home, start: next.start }
+        const status = owner === undefined ? 'ours' : keeperOwnership(owner, host)
+        // After exit, a late reader can collect the status before the first socket closes.
+        const inUse = exit === undefined && (attached() || endedBy !== null)
+        if (inUse || (status !== 'ours' && status !== 'gone')) {
+          sock.end('{"t":"busy"}\n')
+          return
+        }
+        client = sock
+        owner = host
+        clearOrphan()
+        writeInfo()
+        log(`attach unacked=${String(unacked.size)} buffered=${String(buffer.length)} dropped=${String(dropped)}`)
+      }
       if (message.t === 'hello') {
         sock.write(`${JSON.stringify({ t: 'hello', pid: process.pid, claudePid: child.pid, buffered: unacked.size + buffer.length, dropped, ...(proxy === undefined ? {} : { proxy }) })}\n`)
         if (dropped > 0) sock.write(`${JSON.stringify({ t: 'err', line: `keeper: ${String(dropped)} output lines dropped while detached` })}\n`)
@@ -271,6 +339,7 @@ export function runKeeper(dir: string): void {
           endedBy = 'client'
           if (message.atOnce === true) child.kill('SIGKILL')
           else escalate()
+          writeInfo()
         }
       }
     })

@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import { attachKeeper, keeperSocketPath, readKeeperInfo, writeKeeperSpec, type KeeperConnection } from '../src/keeper-client.ts'
 import type { KeeperSpec } from '../src/keeper.ts'
 
@@ -14,6 +15,7 @@ const FAKE_CLAUDE = `
 const rl = require('node:readline').createInterface({ input: process.stdin })
 rl.on('line', line => {
   if (line === 'quit') process.exit(3)
+  if (line === 'stream') setInterval(() => process.stdout.write('tick\\n'), 25)
   const burst = /^burst (\\d+)$/.exec(line)
   if (burst) { for (let i = 1; i <= Number(burst[1]); i++) process.stdout.write('b' + i + '\\n'); return }
   if (line === 'warn') { process.stderr.write('careful\\n'); return }
@@ -173,9 +175,60 @@ describe('keeper', () => {
   })
 
   it('ends Claude after orphanMs with nobody attached and no output', async () => {
-    const { dir } = startKeeper({ orphanMs: 300 })
-    await until(() => readKeeperInfo(dir)?.exit != null)
+    const { dir, sock } = startKeeper({ orphanMs: 600 })
+    const connection = await attach(sock, dir)
+    const ready = lines(connection, 1)
+    connection.write('ready\n')
+    await ready
+    connection.close()
+    await until(() => readKeeperInfo(dir)?.exit != null, 1_400)
     expect(readKeeperInfo(dir)).toMatchObject({ endedBy: 'orphan', exit: { code: 0 } })
+  })
+
+  it('bounds the orphan lifetime even when Claude keeps writing', async () => {
+    const { dir, sock } = startKeeper({ orphanMs: 600 })
+    const connection = await attach(sock, dir)
+    const ready = lines(connection, 3)
+    connection.write('stream\n')
+    expect((await ready).at(-1)?.[0]).toBe('tick')
+    connection.close()
+    await new Promise(resolve => setTimeout(resolve, 950))
+    expect(readKeeperInfo(dir)?.exit, 'output extends the idle limit').toBeNull()
+    await until(() => readKeeperInfo(dir)?.exit != null, 2_000)
+    expect(readKeeperInfo(dir)).toMatchObject({ endedBy: 'orphan', exit: { code: 0 } })
+  })
+
+  it('refuses a competing attach without disconnecting the live Host', async () => {
+    const { dir, sock } = startKeeper()
+    const owner = await attach(sock, dir)
+    await expect(attachKeeper(sock, 300, dir)).rejects.toThrow(/busy|attached/)
+    const reply = lines(owner, 1)
+    owner.write('still attached\n')
+    expect(await reply).toEqual([['echo:still attached', 1]])
+  })
+
+  it('protects an owner between connects and releases the claim if it dies before adoption', async () => {
+    const { dir, sock } = startKeeper()
+    await until(() => existsSync(sock))
+    const source = `
+      const socket = require('node:net').connect(process.argv[1])
+      const owner = { pid: process.pid, start: null, home: process.argv[2] }
+      socket.write(JSON.stringify({ t: 'hello', owner }) + '\\n')
+      socket.once('data', () => socket.end())
+      socket.once('close', () => process.send('claimed'))
+      process.on('message', () => process.exit(0))
+    `
+    const claimant = spawn(process.execPath, ['-e', source, sock, dshHomePath()], { stdio: ['ignore', 'ignore', 'ignore', 'ipc'] })
+    keepers.push(claimant)
+    await new Promise(resolve => { claimant.once('message', resolve) })
+    await expect(attachKeeper(sock, 300, dir)).rejects.toThrow(/busy|attached/)
+    const died = new Promise(resolve => { claimant.once('exit', resolve) })
+    claimant.send('exit')
+    await died
+    const next = await attach(sock, dir)
+    const reply = lines(next, 1)
+    next.write('survived\n')
+    expect(await reply).toEqual([['echo:survived', 1]])
   })
 
   it('reports a Claude binary that is not found as an exit', async () => {
