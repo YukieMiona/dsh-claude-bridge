@@ -803,7 +803,14 @@ export class RepositoryStatusService {
       const head = /^# branch\.oid (\S+)$/mu.exec(statusResult.stdout)?.[1] ?? ''
       const against = async <T>(question: string, base: string, ask: (base: string) => Promise<T | undefined>): Promise<T | undefined> =>
         await this.#fact(cwd, `${question} ${base}`, `${head}|${await originRefStamp(commonDir, base)}`, () => ask(base)).catch(() => undefined)
-      const diffBase = await against('merge-base', pullRequest?.baseBranch ?? 'HEAD', base => this.#mergeBase(cwd, git, base)) ?? 'HEAD'
+      const fork = await against('merge-base', pullRequest?.baseBranch ?? 'HEAD', base => this.#mergeBase(cwd, git, `refs/remotes/origin/${base}`))
+      // A squash merge leaves the commits of the branch out of its base. They
+      // have landed all the same: only what came after them is still a change.
+      const merged = pullRequest?.state === 'merged' ? pullRequest.headCommit : undefined
+      const landed = merged === undefined || fork === undefined
+        ? undefined
+        : await this.#fact(cwd, 'landed', `${head}|${merged}|${fork}`, () => this.#landed(cwd, git, merged, fork)).catch(() => undefined)
+      const diffBase = landed ?? fork ?? 'HEAD'
       const diff = status.dirty || diffBase !== 'HEAD'
         ? await this.#reusedDiff(cwd, git, root, diffBase, statusResult, signal)
         : { additions: 0, deletions: 0, files: 0, truncated: false }
@@ -835,11 +842,23 @@ export class RepositoryStatusService {
     return Number.isSafeInteger(count) && count >= 0 ? count : undefined
   }
 
-  async #mergeBase(cwd: string, git: string, baseBranch: string): Promise<string | undefined> {
-    const result = await answer(this.#runtime, git, ['merge-base', 'HEAD', `refs/remotes/origin/${baseBranch}`], cwd, GIT_TIMEOUT_MS)
+  async #mergeBase(cwd: string, git: string, other: string): Promise<string | undefined> {
+    const result = await answer(this.#runtime, git, ['merge-base', 'HEAD', other], cwd, GIT_TIMEOUT_MS)
     if (result.exitCode !== 0 || result.lossy) return undefined
     const oid = bounded(result.stdout)
     return /^[0-9a-f]{40}$/iu.test(oid) ? oid : undefined
+  }
+
+  /** The last commit of HEAD that a merged pull request, which ended at
+   *  `merged`, brought to its base. Undefined when that commit is not in this
+   *  repository, or when it is older than `fork`: a new branch can have the
+   *  name of an old one. */
+  async #landed(cwd: string, git: string, merged: string, fork: string): Promise<string | undefined> {
+    if (!/^[0-9a-f]{40}$/iu.test(merged)) return undefined
+    const oid = await this.#mergeBase(cwd, git, merged)
+    if (oid === undefined) return undefined
+    const newer = await answer(this.#runtime, git, ['merge-base', '--is-ancestor', fork, oid], cwd, GIT_TIMEOUT_MS)
+    return newer.exitCode === 0 ? oid : undefined
   }
 
   /** The diff of the last inspection while the checkout has not changed. It
