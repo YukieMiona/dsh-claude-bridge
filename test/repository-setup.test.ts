@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -553,6 +553,19 @@ describe('repository setup service', () => {
     expect(cleanup.flat()).not.toContain('status')
   })
 
+  it('keeps leased and unleased worktrees with an active subdirectory', async () => {
+    const { root, leasePath, worktreeRoot } = await roots()
+    const fake = runtime([{ stdout: `${root}\n` }, { stdout: '# branch.head main\n' }, { stdout: 'main\n' }, ...Array.from({ length: 6 }, () => ({ stdout: '' }))])
+    const service = new RepositorySetupService(fake, { leasePath, worktreeRoot, cleanupGraceMs: 0 })
+    const leased = await service.setup(root, 'main', true)
+    const unleased = join(worktreeRoot, 'extra')
+    const active = [join(leased.path, 'src'), join(unleased, 'src')]
+    for (const path of active) await mkdir(path, { recursive: true })
+    await service.cleanupOrphans(active)
+    expect(fake.spawn.mock.calls.some(([call]) => call.argv.includes('remove'))).toBe(false)
+    expect(existsSync(unleased)).toBe(true)
+  })
+
   it('keeps the sessions of a worktree that Git refuses to remove', async () => {
     const { root, leasePath, worktreeRoot } = await roots()
     const setup = runtime([{ stdout: `${root}\n` }, { stdout: '# branch.head main\n' }, { stdout: 'main\n' }, ...Array.from({ length: 6 }, () => ({ stdout: '' }))])
@@ -694,6 +707,129 @@ describe('repository setup service', () => {
     expect(fake.spawn.mock.calls.every(call => call[0].cwd === root)).toBe(true)
     expect(fake.spawn.mock.calls.map(call => call[0].argv)).toContainEqual(['/bin/git', 'worktree', 'prune'])
     expect(result.path.length).toBeGreaterThan(0)
+  })
+})
+
+describe('worktrees below a symbolic link', () => {
+  async function linked() {
+    const { root, leasePath, worktreeRoot } = await roots()
+    const disk = join(root, 'disk')
+    await mkdir(disk)
+    await symlink(disk, worktreeRoot, 'dir')
+    const path = join(worktreeRoot, 'feature')
+    const physical = join(await realpath(disk), 'feature')
+    await mkdir(join(root, 'state'))
+    const save = async (lease: string) => writeFile(leasePath, JSON.stringify({ schemaVersion: 1, leases: [
+      { id: 'lease', root, path: lease, branch: 'feature', createdAt: '2020-01-01T00:00:00Z' },
+    ] }))
+    await save(path)
+    const leases = async () => JSON.parse(await readFile(leasePath, 'utf8')).leases
+    const fake = runtime([{ stdout: '' }, { stdout: '0\n' }, {}, {}])
+    const service = new RepositorySetupService(fake, { leasePath, worktreeRoot, cleanupGraceMs: 0 })
+    return { root, disk, path, physical, leasePath, save, leases, fake, service }
+  }
+
+  it('still sweeps if a former parent of a registered directory is now a file', async () => {
+    const { root, path, service, leases } = await linked()
+    await mkdir(path)
+    await writeFile(join(root, 'file'), '')
+    await service.cleanupOrphans([join(root, 'file', 'old')])
+    expect(await leases()).toEqual([])
+  })
+
+  it.each(['sweep', 'manual', 'root'])('isolates an unreadable lease during cleanup: %s', async mode => {
+    const { root, path, physical, leasePath, service, leases } = await linked()
+    await mkdir(path)
+    const cycle = join(root, 'loop')
+    await symlink(cycle, cycle, 'dir')
+    const [good] = await leases()
+    const bad = { ...good, id: 'bad', branch: 'other', path: join(cycle, 'other') }
+    if (mode === 'root') {
+      bad.root = cycle
+      bad.path = join(root, 'other')
+      await mkdir(bad.path)
+    }
+    await writeFile(leasePath, JSON.stringify({ schemaVersion: 1, leases: [bad, good] }))
+    if (mode === 'manual') await service.cleanupMerged(physical)
+    else await service.cleanupOrphans([])
+    expect((await leases()).map((item: { id: string }) => item.id)).toEqual(['bad'])
+  })
+
+  it('archives both spellings of a removed worktree', async () => {
+    const { path, physical, service } = await linked()
+    await mkdir(path)
+    const archive = vi.fn(async () => {})
+    await service.cleanupOrphans([], archive)
+    expect(archive.mock.calls).toEqual([[physical], [path]])
+  })
+
+  it.each([true, false])('keeps a lease claimed by its physical directory, present: %s', async present => {
+    const { path, physical, fake, service, leases } = await linked()
+    if (present) await mkdir(path)
+    await service.cleanupOrphans([physical])
+    expect(fake.spawn).not.toHaveBeenCalled()
+    expect(await leases()).toHaveLength(1)
+  })
+
+  it('resolves a new claim through a link even when its last directories are missing', async () => {
+    const { path, physical, fake, save, service } = await linked()
+    await mkdir(path)
+    await save(physical)
+    await service.cleanupOrphans([], undefined, () => [join(path, 'missing', 'src')])
+    expect(fake.spawn).not.toHaveBeenCalled()
+    expect(existsSync(physical)).toBe(true)
+  })
+
+  it('keeps a physical directory when its lease uses a link and Git refuses removal', async () => {
+    const { path, physical, leasePath, disk } = await linked()
+    await mkdir(path)
+    const fake = runtime([{ exitCode: 128 }])
+    await new RepositorySetupService(fake, { leasePath, legacyWorktreeRoot: disk, cleanupGraceMs: 0 }).cleanupOrphans([])
+    expect(existsSync(physical)).toBe(true)
+  })
+
+  it('keeps a lease when a directory cannot resolve because of a link cycle', async () => {
+    const { path, service, fake, leases } = await linked()
+    await symlink(path, path, 'dir')
+    await service.cleanupOrphans([])
+    expect(fake.spawn).not.toHaveBeenCalled()
+    expect(await leases()).toHaveLength(1)
+  })
+
+  it('skips removal if a registered directory cannot resolve', async () => {
+    const { root, path, service, fake, leases } = await linked()
+    await mkdir(path)
+    const cycle = join(root, 'loop')
+    await symlink(cycle, cycle, 'dir')
+    await expect(service.cleanupOrphans([cycle])).resolves.toBe('unresolved')
+    expect(fake.spawn).not.toHaveBeenCalled()
+    expect(await leases()).toHaveLength(1)
+  })
+
+  it('archives a vanished worktree by the physical path below its existing parent', async () => {
+    const { physical, service } = await linked()
+    const archive = vi.fn(async () => {})
+    await service.cleanupOrphans([], archive)
+    expect(archive).toHaveBeenCalledWith(physical)
+  })
+
+  it('protects an unleased directory and archives only its unclaimed sibling by physical path', async () => {
+    const { disk, path, service, physical } = await linked()
+    const sibling = join(disk, 'extra')
+    await mkdir(sibling)
+    await mkdir(path)
+    const archive = vi.fn(async () => {})
+    await service.cleanupOrphans([physical, await realpath(sibling)], archive)
+    expect(existsSync(sibling)).toBe(true)
+    await service.cleanupOrphans([physical], archive)
+    expect(archive.mock.calls).toEqual([[join(await realpath(disk), 'extra')]])
+  })
+
+  it('finds the lease when manual cleanup names the physical directory', async () => {
+    const { root, path, physical, service, leases } = await linked()
+    await mkdir(path)
+    await expect(service.cleanupMerged(physical)).resolves.toEqual({ mode: 'worktree', root, branch: 'feature', linkedPath: path })
+    expect(await leases()).toEqual([])
   })
 })
 

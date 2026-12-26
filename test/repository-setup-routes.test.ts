@@ -1,3 +1,6 @@
+import { mkdir, mkdtemp, realpath, rm, symlink, unlink } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Context } from '@deepseek-ai/cordis'
@@ -164,6 +167,92 @@ describe('repository setup route', () => {
 })
 
 describe('repository setup cleanup route', () => {
+  it.each([
+    { main: '/wt', others: ['/wt/module', '/wt-backup', '/WT'], archived: ['source', 's0'], deleted: false },
+    { main: '/new', others: ['/wt/module'], archived: ['source', 's0'], deleted: false },
+    { main: '/wt', others: ['/wt/module'], archived: ['source', 's0'], deleted: true },
+    { main: '/wt', others: [], archived: ['source'], deleted: false, join: true },
+    { main: '/wt', others: ['/wt'], archived: ['source', 's0'], deleted: true, legacy: true },
+  ])('archives only sessions in the removed tree: %j', async ({ main, others, archived, deleted, join, legacy }) => {
+    const headers = [{ id: 'source', cwd: '/wt' }, ...others.map((cwd, i) => ({ id: `s${i}`, cwd }))]
+    const workspace = {
+      id: 'ws', ...(legacy ? { path: main } : { defaultEnvironmentId: 'env' }),
+      get sessionIds() { return headers.map(header => header.id) },
+      getSessionHeaders: () => [...headers],
+    }
+    const registry = {
+      list: () => [workspace],
+      ...(legacy ? {} : { environments: {
+        require: () => ({ id: 'env', resources: [{ kind: 'dir', path: main }] }),
+        mainDirectory: () => main,
+      } }),
+      archiveSession: vi.fn(async () => { if (join) headers.push({ id: 'late', cwd: '/other' }) }),
+      delete: vi.fn(async () => true),
+    }
+    const ctx = Object.assign(context(), { get: (key: string) => key === 'workspaceRegistry' ? registry : undefined })
+    const service = { cleanupMerged: async () => ({ mode: 'worktree', root: '/repo', branch: 'feature' }) }
+    registerRepositorySetupRoute(ctx, service as unknown as RepositorySetupService)
+    const res = response()
+    await ctx.handler(request('POST', `${CLAUDE_REPOSITORY_SETUP_PATH}/cleanup`, { path: '/wt', sessionId: 'source' }), res)
+    expect(res.statusCode).toBe(200)
+    expect(registry.archiveSession.mock.calls).toEqual(archived.map(id => [id]))
+    expect(registry.delete.mock.calls).toEqual(deleted ? [['ws']] : [])
+  })
+
+  it.each([
+    { refuse: false, fromLease: false }, { refuse: true, fromLease: false }, { refuse: false, fromLease: true },
+  ])('archives both path spellings before deleting the workspace: %j', async ({ refuse, fromLease }) => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-claude-route-'))
+    try {
+      const path = join(root, 'link')
+      const tree = join(root, 'tree')
+      await mkdir(tree)
+      await symlink(tree, path, 'dir')
+      const cwd = await realpath(path)
+      const calls: string[] = []
+      const workspace = {
+        id: 'ws', path: cwd, sessionIds: ['source', 'other'],
+        getSessionHeaders: () => [{ id: 'source', cwd }, { id: 'other', cwd: join(path, 'src') }],
+      }
+      const registry = {
+        list: () => [workspace],
+        archiveSession: async (id: string) => {
+          calls.push(`archive:${id}`)
+          if (refuse && id === 'other') throw new Error('active session')
+        },
+        delete: async (id: string) => { calls.push(`delete:${id}`); return true },
+      }
+      const ctx = Object.assign(context(), { get: (key: string) => key === 'workspaceRegistry' ? registry : undefined })
+      const service = { cleanupMerged: async () => {
+        await unlink(path)
+        calls.push('removed')
+        return { mode: 'worktree', root, branch: 'feature', ...(fromLease ? { linkedPath: path } : {}) }
+      } }
+      registerRepositorySetupRoute(ctx, service as unknown as RepositorySetupService)
+      const res = response()
+      await ctx.handler(request('POST', `${CLAUDE_REPOSITORY_SETUP_PATH}/cleanup`, { path: fromLease ? cwd : path, sessionId: 'source' }), res)
+      expect(res.statusCode).toBe(200)
+      expect(JSON.parse(res.body)).not.toHaveProperty('linkedPath')
+      expect(calls).toEqual(['removed', 'archive:source', 'archive:other', ...(refuse ? [] : ['delete:ws'])])
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('still reports the successful removal if the registry throws afterwards', async () => {
+    const calls: string[] = []
+    const registry = { list: () => { calls.push('read'); throw new Error('unavailable registry') } }
+    const ctx = Object.assign(context(), { get: (key: string) => key === 'workspaceRegistry' ? registry : undefined })
+    const result = { mode: 'worktree', root: '/repo', branch: 'feature' }
+    const service = { cleanupMerged: async () => { calls.push('removed'); return result } }
+    registerRepositorySetupRoute(ctx, service as unknown as RepositorySetupService)
+    const res = response()
+    await ctx.handler(request('POST', `${CLAUDE_REPOSITORY_SETUP_PATH}/cleanup`, { path: '/wt', sessionId: 'source' }), res)
+    expect(calls).toEqual(['removed', 'read'])
+    expect(res.statusCode).toBe(200)
+    expect(JSON.parse(res.body)).toEqual(result)
+  })
+
   it('cleans up merged checkouts through the service', async () => {
     const ctx = context()
     const service = {

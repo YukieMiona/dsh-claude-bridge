@@ -3,7 +3,9 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import { CLAUDE_REPOSITORY_SETUP_PATH } from './constants.ts'
 import { json, registerPluginRoute, type PluginRouteIo } from './http.ts'
+import { archiveCleanedWorkspace, type WorktreeRegistry } from './worktree-sessions.ts'
 import {
+  physicalWorktreePath,
   RepositorySetupError,
   type RepositorySetupResult,
   type RepositorySetupService,
@@ -143,8 +145,21 @@ export function registerRepositorySetupRoute(
           const branch = typeof input.branch === 'string' && input.branch.length > 0 ? input.branch : undefined
           const baseBranch = typeof input.baseBranch === 'string' && input.baseBranch.length > 0 ? input.baseBranch : undefined
           const pullRequestHead = typeof input.pullRequestHead === 'string' && input.pullRequestHead.length > 0 ? input.pullRequestHead : undefined
-          const result = await service.cleanupMerged(path, baseBranch, branch, pullRequestHead)
+          const sessionId = optionalString(input, 'sessionId')
+          // The link can disappear with the worktree. Capture the session directory first.
+          const physical = await physicalWorktreePath(path)
+          const { linkedPath, ...result } = await service.cleanupMerged(physical, baseBranch, branch, pullRequestHead)
           cleaned?.(path, branch)
+          if (result.mode === 'worktree' && sessionId) {
+            // The removal already succeeded. A registry failure must not invite a retry of the Git operation.
+            try {
+              const registry = ctx.get('workspaceRegistry') as WorktreeRegistry | undefined
+              const roots = linkedPath === undefined ? [physical, path] : [physical, path, linkedPath]
+              if (registry) await archiveCleanedWorkspace(roots, sessionId, registry)
+            } catch {
+              ctx.logger.warn('dsh-claude: worktree removed, workspace cleanup incomplete')
+            }
+          }
           return json(res, 200, result)
         }
         // The Host's own workspace deletion publishes no server-side event, so

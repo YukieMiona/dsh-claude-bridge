@@ -409,10 +409,10 @@ export function ClaudeHeroRepositoryCapsule({
 }
 
 export function ClaudeHeroRepositoryControls({
-  sessionId, useSessions, useWorkspaces, input, t, prepare, prepareMany, lockComposer,
+  sessionId, useSessions, input, t, prepare, prepareMany, lockComposer,
 }: ClaudeHeroRepositoryControlsProps) {
-  const cwd = useSessions(state => state.byId[sessionId]?.cwd)
-  const workspacePath = useWorkspaces(state => state.items.find(item => item.sessionIds.includes(sessionId))?.path)
+  // A workspace can change its main directory without moving an existing session.
+  const path = useSessions(state => state.byId[sessionId]?.cwd) || undefined
   const [portal, setPortal] = useState<HTMLElement>()
   const hasPortal = portal !== undefined
   const [branches, setBranches] = useState<RepositoryBranchList>()
@@ -439,7 +439,6 @@ export function ClaudeHeroRepositoryControls({
   const ticketListSide = useListSide(ticketMenuOpen, ticketPickerRef)
   const pendingRef = useRef(false)
   const refreshRef = useRef<AbortController>()
-  const path = workspacePath ?? cwd
 
   useEffect(() => {
     if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return
@@ -527,7 +526,7 @@ export function ClaudeHeroRepositoryControls({
   const availableBranches = branches === undefined ? [] : repositoryBranchOptions(branches)
   // A ticket alone routes the submission through prepare: without a worktree it
   // stays on the selected branch, with one it opens a worktree named after the key.
-  const changed = branches !== undefined && selected.length > 0 && (worktree || tickets.length > 0 || selected !== branches.current)
+  const changed = path !== undefined && branches !== undefined && selected.length > 0 && (worktree || tickets.length > 0 || selected !== branches.current)
   useEffect(() => {
     if (!changed || portal === undefined || busy) return
     const submit = (event: KeyboardEvent | MouseEvent): void => {

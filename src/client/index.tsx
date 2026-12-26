@@ -112,7 +112,7 @@ interface RemoteFace {
   agentPresets: AgentPresetRemote
   /** Host `dsh-api-session-controller`: one history page of a session's log. */
   session?: {
-    page(request: { address: { kind: 'session'; sessionId: string }; maxMessages: number }, cancel: AbortSignal):
+    events(request: { address: { kind: 'session'; sessionId: string }; maxMessages: number }, cancel: AbortSignal):
       Promise<{ ok: true; value: { records: readonly unknown[] } } | { ok: false }>
   }
   /** Host `dsh-api-workspace-files`; absent when the bundle leaves it out. */
@@ -603,17 +603,6 @@ ${error.stack ?? ''}`
         t,
         openDiff: root => openDiffPanel(sessionId, root),
         ...(submitPrompt === undefined ? {} : { submitPrompt }),
-        ...(workspaces === undefined ? {} : {
-          deleteWorkspace: async () => {
-            const workspace = workspaces.list.getSnapshot().items.find(item => item.sessionIds.includes(sessionId as SessionId))
-            if (workspace === undefined) return
-            // Deleting a workspace drops its sessions into the unaccounted
-            // group, so archive them first -- DSH's "delete session" is an
-            // archive, and the worktree they point at is already gone.
-            for (const id of workspace.sessionIds) await workspaces.archiveSession(id)
-            await workspaces.delete(workspace.workspaceId)
-          },
-        }),
       }
     },
   }, ClaudeRepositoryStatus))
@@ -738,15 +727,14 @@ ${error.stack ?? ''}`
   // rewind menu. Needs the Host shortcuts service for the Esc sequence and
   // its interval; without it the plugin keeps everything else.
   if (sessions !== undefined && conversation !== undefined && typeof document !== 'undefined') {
-    const page = remote?.session?.page
     const history = new PromptHistory({
       rows: () => historyRows(sessions.list.getSnapshot() as unknown as DirectoryListState),
       page: async (sessionId, maxMessages) => {
-        if (page === undefined) {
-          diagnostics.report('boot-check', 'prompt history: the Host remote.session.page is missing')
+        if (remote?.session?.events === undefined) {
+          diagnostics.report('boot-check', 'prompt history: the Host remote.session.events is missing')
           return []
         }
-        const result = await page({ address: { kind: 'session', sessionId }, maxMessages }, hostCallSignal())
+        const result = await remote.session.events({ address: { kind: 'session', sessionId }, maxMessages }, hostCallSignal())
         if (!result.ok) throw new Error('The Host gave no page of the session.')
         return result.value.records
       },

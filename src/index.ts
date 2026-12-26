@@ -67,7 +67,7 @@ import { restoreWorktreeTree } from './worktree-snapshot.ts'
 import { linkedRepositoryShown, touchedFilePaths, touchedPullRequests, touchedRepositoryRoots, visitedPaths } from './touched-repositories.ts'
 import { SessionRootLedger } from './session-root-ledger.ts'
 import { ReviewCommentStore } from './review-comments.ts'
-import { archiveWorktreeSessions } from './worktree-sessions.ts'
+import { archiveWorktreeSessions, workspacePaths, type WorktreeRegistry } from './worktree-sessions.ts'
 import { registerClaudeWarmRoute } from './warm-start-routes.ts'
 import { canonicalClaudeSelection, claudeModelRow, claudeModelsOf, claudeModelValue, ensureClaudeModels, latestClaudeModels, onClaudeLineup, probeClaudeModels, recordGatewayModels } from './model-catalog.ts'
 import { withElectronNodeRunner } from './windows-job-runner.ts'
@@ -726,12 +726,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   // simply never start the sweep.
   const injectWorkspaceRegistry = ctx.inject as unknown as (
     deps: readonly string[],
-    callback: (sweepCtx: Context & {
-      workspaceRegistry: {
-        list(): readonly { readonly path: string }[]
-        archiveSession(sessionId: string): Promise<void>
-      }
-    }) => void,
+    callback: (sweepCtx: Context & { workspaceRegistry: WorktreeRegistry }) => void,
   ) => void
   injectWorkspaceRegistry(['workspaceRegistry'], sweepCtx => {
     // Deleting a workspace only drops its registration: the Host keeps every
@@ -743,13 +738,25 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       const persistence = sweepCtx.get('sessionPersistence')
       if (persistence !== undefined) await archiveWorktreeSessions(worktreePath, persistence, sweepCtx.workspaceRegistry)
     }
-    const sweep = (): void => {
+    let warned = false
+    const warnOnce = (): void => {
+      if (!warned) sweepCtx.logger.warn('dsh-claude: worktree sweep skipped because the workspace directory list is incomplete or unreadable')
+      warned = true
+    }
+    const readPaths = (): string[] | undefined => {
       try {
-        const paths = sweepCtx.workspaceRegistry.list().map(workspace => workspace.path)
-        void repositorySetup.cleanupOrphans(paths, archiveSessions).catch(() => undefined)
+        return workspacePaths(sweepCtx.workspaceRegistry)
       } catch {
-        // The registry can be mid-teardown; skip this pass.
+        warnOnce()
+        return undefined
       }
+    }
+    const sweep = (): void => {
+      const paths = readPaths()
+      if (paths === undefined) return
+      void repositorySetup.cleanupOrphans(paths, archiveSessions, readPaths).then(result => {
+        if (result === 'unresolved') warnOnce()
+      }).catch(() => undefined)
     }
     sweepCtx.effect(() => {
       sweep()
