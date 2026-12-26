@@ -324,6 +324,7 @@ declare const en: {
   readonly promptRefineBusy: "Rewriting…";
   readonly promptRefineUndo: "Put the original back";
   readonly promptRefineFailed: "Could not rewrite: {message}";
+  readonly promptRefineStale: "You changed the draft, so the rewrite was not applied.";
   readonly promptSaveConfirm: "Save";
   readonly promptSaveCancel: "Cancel";
   readonly promptSaveDone: "Got it";
@@ -401,6 +402,7 @@ declare const en: {
   readonly diffCommitMessagePlaceholder: "Describe what changed…";
   readonly diffCommitMessageHint: "Start with a short summary. Add details after a blank line.";
   readonly diffActionFailed: "Repository action failed.";
+  readonly diffFilesChanged: "The files changed. The list is up to date.";
   readonly diffIncludeUnstaged: "Include unstaged and untracked changes";
   readonly diffCommitMessage: "Commit message";
   readonly diffStaged: "Staged";
@@ -436,6 +438,7 @@ declare const en: {
   readonly diffUpdateBranchCompleted: "Updated and pushed commit {commit}";
   readonly diffUpdateBranchConflicts: "The update left conflicts in these files:";
   readonly diffUpdateBranchResolve: "Have Claude resolve the conflicts";
+  readonly repositoryRemoteAhead: "The remote branch has commits that this checkout does not have. Nothing was pushed. Pull them first.";
   readonly conflictTitle: "Resolve conflicts";
   readonly conflictOperation_rebase: "Rebase";
   readonly conflictOperation_merge: "Merge";
@@ -506,6 +509,7 @@ declare const en: {
   readonly cleanupTitle: "Clean up merged branch";
   readonly cleanupDescription: "Remove the worktree and local branch, then archive the workspace sessions and delete the workspace; a plain checkout switches back to the base branch and deletes the merged branch.";
   readonly cleanupCompleted: "Cleaned up {branch}";
+  readonly cleanupUnpushed: "Some commits are neither in the pull request nor on a remote. Nothing was removed. Push or discard them first.";
   readonly cleanupDescriptionUnmerged: "This worktree has no pull request. Remove the worktree and local branch, then archive the workspace sessions and delete the workspace; refused while the branch holds commits that are on no remote.";
   readonly askToolbar: "Selection actions";
   readonly askTooltip: "Ask about this";

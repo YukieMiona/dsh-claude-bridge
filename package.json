@@ -32,7 +32,6 @@
   },
   "files": [
     "lib",
-    "legacy-preset",
     "locale",
     "cordis.patch.yml",
     "README.md",

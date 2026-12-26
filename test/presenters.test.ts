@@ -65,6 +65,12 @@ describe('Claude presenter views', () => {
     })
   })
 
+  it('renders an Edit that only deletes text as a diff card', () => {
+    const diffs = [{ path: 'a.ts', oldText: 'before', newText: '' }]
+    expect(diffCallView({ file_path: 'a.ts', old_string: 'before', new_string: '' })).toMatchObject({ card: 'diff', title: 'Edit a.ts', diffs })
+    expect(diffResultView({ file_path: 'a.ts', edits: [{ old_string: 'before', new_string: '' }] }, toolResult('applied'))).toEqual({ card: 'diff', diffs })
+  })
+
   it('renders searches and fetches with their salient query', () => {
     expect(searchCallView({ pattern: 'TODO', path: 'src' })).toMatchObject({
       card: 'generic',

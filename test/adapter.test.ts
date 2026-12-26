@@ -1121,6 +1121,22 @@ describe('DSH stream mapping under the native renderer', () => {
     expect(chunks.at(-1)).toEqual({ type: 'finish', reason: { kind: 'stop' } })
   })
 
+  it('streams the whole text before a thinking block, also when a reset is queued behind that block', async () => {
+    const said = 'word '.repeat(60)
+    const queue = new AsyncQueue<ClaudeTurnStreamEvent>()
+    queue.push({ type: 'live-text', text: said })
+    // The thinking closes the text above it; the reset is for what comes after.
+    queue.push({ type: 'live-reasoning', text: 'Run it.' })
+    queue.push({ type: 'live-reset' })
+    queue.push({ type: 'complete', text: '' })
+    queue.close()
+    const supervisor = { contextWindow: () => undefined, wasSteered: () => false, runTurn: async () => queue } as unknown as ClaudeSupervisor
+    const adapter = new ClaudeCodeAdapter(supervisor, { currentInitiator: () => agent, get: () => agent }, attachmentStore(), claudePreset, undefined, async () => 'native')
+    const blocks: string[] = []
+    for await (const chunk of adapter.stream(options())) if (chunk.type === 'block-end') blocks.push((chunk as { block: { text: string } }).block.text)
+    expect(blocks).toEqual([said, 'Run it.'])
+  })
+
   it('settles the delivered prefix before an aborted finish', async () => {
     const abort = new Error('Claude Code turn aborted')
     abort.name = 'AbortError'

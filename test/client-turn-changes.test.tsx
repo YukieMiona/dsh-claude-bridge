@@ -2,11 +2,11 @@
 import { act } from 'react-dom/test-utils'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { ClaudeActivityEvent } from '../src/events.ts'
+import { normalizeActivity, type ClaudeActivityEvent } from '../src/events.ts'
 import { en, type ClaudeCodeSettingsKey } from '../src/client/locales.ts'
 import type { ClaudeClientProjection } from '../src/client/projection.ts'
 import { ClaudeActivityTail, changesRoot } from '../src/client/ClaudeActivityTail.tsx'
-import { turnChanges, turnChangesKey } from '../src/client/conversation-sidecar.ts'
+import { transcriptItemsForStep, turnChanges, turnChangesKey } from '../src/client/conversation-sidecar.ts'
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
@@ -111,6 +111,68 @@ describe('Changes card under a finished turn', () => {
     const seat = mount(many, () => undefined)
     expect(seat.querySelectorAll('.dsh-claude-turn-changes-file')).toHaveLength(5)
     expect(seat.querySelector('.dsh-claude-turn-changes-files')?.textContent).toContain('+2 more')
+  })
+})
+
+describe('an edit that leaves nothing in place of the old text', () => {
+  const emptied: readonly ClaudeActivityEvent[] = [
+    call('d1', 'Edit', { file_path: '/repo/a.ts', old_string: 'one\ntwo\nthree', new_string: '' }),
+    result('d1'),
+    call('d2', 'Write', { file_path: '/repo/empty.txt', content: '' }),
+    result('d2'),
+  ]
+
+  it('is on the Changes card with the lines that it removed', () => {
+    const seat = mount(emptied, () => undefined)
+    expect(seat.querySelector('.dsh-claude-turn-changes')?.firstElementChild?.textContent).toBe('2 files · +0 −3')
+  })
+
+  it('shows the removed text on its own card', () => {
+    const [group] = transcriptItemsForStep(emptied, 3, 1)
+    if (group?.kind !== 'tools') throw new Error('expected a tool group')
+    expect(group.tools[0]).toMatchObject({ additions: 0, deletions: 3, diffs: [{ path: '/repo/a.ts', oldText: 'one\ntwo\nthree', newText: '' }] })
+  })
+})
+
+describe('an edit too long to keep whole', () => {
+  const lines = (count: number, word: string) => Array.from({ length: count }, (_, index) => `const ${word}${index} = ${index}`).join('\n')
+  /** The call as the sidecar stores it and reads it back. */
+  const stored = (id: string, toolName: string, input: Record<string, unknown>): ClaudeActivityEvent =>
+    normalizeActivity(JSON.parse(JSON.stringify(normalizeActivity({ turn: 3, step: 1, ordinal: ordinal++, kind: 'tool-call', phase: 'started', toolUseId: id, toolName, detail: input }))) as ClaudeActivityEvent)
+  const long: readonly ClaudeActivityEvent[] = [
+    stored('l1', 'Write', { file_path: '/repo/a.ts', content: lines(300, 'added') }),
+    result('l1'),
+    stored('l2', 'Edit', { file_path: '/repo/b.ts', old_string: lines(400, 'before'), new_string: lines(250, 'after') }),
+    result('l2'),
+    // Its input does not parse any more once it is cut.
+    stored('l3', 'MultiEdit', { file_path: '/repo/c.ts', edits: Array.from({ length: 50 }, () => ({ old_string: 'a', new_string: `b\n${'c'.repeat(200)}` })) }),
+    result('l3'),
+    stored('l4', 'NotebookEdit', { notebook_path: '/repo/n.ipynb', new_source: lines(200, 'cell') }),
+    result('l4'),
+  ]
+
+  it('counts each line that it changed', () => {
+    const seat = mount(long, () => undefined)
+    expect(seat.querySelector('.dsh-claude-turn-changes')?.firstElementChild?.textContent).toBe('4 files · +850 −450')
+  })
+
+  it('counts the same lines on the group of its cards', () => {
+    const [group] = transcriptItemsForStep(long, 3, 1)
+    if (group?.kind !== 'tools') throw new Error('expected a tool group')
+    expect(group).toMatchObject({ additions: 850, deletions: 450 })
+    expect(group.tools.map(tool => [tool.additions, tool.deletions])).toEqual([[300, 0], [250, 400], [100, 50], [200, 0]])
+  })
+
+  it('shows no count for a call stored without one', () => {
+    const { edit: _edit, ...before } = long[0] as ClaudeActivityEvent & { edit?: unknown }
+    const activities = [before as ClaudeActivityEvent, long[1]!, ...edited]
+    const seat = mount(activities, () => undefined)
+    expect(seat.querySelector('.dsh-claude-turn-changes')?.firstElementChild?.textContent).toBe('3 files')
+    const [group] = transcriptItemsForStep(activities, 3, 1)
+    if (group?.kind !== 'tools') throw new Error('expected a tool group')
+    expect(group).not.toHaveProperty('additions')
+    // The other cards keep theirs: here the Write of three lines.
+    expect(group.tools.map(tool => tool.additions)).toEqual([undefined, 3, undefined, undefined])
   })
 })
 

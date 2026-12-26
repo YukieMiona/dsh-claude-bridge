@@ -53,8 +53,9 @@ export interface ClaudeRewindInjected {
     subscribe(listener: () => void): () => void
     getSnapshot(): ClaudeClientProjection
   }
-  /** Put the removed message back in the composer, ready to be edited and resent. */
-  setDraft?: (sessionId: string, text: string) => void
+  /** Put the removed message back in the composer, below what is typed there,
+   *  ready to be edited and resent. */
+  addToDraft?: (sessionId: string, text: string) => void
   /** Esc Esc in an idle, empty composer opens the list of this session's prompts. */
   menu?: OverlayChannel
 }
@@ -96,7 +97,7 @@ function RewindIcon() {
 
 /** "Rewind to here" on every user message of a Claude session: drops that
  *  message and everything below it, and rewinds Claude's own context with it. */
-export function ClaudeRewind({ t, currentSessionId, subscribeSessions, chatOf, projectionOf, setDraft, menu }: ClaudeRewindInjected) {
+export function ClaudeRewind({ t, currentSessionId, subscribeSessions, chatOf, projectionOf, addToDraft, menu }: ClaudeRewindInjected) {
   const sessionId = useSyncExternalStore(subscribeSessions, currentSessionId, currentSessionId)
   const chat = sessionId === undefined ? undefined : chatOf(sessionId)
   // Bound through closures: the session face is a class instance, so its
@@ -207,7 +208,7 @@ export function ClaudeRewind({ t, currentSessionId, subscribeSessions, chatOf, p
     void rewindSession(sessionId, target.seq, restoreFiles).then(({ filesRestored }) => {
       setSubmitting(false)
       setTarget(undefined)
-      if (target.text !== '') setDraft?.(sessionId, target.text)
+      if (target.text !== '') addToDraft?.(sessionId, target.text)
       // Only the disappointing half is worth a banner: a restore that landed
       // is visible in the checkout the user is looking at.
       if (restoreFiles && !filesRestored) report(t('rewindFilesUnavailable'))

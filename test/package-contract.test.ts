@@ -32,9 +32,7 @@ describe('published package contract', () => {
       'src/index.ts',
       'src/adapter.ts',
       'src/client/conversation-sidecar.ts',
-      'src/preset-installer.ts',
       'test/adapter.test.ts',
-      'test/preset-installer.test.ts',
     ]
     const contents = await Promise.all(paths.map(path => readFile(join(root, path), 'utf8')))
     expect(contents.join('\n')).not.toContain('claude-code-cli')

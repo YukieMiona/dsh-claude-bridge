@@ -29,6 +29,16 @@ function context(): Context & { handler: Handler } {
   }) as unknown as Context & { handler: Handler }
 }
 
+/** A repository with the given reads and counts, in a Host process of its own. */
+function repository(fake: { read: (sessionId: string) => Promise<unknown>; sequence?: (sessionId: string) => number; subscribe?: unknown }): ClaudeSidecarRepository {
+  return {
+    origin: () => 'host',
+    changedTurns: () => [],
+    readAt: async (sessionId: string, take: (projection: unknown, seq: number) => unknown) => take(await fake.read(sessionId), fake.sequence?.(sessionId) ?? 0),
+    ...fake,
+  } as unknown as ClaudeSidecarRepository
+}
+
 function request(url: string, overrides: Partial<IncomingMessage> = {}): IncomingMessage {
   return {
     method: 'GET',
@@ -93,7 +103,7 @@ afterEach(() => { vi.restoreAllMocks() })
 describe('Claude sidecar projection route', () => {
   it('returns only client-safe projection fields', async () => {
     const ctx = context()
-    const sidecar = {
+    const sidecar = repository({
       read: async (sessionId: string) => ({
         schemaVersion: 1 as const,
         revision: 3,
@@ -102,7 +112,7 @@ describe('Claude sidecar projection route', () => {
         contextUsage: { model: 'default', totalTokens: 1, maxTokens: 10, percentage: 10, categories: [] },
         tasks: { tasks: [] },
       }),
-    } as unknown as ClaudeSidecarRepository
+    })
     registerClaudeProjectionRoute(ctx, sidecar, sessionId => sessionId === 'session/a', () => [{
       publicName: 'ci-deploy',
       claudeName: 'awesome-skills:ci-deploy',
@@ -136,11 +146,11 @@ describe('Claude sidecar projection route', () => {
   it('carries the repositories a session wrote into beside its own, on the snapshot and on meta lines', async () => {
     const activities = [{ turn: 1, step: 1, ordinal: 0, kind: 'tool-call' as const, toolName: 'Edit', detail: '{"file_path":"/b/x.ts"}' }]
     const ctx = context()
-    const sidecar = {
+    const sidecar = repository({
       read: async () => ({ schemaVersion: 1 as const, revision: 2, activities }),
       sequence: () => 0,
       subscribe: () => () => undefined,
-    } as unknown as ClaudeSidecarRepository
+    })
     const seen: unknown[] = []
     const own = { status: 'ready' as const, cwd: '/a', root: '/a', branch: 'main', detached: false, worktree: false, dirty: false }
     const other = { status: 'ready' as const, cwd: '/b', root: '/b', branch: 'fix', detached: false, worktree: false, dirty: true }
@@ -212,11 +222,11 @@ describe('Claude sidecar projection route', () => {
     // per tick, piling up faster than they drain.
     vi.useFakeTimers()
     const ctx = context()
-    const sidecar = {
+    const sidecar = repository({
       read: async () => ({ schemaVersion: 1 as const, revision: 1, activities: [] }),
       sequence: () => 0,
       subscribe: () => () => {},
-    } as unknown as ClaudeSidecarRepository
+    })
     let probes = 0
     registerClaudeProjectionRoute(ctx, sidecar, () => true, () => [], async () => {
       probes += 1
@@ -239,11 +249,11 @@ describe('Claude sidecar projection route', () => {
     // leaked the client's permit. It must not sit behind a `gh` probe.
     vi.useFakeTimers()
     const ctx = context()
-    const sidecar = {
+    const sidecar = repository({
       read: async () => ({ schemaVersion: 1 as const, revision: 1, activities: [] }),
       sequence: () => 0,
       subscribe: () => () => {},
-    } as unknown as ClaudeSidecarRepository
+    })
     registerClaudeProjectionRoute(ctx, sidecar, () => true, () => [], async () => await new Promise(() => {}))
     const res = response()
     void ctx.handler(request(multi('session/a')), res)
@@ -260,7 +270,7 @@ describe('Claude sidecar projection route', () => {
     vi.useFakeTimers()
     const ctx = context()
     const failures = { 'session/a': 2 } as Record<string, number>
-    const sidecar = {
+    const sidecar = repository({
       read: async (sessionId: string) => {
         if ((failures[sessionId] ?? 0) > 0) {
           failures[sessionId]! -= 1
@@ -270,7 +280,7 @@ describe('Claude sidecar projection route', () => {
       },
       sequence: () => 7,
       subscribe: () => () => {},
-    } as unknown as ClaudeSidecarRepository
+    })
     registerClaudeProjectionRoute(ctx, sidecar, () => true)
     const res = response()
     const snapshots = () => lines(res).filter(line => line.type === 'snapshot').map(line => [line.session, line.seq])
@@ -290,14 +300,14 @@ describe('Claude sidecar projection route', () => {
     const ctx = context()
     const listeners = new Map<string, (delta: unknown) => void>()
     const unsubscribed: string[] = []
-    const sidecar = {
+    const sidecar = repository({
       read: async () => ({ schemaVersion: 1 as const, revision: 2, activities: [] }),
       sequence: () => 0,
       subscribe: (sessionId: string, callback: (delta: unknown) => void) => {
         listeners.set(sessionId, callback)
         return () => { unsubscribed.push(sessionId) }
       },
-    } as unknown as ClaudeSidecarRepository
+    })
     registerClaudeProjectionRoute(ctx, sidecar, () => true)
     const res = response()
     const pending = ctx.handler(request(multi('session/a', 'session-b')), res)
@@ -321,11 +331,11 @@ describe('Claude sidecar projection route', () => {
 
   it('pushes a side question as it changes, and gives it to a page that comes back', async () => {
     const ctx = context()
-    const sidecar = {
+    const sidecar = repository({
       read: async () => ({ schemaVersion: 1 as const, revision: 0, activities: [] }),
       sequence: () => 0,
       subscribe: () => () => undefined,
-    } as unknown as ClaudeSidecarRepository
+    })
     let answer: (text: string) => void = () => undefined
     const sideQuestions = new SideQuestionStore(() => new Promise(resolve => { answer = resolve }))
     registerClaudeProjectionRoute(ctx, sidecar, () => true, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, sideQuestions)
@@ -356,11 +366,11 @@ describe('Claude sidecar projection route', () => {
 
   it('pushes ownership the moment a preset switch settles, without waiting for the sweep', async () => {
     const ctx = context()
-    const sidecar = {
+    const sidecar = repository({
       read: async () => ({ schemaVersion: 1 as const, revision: 0, activities: [] }),
       sequence: () => 0,
       subscribe: () => () => undefined,
-    } as unknown as ClaudeSidecarRepository
+    })
     let owned = false
     let settle: ((sessionId: string) => void) | undefined
     let released = false
@@ -385,14 +395,14 @@ describe('Claude sidecar projection route', () => {
   it('numbers the stream so the client can detect a line it never received', async () => {
     const ctx = context()
     const listeners = new Map<string, (delta: unknown) => void>()
-    const sidecar = {
+    const sidecar = repository({
       read: async () => ({ schemaVersion: 1 as const, revision: 2, activities: [] }),
       sequence: () => 4,
       subscribe: (sessionId: string, callback: (delta: unknown) => void) => {
         listeners.set(sessionId, callback)
         return () => undefined
       },
-    } as unknown as ClaudeSidecarRepository
+    })
     registerClaudeProjectionRoute(ctx, sidecar, () => true)
     const res = response()
     const pending = ctx.handler(request(multi('session')), res)
@@ -412,23 +422,22 @@ describe('Claude sidecar projection route', () => {
 
   it('answers a lane the page already holds with a resume line, and any other lane with its snapshot', async () => {
     const ctx = context()
-    const revisions: Record<string, number> = { held: 7, moved: 9, written: 3 }
-    const sequences: Record<string, number> = { held: 4, moved: 6, written: 2 }
-    const sidecar = {
-      read: async (sessionId: string) => ({ schemaVersion: 1 as const, revision: revisions[sessionId] ?? 0, activities: [] }),
+    const sequences: Record<string, number> = { held: 4, moved: 6, restarted: 2 }
+    const sidecar = repository({
+      read: async () => ({ schemaVersion: 1 as const, revision: 1, activities: [] }),
       sequence: (sessionId: string) => sequences[sessionId] ?? 0,
       subscribe: () => () => undefined,
-    } as unknown as ClaudeSidecarRepository
+    })
     registerClaudeProjectionRoute(ctx, sidecar, () => true)
     const res = response()
-    // held: unchanged. moved: a delta was published since. written: the state
-    // changed without a delta. fresh: nothing offered.
-    const pending = ctx.handler(request(`${multi('held', 'moved', 'written', 'fresh')}&have=held:7:4,moved:9:5,written:2:2,stranger:1:1`), res)
+    // held: unchanged. moved: a delta was published since. restarted: the same
+    // count, but of an earlier Host process. fresh: nothing offered.
+    const pending = ctx.handler(request(`${multi('held', 'moved', 'restarted', 'fresh')}&have=held:host:4,moved:host:5,restarted:before:2,stranger:host:1`), res)
     await settled()
     const byLane = new Map(lines(res).filter(line => line.type !== 'meta' && line.type !== 'sideQuestion').map(line => [line.session, line]))
     expect(byLane.get('held')).toEqual({ type: 'resume', session: 'held', seq: 4 })
-    expect(byLane.get('moved')).toMatchObject({ type: 'snapshot', seq: 6, revision: 9 })
-    expect(byLane.get('written')).toMatchObject({ type: 'snapshot', seq: 2, revision: 3 })
+    expect(byLane.get('moved')).toMatchObject({ type: 'snapshot', origin: 'host', seq: 6 })
+    expect(byLane.get('restarted')).toMatchObject({ type: 'snapshot', origin: 'host', seq: 2 })
     expect(byLane.get('fresh')).toMatchObject({ type: 'snapshot' })
     expect(byLane.has('stranger')).toBe(false)
     // A resumed lane still gets its metadata, which the snapshot would have carried.
@@ -441,11 +450,11 @@ describe('Claude sidecar projection route', () => {
 
   it('paints every lane before its repository probe, and follows with the probed meta', async () => {
     const ctx = context()
-    const sidecar = {
+    const sidecar = repository({
       read: async () => ({ schemaVersion: 1 as const, revision: 5, activities: [] }),
       sequence: () => 0,
       subscribe: () => () => undefined,
-    } as unknown as ClaudeSidecarRepository
+    })
     registerClaudeProjectionRoute(
       ctx,
       sidecar,
@@ -479,11 +488,11 @@ describe('Claude sidecar projection route', () => {
 
   it('opens a later carrier with the last probed repository and mode, so a reconnect does not blank the composer', async () => {
     const ctx = context()
-    const sidecar = {
+    const sidecar = repository({
       read: async () => ({ schemaVersion: 1 as const, revision: 5, activities: [] }),
       sequence: () => 0,
       subscribe: () => () => undefined,
-    } as unknown as ClaudeSidecarRepository
+    })
     registerClaudeProjectionRoute(
       ctx,
       sidecar,
@@ -523,12 +532,12 @@ describe('Claude sidecar projection route', () => {
     const clearIntervals = vi.spyOn(globalThis, 'clearInterval')
     const ctx = context()
     let unsubscribed = 0
-    const sidecar = {
+    const sidecar = repository({
       // Never resolves: the client gives up while the snapshot is still being
       // assembled, which is the window the 53-open/33-close leak lived in.
       read: async () => await new Promise(() => undefined),
       subscribe: () => () => { unsubscribed += 1 },
-    } as unknown as ClaudeSidecarRepository
+    })
     registerClaudeProjectionRoute(ctx, sidecar, () => true)
     const res = response()
     const pending = ctx.handler(request(multi('session/a', 'session-b')), res)
@@ -569,6 +578,10 @@ describe('trimmed history', () => {
     // One oversized turn still goes out, so the walk always ends.
     expect(historyChunk([...turn(1, 3_000), ...turn(2, 5)], 2).activities).toHaveLength(3_000)
     expect(historyChunk(all, 1)).toEqual({ activities: [] })
+    // Down to a turn, and in smaller pieces, when the page asks for that.
+    expect(new Set(historyChunk(all, 4, 3).activities.map(activity => activity.turn))).toEqual(new Set([3]))
+    expect(historyChunk(all, 4, 3).historyBefore).toBeUndefined()
+    expect(historyChunk(all, 4, 0, 100)).toMatchObject({ historyBefore: 3 })
   })
 
   it('sends old task records at the weight new ones are stored', async () => {

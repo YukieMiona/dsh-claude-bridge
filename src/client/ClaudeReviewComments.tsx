@@ -11,8 +11,8 @@ import * as styles from './styles.ts'
 export interface ClaudeReviewCommentsInjected {
   t: (key: ClaudeCodeSettingsKey, params?: Record<string, unknown>) => string
   sessionId: string
-  /** Submit the composer, seeding the given draft text when it is empty. */
-  submitWith?: (fallbackDraft: string) => void
+  /** Send a message to Claude; the composer keeps its draft. */
+  submitPrompt?: (text: string) => Promise<boolean>
 }
 
 export interface ClaudeReviewCommentsProps extends ClaudeReviewCommentsInjected {
@@ -89,7 +89,7 @@ function CommentChip({ comment, t, onRemove }: {
 }
 
 /** Pending review comments docked above the composer; drained by the next user turn. */
-export function ClaudeReviewComments({ useClaudeProjection, t, sessionId, submitWith }: ClaudeReviewCommentsProps) {
+export function ClaudeReviewComments({ useClaudeProjection, t, sessionId, submitPrompt }: ClaudeReviewCommentsProps) {
   const projection = useClaudeProjection(value => value)
   const [removedIds, setRemovedIds] = useState<ReadonlySet<string>>(() => new Set())
   const comments = (projection.reviewComments ?? []).filter(comment => !removedIds.has(comment.id))
@@ -122,8 +122,8 @@ export function ClaudeReviewComments({ useClaudeProjection, t, sessionId, submit
         <span style={styles.reviewCommentIcon}><CommentIcon /></span>
         {comments.map(comment => <CommentChip key={comment.id} comment={comment} t={t} onRemove={remove} />)}
         <span style={styles.reviewCommentClearSeat}>
-          {submitWith === undefined ? null : (
-            <button type="button" className={styles.panelIconButtonClass} aria-label={t('reviewCommentsSend')} onClick={() => submitWith(t('reviewCommentsSendDraft'))}><SendIcon /></button>
+          {submitPrompt === undefined ? null : (
+            <button type="button" className={styles.panelIconButtonClass} aria-label={t('reviewCommentsSend')} onClick={() => { void submitPrompt(t('reviewCommentsSendDraft')) }}><SendIcon /></button>
           )}
           <button type="button" className={styles.panelIconButtonClass} aria-label={t('reviewCommentsClear')} onClick={clearAll}><TrashIcon /></button>
         </span>

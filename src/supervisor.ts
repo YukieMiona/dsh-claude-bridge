@@ -26,7 +26,7 @@ import { AsyncQueue } from './async-queue.ts'
 import { terminalCommand } from './claude-setup.ts'
 import { signInHelp } from './setup-help.ts'
 import { isGatewayModel } from './magpie.ts'
-import { isClaudeProvider, API_RETRY_TITLE, CLAUDE_CODE_PROVIDER, DEFAULT_CLAUDE_RENDER_MODE, TASK_TOOL_NAMES, type ClaudeRenderMode } from './constants.ts'
+import { isClaudeProvider, API_RETRY_TITLE, CLAUDE_CODE_PROVIDER, DEFAULT_CLAUDE_RENDER_MODE, LATE_ORDINAL_BASE, TASK_TOOL_NAMES, type ClaudeRenderMode } from './constants.ts'
 import {
   currentClaudeActivityCursor,
   latestTurnStarted,
@@ -517,8 +517,6 @@ interface CallHomes {
 }
 /** Root calls whose step is remembered per session; the oldest goes first. */
 const MAX_CALL_HOMES = 2_000
-/** Late records in a past step start here, clear of its own ordinals. */
-export const LATE_ORDINAL_BASE = 1_000_000
 
 interface SupervisorEntry {
   sessionId: string

@@ -53,6 +53,8 @@ export function ClaudePromptRefineAction({
   useEffect(() => () => { attempt.current?.abort() }, [])
 
   const draft = useInput(state => state.draft)
+  const latest = useRef(draft)
+  latest.current = draft
   if (!owned || replaceDraft === undefined) return null
   // The offer to undo lasts only while the rewrite is still on screen intact;
   // once the user edits or sends it, the original is no longer what they would
@@ -67,6 +69,11 @@ export function ClaudePromptRefineAction({
     attempt.current = running
     refine(draft, running.signal).then((text) => {
       if (running.signal.aborted) return
+      // Edited or sent while the rewrite ran: what is on screen now wins.
+      if (latest.current !== draft) {
+        notify?.('info', t('promptRefineStale'))
+        return
+      }
       setApplied({ original: draft, refined: text })
       replaceDraft(text)
     }, (error: unknown) => {

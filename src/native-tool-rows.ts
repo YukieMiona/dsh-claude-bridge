@@ -2,7 +2,7 @@ import { existsSync, realpathSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { ToolCallId, createAssistantMessage, createToolResultMessage } from '@deepseek-ai/dsh-llm'
-import { redactText, safeDetail } from './events.ts'
+import { NO_LIMITS, redactText, redactValue, safeDetail } from './events.ts'
 import { CALL_RECORD_TYPE, PROSE_MARK, PROSE_RECORD_TYPE } from './constants.ts'
 
 /**
@@ -426,7 +426,8 @@ export class NativeToolRows {
 }
 
 export function callArguments(input: unknown): string {
-  const text = safeDetail(input ?? {}, NATIVE_ARGUMENTS_MAX_CHARS + 1) ?? '{}'
+  const redacted = redactValue(input ?? {}, NO_LIMITS)
+  const text = typeof redacted === 'string' ? redacted : JSON.stringify(redacted)
   if (text.length > NATIVE_ARGUMENTS_MAX_CHARS) return JSON.stringify({ note: 'input too large to show' })
   try {
     JSON.parse(text)

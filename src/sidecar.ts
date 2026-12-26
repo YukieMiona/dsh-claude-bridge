@@ -331,6 +331,21 @@ function mergeActivities(
   return sorted.length <= MAX_ACTIVITIES ? sorted : trimActivities(sorted)
 }
 
+/** The turns whose rows one write changed. Rows that only make room for new
+ *  ones do not count: a reader keeps those it has. */
+function turnsChangedBy(
+  delta: ClaudeSidecarDelta,
+  before: readonly ClaudeActivityEvent[],
+  after: readonly ClaudeActivityEvent[],
+): Iterable<number> {
+  if (delta.kind === 'activity') return [delta.activity.turn]
+  if (delta.kind !== 'sync') return []
+  // A merge keeps the objects of the rows that it does not change.
+  const old = new Set(before)
+  const kept = new Set(after)
+  return new Set([...before.filter(row => !kept.has(row)), ...after.filter(row => !old.has(row))].map(row => row.turn))
+}
+
 /** Cut a full window by what history loses least, not by age alone.
  *
  *  A long session that reached the cap at turn 84 had lost turns 1-65, while its root conversation (prose, tool calls, results) was
@@ -568,8 +583,14 @@ export class ClaudeSidecarRepository {
   readonly #generation = new Map<string, HeadGeneration>()
   readonly #lockTimeoutMs: number
   readonly #listeners = new Map<string, Set<(delta: ClaudeSidecarNotification) => void>>()
+  /** Names the counts of this process: after a restart they start again. */
+  readonly #origin = Date.now().toString(36)
+  /** Sessions that another writer changed: the counts from before miss its rows. */
+  readonly #origins = new Map<string, string>()
   /** Notifications published per session, so a reader can spot a hole. */
   readonly #seq = new Map<string, number>()
+  /** The count at which the rows of each turn last changed, per session. */
+  readonly #turnSeq = new Map<string, Map<number, number>>()
   /** Streaming transcript segments not yet persisted, keyed by activity key. */
   readonly #live = new Map<string, Map<string, ClaudeActivityEvent>>()
   /** Monotonic revision boost so merged reads advance while text stays in memory. */
@@ -584,8 +605,26 @@ export class ClaudeSidecarRepository {
   }
 
   async read(sessionId: string): Promise<ClaudeSidecarProjection> {
+    return await this.readAt(sessionId, projection => projection)
+  }
+
+  /** Hand `take` the projection and the count it stands at, in one step. After
+   *  `read` settles, a change can come first: the count then includes a change
+   *  that the projection does not have. */
+  async readAt<T>(sessionId: string, take: (projection: ClaudeSidecarProjection, seq: number) => T): Promise<T> {
     await this.#pending.get(sessionId)?.catch(() => undefined)
-    return this.#merged(sessionId, await this.#base(sessionId))
+    const base = await this.#base(sessionId)
+    return take(this.#merged(sessionId, base), this.sequence(sessionId))
+  }
+
+  /** Names the counts of one session. A count is valid only with its origin. */
+  origin(sessionId: string): string {
+    return this.#origins.get(sessionId) ?? this.#origin
+  }
+
+  /** The turns whose rows changed after the count `seq`, dropped ones included. */
+  changedTurns(sessionId: string, seq: number): number[] {
+    return [...this.#turnSeq.get(sessionId) ?? []].filter(([, changed]) => changed > seq).map(([turn]) => turn)
   }
 
   /** Observe accepted changes for one session; returns the unsubscriber. */
@@ -632,7 +671,7 @@ export class ClaudeSidecarRepository {
     // Becoming the answer changes no text, so it is always sent in full.
     this.#notify(sessionId, previous?.text !== undefined && text.startsWith(previous.text) && (normalized.answer === true) === (previous.answer === true)
       ? { kind: 'text', ...base, append: text.slice(previous.text.length) }
-      : { kind: 'text', ...base, text })
+      : { kind: 'text', ...base, text }, [normalized.turn])
     this.#scheduleTextFlush(sessionId)
   }
 
@@ -675,9 +714,12 @@ export class ClaudeSidecarRepository {
     this.#deliver(sessionId, { kind: 'checkpoint', seq: this.sequence(sessionId) })
   }
 
-  #notify(sessionId: string, delta: ClaudeSidecarDelta): void {
+  #notify(sessionId: string, delta: ClaudeSidecarDelta, turns: Iterable<number>): void {
     const seq = this.sequence(sessionId) + 1
     this.#seq.set(sessionId, seq)
+    let changed = this.#turnSeq.get(sessionId)
+    if (changed === undefined) this.#turnSeq.set(sessionId, changed = new Map())
+    for (const turn of turns) changed.set(turn, seq)
     this.#deliver(sessionId, { ...delta, seq } as ClaudeSidecarNotification)
   }
 
@@ -904,7 +946,7 @@ export class ClaudeSidecarRepository {
       }
       await this.#writeNow(sessionId, next, timing)
       this.#latest.set(sessionId, Promise.resolve(next))
-      if (delta !== undefined) this.#notify(sessionId, delta)
+      if (delta !== undefined) this.#notify(sessionId, delta, turnsChangedBy(delta, current.activities, next.activities))
       return next
     })
     this.#pending.set(sessionId, operation)
@@ -1010,6 +1052,7 @@ export class ClaudeSidecarRepository {
     this.#latest.delete(sessionId)
     this.#generation.delete(sessionId)
     this.#history.delete(sessionId)
+    this.#origins.set(sessionId, Date.now().toString(36))
     throw new Error('dsh-claude: sidecar changed outside this repository')
   }
 

@@ -76,6 +76,10 @@ export const CLAUDE_BACKGROUND_TASK_PATH = '/plugins/dsh-claude/background-task'
 export const CLAUDE_PERMISSION_MODE_PATH = '/plugins/dsh-claude/permission-mode'
 export const CLAUDE_SCHEDULED_SEND_PATH = '/plugins/dsh-claude/scheduled-send'
 export const CLAUDE_HISTORY_PATH = '/plugins/dsh-claude/history'
+/** Roughly how many rows one history request answers with, at most. */
+export const PROJECTION_HISTORY_CHUNK = 800
+/** Rows filed late, into a step that is over, start here, clear of its own ordinals. */
+export const LATE_ORDINAL_BASE = 1_000_000
 /** Ask for a recap of a session the owner comes back to (away-summary-routes.ts). */
 export const CLAUDE_RECAP_PATH = '/plugins/dsh-claude/recap'
 /** The person began to write in a session: start its Claude (warm-start-routes.ts). */

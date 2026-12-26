@@ -53,7 +53,7 @@ describe('loop bar', () => {
   })
 
   it('renders the next fire with run-now and stop controls, and nothing without a loop', () => {
-    const submitPrompt = vi.fn(() => true)
+    const submitPrompt = vi.fn(async () => true)
     const markup = renderToStaticMarkup(<ClaudeLoopBar loop={{ jobs: [{ id: 'c1', prompt: 'A test loop.', recurring: true, human: 'Every 3 minutes' }] }} running={false} t={t} submitPrompt={submitPrompt} />)
     expect(markup).toContain('data-dsh-claude-loop-bar')
     expect(markup).toContain('A test loop.')
@@ -75,7 +75,7 @@ describe('goal indicator', () => {
   const goal = { condition: 'all tests pass', setAt: 1_000, rounds: 2 }
 
   it('shows the condition, the rounds and a way to clear it', () => {
-    const markup = renderToStaticMarkup(<ClaudeGoalBar goal={goal} t={t} submitPrompt={() => true} />)
+    const markup = renderToStaticMarkup(<ClaudeGoalBar goal={goal} t={t} submitPrompt={async () => true} />)
     expect(markup).toContain('all tests pass')
     expect(markup).toContain('Clear goal')
     expect(goalTiming(goal, 66_000, t)).toBe('2 rounds · running 1:05')

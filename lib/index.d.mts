@@ -1,3 +1,4 @@
+import { Context } from "@deepseek-ai/cordis";
 import { EffortLevel, McpSdkServerConfigWithInstance, Options, Query, SDKUserMessage, SlashCommand } from "@anthropic-ai/claude-agent-sdk";
 import z from "@deepseek-ai/schemastery";
 import { EventEmitter } from "node:events";
@@ -6,7 +7,6 @@ import { LookupFunction } from "node:net";
 import { SubprocessRuntime } from "@deepseek-ai/dsh-subprocess";
 import "@deepseek-ai/dsh-llm";
 import { SessionEvent } from "@deepseek-ai/dsh-session";
-import { Context } from "@deepseek-ai/cordis";
 import { Agent } from "@deepseek-ai/dsh-agent";
 import { CommandDescriptor } from "@deepseek-ai/dsh-commands";
 import { ApprovalService } from "@deepseek-ai/dsh-user-approval";
@@ -130,6 +130,14 @@ interface SavedLoop {
   crons: [string, TrackedCron][];
 }
 //#endregion
+//#region src/file-edit.d.ts
+/** The file one call edits, and the lines it adds and removes. */
+interface FileEdit {
+  readonly path: string;
+  readonly added: number;
+  readonly removed: number;
+}
+//#endregion
 //#region src/events.d.ts
 type ClaudeActivityKind = 'text' |
 /** A message the reader steered into this turn while it ran. It is drawn
@@ -186,6 +194,8 @@ interface ClaudeActivityEvent {
   title?: string;
   summary?: string;
   detail?: string;
+  /** What a file edit changes, read from the input before `detail` is cut. */
+  edit?: FileEdit;
   /** Redacted visible Claude prose used by the plugin-owned interleaved transcript. */
   text?: string;
   isError?: boolean;
@@ -455,6 +465,13 @@ interface ClaudeSidecarProjection {
   /** Claude Code's guess at the user's next prompt, offered as ghost text in
    *  the composer until the next turn starts. */
   readonly promptSuggestion?: string;
+  /** The DSH messages that Claude session has, oldest first. A Host that ended
+   *  without a keeper record leaves no other trace of them. */
+  readonly received?: ClaudeReceivedMessages;
+}
+interface ClaudeReceivedMessages {
+  readonly claudeSessionId: string;
+  readonly messageIds: readonly string[];
 }
 /** Change notification published to live subscribers after each accepted write.
  *
@@ -505,6 +522,14 @@ declare class ClaudeSidecarRepository {
   readonly legacyRoot: string | undefined;
   constructor(options?: ClaudeSidecarRepositoryOptions);
   read(sessionId: string): Promise<ClaudeSidecarProjection>;
+  /** Hand `take` the projection and the count it stands at, in one step. After
+   *  `read` settles, a change can come first: the count then includes a change
+   *  that the projection does not have. */
+  readAt<T>(sessionId: string, take: (projection: ClaudeSidecarProjection, seq: number) => T): Promise<T>;
+  /** Names the counts of one session. A count is valid only with its origin. */
+  origin(sessionId: string): string;
+  /** The turns whose rows changed after the count `seq`, dropped ones included. */
+  changedTurns(sessionId: string, seq: number): number[];
   /** Observe accepted changes for one session; returns the unsubscriber. */
   subscribe(sessionId: string, listener: (delta: ClaudeSidecarNotification) => void): () => void;
   /** Record streaming assistant prose without touching the disk on the hot
@@ -543,6 +568,8 @@ declare class ClaudeSidecarRepository {
     step: number;
     ordinal: number;
   }, timing?: HandoffTiming): Promise<ClaudeSidecarProjection>;
+  /** Keep which DSH messages a Claude session has. */
+  writeReceived(sessionId: string, claudeSessionId: string, messageIds: readonly string[]): Promise<ClaudeSidecarProjection>;
   /** Record the mode the selector picked. No delta: the projection carries
    *  it as metadata, which the carrier refreshes on its own cadence. */
   writePermissionMode(sessionId: string, mode: ClaudePermissionMode): Promise<ClaudeSidecarProjection>;
@@ -908,6 +935,9 @@ declare class ClaudeSupervisor {
    *  steerable or not. A stop on its way is no such case, because `runTurn`
    *  waits for it. */
   isBusy(sessionId: string): boolean;
+  /** Settles once the turn that is being prepared for this session has given
+   *  Claude its prompt, or ended without it. Undefined when there is none. */
+  turnPrepared(sessionId: string): Promise<void> | undefined;
   canSteer(sessionId: string): boolean;
   /** Start the schedules an earlier run saved.
    *

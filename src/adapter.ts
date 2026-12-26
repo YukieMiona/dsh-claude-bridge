@@ -646,8 +646,17 @@ export class ClaudeCodeAdapter extends LlmAdapter {
     /** Wait until the next live piece may leave (LIVE_MS_PER_CHAR). */
     const queue = events as { closed?: boolean; queued?: (match: (event: { type: string }) => boolean) => boolean }
     /** A queued live-reset: the prose is drawn elsewhere now, so the rest of
-     *  the live pieces would only show it twice for a moment. */
-    const dropLive = (): boolean => queue.queued?.(event => event.type === 'live-reset') === true
+     *  the live pieces would only show it twice for a moment. Thinking queued
+     *  before the reset closes the prose above it, which is drawn only here. */
+    const dropLive = (): boolean => {
+      let next: string | undefined
+      queue.queued?.(event => {
+        if (event.type !== 'live-reset' && event.type !== 'live-reasoning') return false
+        next = event.type
+        return true
+      })
+      return next === 'live-reset'
+    }
     /** Stopped: drain at once, so a Stop never waits behind the timers. */
     const hurry = (): boolean => signal?.aborted === true
     /** More prose is already here, or the segment has ended: catch up. A

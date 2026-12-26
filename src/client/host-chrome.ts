@@ -57,6 +57,14 @@ const PERMISSION_SELECT_CSS = [
  *  which is Claude sessions alone; other presets keep the native one. */
 const AGENT_TEAM_CSS = 'header:has(.dsh-claude-team-root) [data-team-action]{display:none}'
 
+/** The Host's optional forge bundle puts its own branch and "New worktree"
+ *  option on the new-session screen. It records a directory change in the
+ *  session log, and Claude Code starts in the directory of the session header,
+ *  so a Claude session would not work in that worktree. The Host's option is
+ *  hidden where the plugin's own picker is drawn. One that is already checked
+ *  stays, so that the reader can withdraw it. */
+const FORGE_WORKTREE_CSS = '[data-phase="hero"]:has([data-dsh-claude-hero-controls]>*) [data-forge-worktree]:not(:has(input:checked)){display:none!important}'
+
 
 /** dsh-claude-style's details rail offers "Compact session", which runs the
  *  Host's own compaction; a Claude session refuses that (adapter.ts), and the
@@ -78,7 +86,7 @@ export const HIDE_TURN_DURATION_ATTRIBUTE = 'data-dsh-claude-hide-turn-duration'
 export const HIDE_WORKING_DOCK_ATTRIBUTE = 'data-dsh-claude-hide-working-dock'
 const DISPLAY_SWITCH_CSS = `body[${HIDE_TURN_DURATION_ATTRIBUTE}] .dsh-claude-turn-closing{display:none!important}body[${HIDE_WORKING_DOCK_ATTRIBUTE}] [data-claude-working-dock]{display:none!important}`
 
-export const HOST_CHROME_CSS = `${SESSION_LOG_CSS}${PRESET_SEAT_CSS}${PERMISSION_SELECT_CSS}${AGENT_TEAM_CSS}${THEME_COMPACT_CSS}${DUPLICATE_CONTEXT_CSS}${EMPTY_ANSWER_BLOCK_CSS}${DISPLAY_SWITCH_CSS}`
+export const HOST_CHROME_CSS = `${SESSION_LOG_CSS}${PRESET_SEAT_CSS}${PERMISSION_SELECT_CSS}${AGENT_TEAM_CSS}${FORGE_WORKTREE_CSS}${THEME_COMPACT_CSS}${DUPLICATE_CONTEXT_CSS}${EMPTY_ANSWER_BLOCK_CSS}${DISPLAY_SWITCH_CSS}`
 
 /** The Host's viewport, with the phone keyboard shrinking the layout.
  *

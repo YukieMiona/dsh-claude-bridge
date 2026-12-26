@@ -29,7 +29,7 @@ import { deriveTeam } from '../src/client/team.ts'
 import { teammateTranscript } from '../src/client/conversation-sidecar.ts'
 import { openPage, paragraphs, type LogEvent } from './turn-tail-page.tsx'
 import type { ClaudeActivityInput } from '../src/events.ts'
-import type { ClaudeRenderMode } from '../src/constants.ts'
+import { LATE_ORDINAL_BASE, type ClaudeRenderMode } from '../src/constants.ts'
 import {
   CLAUDE_INTERRUPT_TIMEOUT_MS,
   CLAUDE_METADATA_TIMEOUT_MS,
@@ -38,7 +38,6 @@ import {
   ClaudeProcessLimitError,
   ClaudeSupervisor,
   ClaudeTurnBusyError,
-  LATE_ORDINAL_BASE,
   MAX_STEERED_PROMPTS_PER_TURN,
   PLAN_MODE_HANDOFF_PROMPT,
   SYSTEM_PROMPT_APPEND,
