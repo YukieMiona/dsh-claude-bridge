@@ -209,7 +209,10 @@ export class PromptHistory {
         records => promptsOfRecords(row.sessionId, records),
         () => {
           // Asked for again next time; until then what it said before.
-          if (this.#read.get(row.sessionId) === read) this.#read.delete(row.sessionId)
+          if (this.#read.get(row.sessionId) === read) {
+            if (known === undefined) this.#read.delete(row.sessionId)
+            else this.#read.set(row.sessionId, { ...known, updatedAt: Number.NaN })
+          }
           return known?.prompts ?? []
         },
       ),
