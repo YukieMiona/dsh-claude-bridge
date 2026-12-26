@@ -15,12 +15,12 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-const user = (text: string, kind: 'user' | 'plugin' | 'sentinel' = 'user') => ({
+const user = (text: string, kind: 'user' | 'plugin' | 'sentinel' | 'claude-turn' | 'claude-notice' = 'user') => ({
   id: crypto.randomUUID(),
   role: 'user',
   content: [{ type: 'text', text }],
-  source: kind === 'user'
-    ? { kind: 'user' }
+  source: kind !== 'plugin' && kind !== 'sentinel'
+    ? { kind }
     : kind === 'sentinel'
       ? { kind: 'sentinel', watchIds: ['watch-1'] }
       : { kind: 'plugin', plugin: 'test', form: 'notice', summary: 'test' },
@@ -109,6 +109,17 @@ describe('direct prompt resolution', () => {
       user('human prompt'),
       user('injected notice', 'plugin'),
     ], attachmentStore())).resolves.toBe('human prompt')
+  })
+
+  it('sends a turn the plugin opened as written, and marks an automatic message', async () => {
+    const answer = { id: 'a-1', role: 'assistant', content: [{ type: 'text', text: 'done' }] }
+    // A /loop that goes on is a slash command: text around it would stop it.
+    const loop = user('/loop check CI', 'claude-turn')
+    await expect(resolveDirectUserPrompt([user('older'), answer, loop] as never, attachmentStore())).resolves.toBe('/loop check CI')
+    expect(directUserMessageId([user('older'), answer, loop] as never)).toBe(loop.id)
+    const text = await resolveDirectUserPrompt([user('older'), answer, user('The restart is done.', 'claude-notice')] as never, attachmentStore())
+    expect(text).toContain('not from the owner')
+    expect(text).toContain('The restart is done.')
   })
 
   it('answers a sentinel wakeup as the prompt, ahead of the older human message', async () => {

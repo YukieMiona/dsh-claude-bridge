@@ -49,6 +49,17 @@ describe('native tool rows', () => {
     expect(argumentsOf('Write', { file_path: '/w/a.ts', content: 'line\n'.repeat(60_000) })).toEqual({ note: 'input too large to show' })
   })
 
+  it('puts the size of the newest request on the announcement', () => {
+    const session = recordingSession()
+    let usage: { inputTokens: number; outputTokens: number } | undefined
+    const rows = new NativeToolRows(session, cursor, source, undefined, undefined, () => usage)
+    rows.call('toolu_1', 'Bash', { command: 'ls' })
+    usage = { inputTokens: 7, outputTokens: 0 }
+    rows.call('toolu_2', 'Bash', { command: 'ls' }, [{ type: 'text', text: 'Again.' }])
+    expect(session.rows.filter(row => row.type === 'assistant/message').map(row => row.data.usage)).toEqual([undefined, undefined, usage])
+    expect('usage' in session.rows[0]!.data).toBe(false)
+  })
+
   it('announces each call in its own assistant message before the tool/call row', () => {
     const session = recordingSession()
     const rows = new NativeToolRows(session, cursor, source)

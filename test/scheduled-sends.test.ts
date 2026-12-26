@@ -16,14 +16,14 @@ async function harness(live = true) {
   roots.push(root)
   const file = join(root, 'nested', 'scheduled-sends.json')
   const state = { now: 1_000_000, live }
-  const delivered: Array<{ sessionId: string; text: string }> = []
+  const delivered: Array<{ sessionId: string; text: string; automatic?: true }> = []
   const make = () => {
     const store = new ScheduledSendStore({
       file,
       now: () => state.now,
-      deliver: (sessionId, text): ScheduledSendDelivery => {
+      deliver: (sessionId, text, automatic): ScheduledSendDelivery => {
         if (!state.live) return 'unavailable'
-        delivered.push({ sessionId, text })
+        delivered.push({ sessionId, text, ...(automatic ? { automatic } : {}) })
         return 'sent'
       },
     })
@@ -43,6 +43,17 @@ describe('scheduled sends', () => {
     expect(h.delivered).toEqual([{ sessionId: 's1', text: 'run the tests' }])
     expect(h.store.list('s1')).toEqual([])
     expect(h.store.tick()).toBe(0)
+  })
+
+  it('still knows after a restart which send is automatic', async () => {
+    const h = await harness()
+    h.store.add('s1', 'from a script', h.state.now, undefined, true)
+    h.store.add('s1', 'from the owner', h.state.now)
+    await h.store.flushed()
+    const restarted = h.make()
+    await restarted.load()
+    expect(restarted.tick()).toBe(2)
+    expect(h.delivered).toEqual([{ sessionId: 's1', text: 'from a script', automatic: true }, { sessionId: 's1', text: 'from the owner' }])
   })
 
   it('keeps a repeating send and folds missed occurrences into one', async () => {

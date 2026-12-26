@@ -57,6 +57,7 @@ function harness(idleTimeoutMs = 60_000, saves: Array<[string, SavedLoop | undef
     { type: 'step/start', data: { turn: 1, step: 1 }, seq: 1, time: 2 },
   ]
   const followups: Followup[] = []
+  const sources: unknown[] = []
   const state = { status: 'idle' as 'idle' | 'running' }
   const agent = {
     id: 'loop-session',
@@ -72,7 +73,8 @@ function harness(idleTimeoutMs = 60_000, saves: Array<[string, SavedLoop | undef
       },
     },
     ctx: { tools: { register: () => () => undefined } },
-    followup: vi.fn((message: { id: string; content: Array<{ text: string }> }) => {
+    followup: vi.fn((message: { id: string; source: unknown; content: Array<{ text: string }> }) => {
+      sources.push(message.source)
       followups.push({ id: message.id, text: message.content[0]!.text })
     }),
   } as unknown as Agent
@@ -94,7 +96,7 @@ function harness(idleTimeoutMs = 60_000, saves: Array<[string, SavedLoop | undef
   })
   /** What DSH does with a follow-up: open a turn for that very message. */
   const answer = (followup: Followup, model = 'default') => supervisor.runTurn({ agent, prompt: followup.text, messageId: followup.id, model })
-  return { supervisor, queries, agent, followups, warnings, approvals, answer, events, state }
+  return { supervisor, queries, agent, followups, sources, warnings, approvals, answer, events, state }
 }
 
 const init = () => ({ type: 'system', subtype: 'init', session_id: 'claude-1', claude_code_version: '2.1.318', cwd: '/workspace' }) as SDKMessage
@@ -257,6 +259,8 @@ describe('Claude Code /loop under the supervisor', () => {
     query.push({ type: 'command_lifecycle', command_uuid: 'peer-1', state: 'started', session_id: 'claude-1' } as unknown as SDKMessage)
     await vi.waitFor(() => { expect(h.followups).toHaveLength(1) })
     expect(h.followups[0]!.text).toMatch(/another Claude session/u)
+    // Not `user`: DSH drew the label as a message of the owner.
+    expect(h.sources).toEqual([{ kind: 'claude-turn' }])
 
     const stream = await h.answer(h.followups[0]!)
     query.push(init())

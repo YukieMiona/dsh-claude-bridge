@@ -76,6 +76,7 @@ import { normalizePlanUsage, probePlanUsage, recordPlanUsage, type PlanUsageRepo
 import { registerPlanUsageRoute } from './plan-usage-routes.ts'
 import { claudeGateway, claudeLimitResetAt, gatewayProcessEnv, isGatewayModel, readGatewayModels, readMagpieQuotas } from './magpie.ts'
 import { ScheduledSendStore, registerScheduledSendRoute, scheduledSendWaker } from './scheduled-sends.ts'
+import { CLAUDE_NOTICE_SOURCE } from './prompt-sources.ts'
 import { LoopStore } from './loop-store.ts'
 import { ClaudeHostJobs } from './host-jobs.ts'
 import { createPresetModelSync, type ModelSelection } from './preset-model-sync.ts'
@@ -780,7 +781,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   const scheduledSends = new ScheduledSendStore({
     file: dshHomePath('plugins', 'dsh-claude', 'scheduled-sends.json'),
     logger: { warn: message => { ctx.logger.warn(message) } },
-    deliver: (sessionId, text) => {
+    deliver: (sessionId, text, automatic) => {
       const agent = ctx.agents.get(sessionId as never)
       if (agent === undefined) {
         // A session the Host has not loaded (after a restart, or never opened)
@@ -791,7 +792,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       agent.followup({
         id: randomUUID() as never,
         role: 'user' as const,
-        source: { kind: 'user' as const },
+        source: automatic ? { kind: CLAUDE_NOTICE_SOURCE } as never : { kind: 'user' as const },
         content: [{ type: 'text' as const, text }],
       })
       return 'sent'

@@ -177,8 +177,17 @@ describe('Claude SDK message normalization', () => {
     expect(normalizeSdkMessage(sdk({
       type: 'stream_event',
       parent_tool_use_id: null,
-      event: { type: 'message_start', message: { usage: { input_tokens: 5 } } },
+      event: { type: 'message_start', message: {} },
     }))).toEqual([{ kind: 'request-timing', phase: 'start' }])
+    // The size of the prompt is known here, before the calls of the answer.
+    expect(normalizeSdkMessage(sdk({
+      type: 'stream_event',
+      parent_tool_use_id: null,
+      event: { type: 'message_start', message: { usage: { input_tokens: 5, output_tokens: 1, cache_read_input_tokens: 90 } } },
+    }))).toEqual([
+      { kind: 'request-usage', usage: { inputTokens: 5, outputTokens: 1, cacheReadTokens: 90 } },
+      { kind: 'request-timing', phase: 'start' },
+    ])
     // Thinking whose text is not shown still starts a block: its time counts.
     expect(normalizeSdkMessage(sdk({
       type: 'stream_event',

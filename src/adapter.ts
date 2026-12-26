@@ -18,12 +18,12 @@ import type { ModelInfo, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk'
 import { CLAUDE_CODE_PRESET_ID, CLAUDE_CODE_PROVIDER, DEFAULT_CLAUDE_RENDER_MODE, type ClaudeRenderMode } from './constants.ts'
 import type { ClaudeSupervisor, ClaudeThinkingMode, ClaudeTurnInput, ClaudeTurnStreamEvent } from './supervisor.ts'
 import { continuesStep, nativeStepsEnabled, proxiedClaudeTools, type ProxyResult } from './native-steps.ts'
-import type { ClaudeUsage } from './events.ts'
 import { claudeBrandedName, claudeModelRow, claudeModelsOf, claudeProviderName, ensureClaudeModels } from './model-catalog.ts'
 import { formatReviewComments, type ReviewComment } from './review-comments.ts'
 import { summarizeSessionTitle, type SessionTitleRequest } from './session-title.ts'
 import { answerTimelineReport, type TimelineReportRequest } from './timeline-report.ts'
 import { isAutoResumeMessage, isNoticeMessage, noticeText, turnInputs } from './prompt-sources.ts'
+import { tokenUsage } from './token-usage.ts'
 import { SUPERVISOR_TURN_LABELS } from './turn-labels.ts'
 import { RuntimeContextForwarder, isSlashCommand } from './runtime-context.ts'
 
@@ -315,16 +315,6 @@ async function resolveMessagePrompt(
     throw new Error('dsh-claude: the newest direct human message has no supported content')
   }
   return content
-}
-
-function tokenUsage(usage: ClaudeUsage): TokenUsage {
-  const normalized: TokenUsage = {
-    inputTokens: usage.inputTokens ?? 0,
-    outputTokens: usage.outputTokens ?? 0,
-  }
-  if (usage.cacheReadTokens !== undefined) normalized.cacheReadTokens = usage.cacheReadTokens
-  if (usage.cacheCreationTokens !== undefined) normalized.cacheWriteTokens = usage.cacheCreationTokens
-  return normalized
 }
 
 /** Flatten a hand-built auxiliary request to text. Unlike a conversation turn

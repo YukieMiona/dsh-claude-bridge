@@ -8,9 +8,20 @@
 /** The Host plugin dsh-session-auto-resume: a turn a restart interrupted. */
 export const AUTO_RESUME_SOURCE = 'session-auto-resume'
 
+/** A prompt the supervisor writes to open a turn by itself: the label of a turn
+ *  Claude Code started, a /loop that goes on, a continuation after a model
+ *  switch. Claude reads it as written, because it can be a slash command. DSH
+ *  draws it as a collapsed notice; with the `user` source it drew a message of
+ *  the owner. */
+export const CLAUDE_TURN_SOURCE = 'claude-turn'
+
+/** A message a script asked this plugin to send (`automatic` of the
+ *  scheduled-send route). */
+export const CLAUDE_NOTICE_SOURCE = 'claude-notice'
+
 /** Messages a person or a DSH watch wrote for the agent: `user` is the owner,
  *  `sentinel` is a dsh-sentinel wakeup whose report is the prompt. */
-const DIRECT_SOURCES = new Set(['user', 'sentinel'])
+const DIRECT_SOURCES = new Set(['user', 'sentinel', CLAUDE_TURN_SOURCE])
 
 /** Notices DSH writes to a parent agent: a subagent that finished
  *  (`subagent-settled`, with its closing message) and a message an agent sent
@@ -19,7 +30,7 @@ const DIRECT_SOURCES = new Set(['user', 'sentinel'])
  *  `session-auto-resume` asks an agent to go on with a turn a restart cut
  *  short; read as no input, it made the turn resend an older prompt
  *  (2026-12-13). */
-const NOTICE_SOURCES = new Set(['subagent-settled', 'agent-message', AUTO_RESUME_SOURCE])
+const NOTICE_SOURCES = new Set(['subagent-settled', 'agent-message', AUTO_RESUME_SOURCE, CLAUDE_NOTICE_SOURCE])
 
 interface SourcedMessage { readonly role: string; readonly source?: { readonly kind?: unknown } | undefined }
 
