@@ -179,6 +179,43 @@ async function drain(stream: AsyncIterable<ClaudeTurnStreamEvent>): Promise<Clau
 }
 
 describe('Claude across a Host restart', { timeout: 20_000 }, () => {
+  it.each(['takeover', 'adoption', 'steering'])('sends only the prompt that never reached the keeper after a crash: %s', async path => {
+    const root = fixtureRoot()
+    const first = harness(root)
+    const original = await first.supervisor.runTurn({ agent: first.agent, prompt: 'one', messageId: 'first' })
+    const query = first.queries[0]!
+    await until(() => query.sent.length === 1)
+    await query.process.claimed()
+    const parts = [{ id: 'first', prompt: 'one' }]
+    if (path === 'steering') {
+      // A split SDK write reaches the keeper. The steered message does not.
+      const frame = JSON.stringify(query.sent[0])
+      query.process.stdin.write(frame.slice(0, -1))
+      query.process.stdin.write('}\n')
+      expect(first.supervisor.deliverSteering(first.agent.id as string, 'two', ['second'])).toBe('delivered')
+      await until(() => query.sent.length === 2)
+      parts.push({ id: 'second', prompt: 'two' })
+    }
+    query.process.detach()
+    await query.process.waitForExit(AbortSignal.timeout(5_000))
+    await first.supervisor.dispose()
+    await drain(original).catch(() => undefined)
+    const second = harness(root)
+    if (path === 'adoption') {
+      await second.supervisor.adoptKeepers(async () => second.agent, join(root, 'keepers'))
+      expect(second.followups).toEqual([])
+    }
+    const stream = await second.supervisor.runTurn({ agent: second.agent, inputs: {
+      parts, compose: fresh => fresh.map(item => item.prompt).join(' '),
+    } })
+    const adopted = second.queries[0]!
+    expect(adopted.process.dir).toBe(query.process.dir)
+    await vi.waitFor(() => { expect(adopted.sent.map(item => item.message.content)).toEqual([path === 'steering' ? 'two' : 'one']) })
+    adopted.push(init)
+    adopted.push(result('done', adopted.sent[0]!.uuid))
+    expect((await drain(stream)).at(-1)).toMatchObject({ type: 'complete', text: 'done' })
+  })
+
   it('takes the same Claude and its buffered result on a turn after a Host crash', async () => {
     const root = fixtureRoot()
     const first = harness(root)
@@ -1498,6 +1535,20 @@ describe('inputs Claude receives through the adapter after a restart', { timeout
     expect(sent).toHaveLength(1)
     expect(sent[0]).toContain(AUTO_TEXT)
     expect(sent[0]).not.toMatch(/deploy X|and also Z/)
+  })
+
+  it('stays idle across a crash after the last result arrived without a DSH turn', async () => {
+    const { root, second } = await unshownSteeredFrames((first, steered) => [noneQueued('first', first), noneQueued('second', steered)])
+    const kept = second.queries[0]!.process
+    kept.detach()
+    await kept.waitForExit(AbortSignal.timeout(5_000))
+    await second.supervisor.dispose()
+    const third = harness(root)
+    await third.supervisor.adoptKeepers(async () => third.agent, join(root, 'keepers'))
+    expect(third.queries[0]!.process.dir).toBe(kept.dir)
+    expect(third.followups).toEqual([])
+    expect(third.supervisor.wasSteered(third.agent.id as string, 'deploy-x')).toBe(true)
+    await third.supervisor.disposeSession('kept-session')
   })
 
   it('a result that names no prompt comes while the steered one waits; a later restart finds a working Claude', async () => {

@@ -2,9 +2,9 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { SpawnOptions } from '@anthropic-ai/claude-agent-sdk'
-import { dropKeeperSpec, writeKeeperSpec } from '../src/keeper-client.ts'
+import { dropKeeperSpec, keeperHost, readKeeperInfo, writeKeeperSpec } from '../src/keeper-client.ts'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import { detachedKeepers, KEEPER_ORPHAN_MS, KeeperClaudeProcess, keeperSupported, pruneKeeperDirs, startKeeper } from '../src/keeper-spawn.ts'
 import { dirname } from 'node:path'
@@ -232,6 +232,49 @@ describe('Claude through a keeper', () => {
     dropKeeperSpec(root)
     expect(readdirSync(root).filter(name => name.endsWith('.tmp'))).toEqual([])
   })
+
+  it.each(['inherited stderr', 'slow shutdown', 'reused keeper PID'])('restarts a session despite %s', async reason => {
+    const { root, script } = fixture()
+    const spec = { command: process.execPath, args: [script], cwd: root, env: {}, sessionId: 'restart' }
+    const launch = { root, scope: false, entry: ENTRY }
+    const begin = (args = spec.args) => {
+      const kept = new KeeperClaudeProcess(startKeeper({ ...spec, args }, launch))
+      processes.push(kept)
+      return kept
+    }
+    if (reason === 'reused keeper PID') {
+      const stale = join(root, 'stale')
+      mkdirSync(stale)
+      writeFileSync(join(stale, 'keeper.json'), JSON.stringify({
+        pid: process.pid, keeperStart: '0', sessionId: spec.sessionId, owner: keeperHost(), attached: true, exit: null,
+      }))
+    } else if (reason === 'inherited stderr') {
+      const old = begin(['-e', `
+        require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 3500)'], {
+          stdio: ['ignore', 'ignore', 'inherit']
+        }).unref()
+        process.stdout.write('final answer\\n')
+      `])
+      expect(await nextLines(old, 1)).toEqual(['final answer'])
+      const pid = readKeeperInfo(old.dir)!.claudePid!
+      await vi.waitFor(() => { expect(() => process.kill(pid, 0)).toThrow() }, { timeout: 2_000 })
+    } else {
+      const old = begin(['-e', `
+        process.on('SIGTERM', () => {})
+        process.stdin.on('data', () => require('node:fs').writeFileSync('late-prompt', 'received'))
+        process.stdout.write('ready\\n')
+      `])
+      await nextLines(old, 1)
+      old.kill('SIGTERM')
+      await vi.waitFor(() => { expect(readKeeperInfo(old.dir)?.endedBy).toBe('client') })
+      old.stdin.write('late\n')
+    }
+    const next = begin()
+    const reply = nextLines(next, 1)
+    next.stdin.write('new turn\n')
+    expect(await reply).toEqual(['echo:new turn'])
+    expect(existsSync(join(root, 'late-prompt'))).toBe(false)
+  }, 12_000)
 
   it('refuses a second start before the first keeper can report its PID', async () => {
     const { root, script } = fixture()

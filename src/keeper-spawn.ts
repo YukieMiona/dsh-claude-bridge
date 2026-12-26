@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { PassThrough, Writable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 import { attachKeeper, dropKeeperSpec, keeperHost, keeperSocketPath, readKeeperInfo, writeKeeperSpec, type KeeperConnection } from './keeper-client.ts'
-import { keeperOwnership, type KeeperInfo, type KeeperSpec } from './keeper.ts'
+import { keeperOwnership, processStart, type KeeperInfo, type KeeperSpec } from './keeper.ts'
 import type { ClaudeProcess } from './spawn.ts'
 
 interface PromptWriteTiming {
@@ -118,10 +118,13 @@ export function startKeeper(
         if (stamp && Date.now() - stamp.mtimeMs < KEEPER_ATTACH_TIMEOUT_MS) throw new Error('dsh-claude: keeper already starting for this session')
         continue
       }
-      if (info.exit !== null || info.sessionId !== spec.sessionId || !alive(info.pid)) continue
+      if (info.exit !== null || info.sessionId !== spec.sessionId || !keeperAlive(info)) continue
       const status = info.owner === undefined ? 'unknown' : keeperOwnership(info.owner, owner)
       if (status === 'foreign') continue
-      if (status === 'unknown' || (status !== 'busy' && info.attached === false && info.endedBy == null && !hasAdoptRecord(other))) {
+      if (info.claudePid !== undefined && !alive(info.claudePid)) continue
+      if (status !== 'busy' && (info.endedBy != null || ending.has(other))) continue
+      const owned = status === 'busy' || (status === 'ours' && info.attached === true)
+      if (!owned && (status === 'unknown' || !hasAdoptRecord(other))) {
         const warning = `dsh-claude: keeper ${name} has no verified owner or recovery record. Starting a new Claude without disturbing it.`
         launch.log?.(warning)
         keeperTrace(warning, root)
@@ -188,6 +191,8 @@ export interface KeeperAdoptRecord {
   readonly midTurn: boolean
   /** Prompt ids whose result the reattached turn may close on. */
   readonly promptUuids: readonly string[]
+  /** The current turn's queued frames, before a crash. Verify these against the keeper's receipts. */
+  readonly verifyPrompts?: readonly string[]
   /** The Claude session (SDK session id) this kept process runs, once its
    *  CLI reported one. The ids below are bound to it. */
   readonly claudeSessionId?: string
@@ -214,14 +219,15 @@ export function writeAdoptRecord(dir: string, record: KeeperAdoptRecord, recover
 
 /** A normal handoff takes precedence. Never treat a legacy socket as a crash record. */
 function handoffFile(dir: string, info: KeeperInfo): string | undefined {
-  if (info.attached || info.endedBy != null) return
+  if (info.endedBy != null || ending.has(dir)) return
   if (info.owner !== undefined) {
     const status = keeperOwnership(info.owner, keeperHost())
-    if (status !== 'ours' && status !== 'gone') return
+    // An unsuccessful write at detach can leave the attached flag set.
+    if (status !== 'gone' && (status !== 'ours' || info.attached)) return
   }
   const handoff = join(dir, ADOPT_FILE)
   if (existsSync(handoff)) return handoff
-  if (info.owner !== undefined && info.attached === false) return join(dir, RECOVERY_FILE)
+  if (info.owner !== undefined) return join(dir, RECOVERY_FILE)
 }
 
 export function hasAdoptRecord(dir: string): boolean {
@@ -243,12 +249,24 @@ function isAdoptRecord(value: unknown): value is KeeperAdoptRecord {
     && (record.thinkingMode === undefined || typeof record.thinkingMode === 'string')
     && (record.claudeSessionId === undefined || typeof record.claudeSessionId === 'string')
     && (record.messageIds === undefined || strings(record.messageIds))
+    && (record.verifyPrompts === undefined || strings(record.verifyPrompts))
     && (record.pendingIds === undefined || (Array.isArray(record.pendingIds) && record.pendingIds.every(pending => (
       typeof pending === 'object' && pending !== null && typeof (pending as { uuid?: unknown }).uuid === 'string' && strings((pending as { ids?: unknown }).ids)
     ))))
 }
 
+// A local eviction can start the next admission before the keeper processes the kill.
+const ending = new Set<string>()
+
+function keeperAlive(info: KeeperInfo): boolean {
+  if (!alive(info.pid)) return false
+  if (!info.keeperStart) return true
+  const start = processStart(info.pid)
+  return start === null || start === info.keeperStart
+}
+
 function alive(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false
   try {
     process.kill(pid, 0)
     return true
@@ -292,7 +310,8 @@ export function detachedKeepers(root = defaultKeeperRoot()): Array<{
   for (const name of names) {
     const dir = join(root, name)
     const info = readKeeperInfo(dir)
-    if (info === undefined || info.exit !== null || !alive(info.pid)) continue
+    if (info === undefined || info.exit !== null || !keeperAlive(info)) continue
+    if (info.claudePid !== undefined && !alive(info.claudePid)) continue
     const file = handoffFile(dir, info)
     if (file === undefined) continue
     let record: unknown
@@ -325,7 +344,7 @@ export function endedKeeperRecords(root = defaultKeeperRoot()): Array<{ readonly
   for (const name of names) {
     const dir = join(root, name)
     const info = readKeeperInfo(dir)
-    if (info === undefined || (info.exit === null && alive(info.pid))) continue
+    if (info === undefined || (info.exit === null && keeperAlive(info) && (info.claudePid === undefined || alive(info.claudePid)))) continue
     if (info.owner !== undefined && info.owner.home !== keeperHost().home) continue
     let record: unknown
     try {
@@ -500,7 +519,7 @@ export function pruneKeeperDirs(root = defaultKeeperRoot(), now = Date.now()): n
       const info = readKeeperInfo(dir)
       const gone = info === undefined
         ? now - lstatSync(dir).mtimeMs > UNSTARTED_KEEPER_MS
-        : !alive(info.pid)
+        : !keeperAlive(info)
       if (!gone) continue
       rmSync(dir, { recursive: true, force: true })
       removed += 1
@@ -688,9 +707,29 @@ export class KeeperClaudeProcess extends EventEmitter implements ClaudeProcess {
     }
   }
 
+  #forwarded: ReadonlySet<string> | undefined
+
   /** Only the winner of the keeper's hello can consume a handoff. */
   async claimed(): Promise<void> {
-    await this.#connection
+    const { forwarded } = (await this.#connection).hello
+    if (forwarded !== undefined) this.#forwarded = new Set(forwarded)
+  }
+
+  confirmed(record: KeeperAdoptRecord): KeeperAdoptRecord {
+    const forwarded = this.#forwarded
+    if (forwarded === undefined || !record.verifyPrompts?.length) return record
+    const missing = new Set(record.verifyPrompts.filter(uuid => !forwarded.has(uuid)))
+    if (missing.size === 0) return record
+    return {
+      ...record,
+      midTurn: record.midTurn && record.verifyPrompts.some(uuid => forwarded.has(uuid)),
+      promptUuids: record.promptUuids.filter(uuid => !missing.has(uuid)),
+      pendingIds: (record.pendingIds ?? []).filter(item => !missing.has(item.uuid)),
+    }
+  }
+
+  forgetReceipts(): void {
+    void this.#connection.then(connection => { connection.idle?.() }, () => {})
   }
 
   /** Leave the proxy Claude started with, null for none, for a later Host. */
@@ -733,6 +772,7 @@ export class KeeperClaudeProcess extends EventEmitter implements ClaudeProcess {
   #finish(code: number | null, signalName: string | null): void {
     if (this.#exited) return
     this.#exited = true
+    ending.delete(this.dir)
     this.#signalCode = signalName !== null && SIGNALS.has(signalName) ? signalName as NodeJS.Signals : null
     // `socket-closed`: the keeper went away without an exit, so Claude's fate is unknown.
     this.#exitCode = code ?? (this.#signalCode === null ? -1 : null)
@@ -772,7 +812,11 @@ export class KeeperClaudeProcess extends EventEmitter implements ClaudeProcess {
   kill(signal: NodeJS.Signals): boolean {
     if (this.#exited || this.#detached) return false
     this.#killed = true
-    void this.#connection.then(connection => { connection.kill(signal === 'SIGKILL') }, () => {})
+    void this.#connection.then(connection => {
+      if (this.#exited) return
+      ending.add(this.dir)
+      connection.kill(signal === 'SIGKILL')
+    }, () => {})
     return true
   }
 

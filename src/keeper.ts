@@ -82,6 +82,7 @@ export interface KeeperSpec {
 export interface KeeperInfo {
   readonly owner?: KeeperOwner
   readonly attached?: boolean
+  readonly keeperStart?: string | null
   readonly pid: number
   readonly claudePid: number | undefined
   readonly sessionId: string
@@ -134,6 +135,7 @@ export function runKeeper(dir: string): void {
   let endedBy: KeeperInfo['endedBy'] = null
   let exit: { code: number | null; signal: string | null } | undefined
   const startedAt = Date.now()
+  const keeperStart = processStart(process.pid)
 
   // A keeper that dies leaves Claude with pipes nobody can reach, so it stays
   // up while Claude runs (oh-my-claude: an ECONNRESET from a socket the Host
@@ -142,11 +144,7 @@ export function runKeeper(dir: string): void {
     log(`uncaughtException: ${error.stack ?? String(error)}`)
     if (exit !== undefined) {
       endedBy = 'keeper-crash'
-      try {
-        writeInfo()
-      } catch {
-        // The log line is the record.
-      }
+      writeInfo()
       process.exit(70)
     }
   })
@@ -158,6 +156,9 @@ export function runKeeper(dir: string): void {
   let client: Socket | undefined
   /** Stdout lines sent or waiting, not acknowledged yet, by number, in order. */
   const unacked = new Map<number, string>()
+  // A Host can die between recording a prompt and sending its SDK frame.
+  // Keep only the IDs that reached this child's stdin since the last idle record.
+  const forwarded = new Set<string>()
   /** stderr and exit messages waiting while nobody is attached. */
   const buffer: string[] = []
   let lastOut = 0
@@ -178,11 +179,16 @@ export function runKeeper(dir: string): void {
   let owner = spec.owner
   function writeInfo(): void {
     const info: KeeperInfo = {
-      pid: process.pid, claudePid: child.pid, sessionId: spec.sessionId, startedAt, exit: exit ?? null, endedBy,
+      pid: process.pid, keeperStart, claudePid: child.pid, sessionId: spec.sessionId, startedAt, exit: exit ?? null, endedBy,
       ...(owner === undefined ? {} : { owner }), attached: attached(),
     }
-    writeFileSync(`${infoPath}.tmp`, JSON.stringify(info), { mode: 0o600 })
-    renameSync(`${infoPath}.tmp`, infoPath)
+    try {
+      writeFileSync(`${infoPath}.tmp`, JSON.stringify(info), { mode: 0o600 })
+      renameSync(`${infoPath}.tmp`, infoPath)
+    } catch (error) {
+      // A full disk cannot prevent hello, exit delivery or signal escalation.
+      log(`cannot write keeper info: ${String((error as NodeJS.ErrnoException).code)}`)
+    }
   }
 
   const escalate = (): void => {
@@ -228,6 +234,7 @@ export function runKeeper(dir: string): void {
     buffer.push(line)
   }
   const sendOut = (text: string): void => {
+    if (endedBy === 'client' || endedBy === 'orphan' || exit !== undefined) return
     lastOut += 1
     const line = `${JSON.stringify({ t: 'out', line: text, n: lastOut })}\n`
     if (attached()) client!.write(line)
@@ -257,8 +264,15 @@ export function runKeeper(dir: string): void {
   child.stderr.on('error', error => { log(`stderr error: ${error.message}`) })
   createInterface({ input: child.stdout, crlfDelay: Infinity }).on('line', sendOut)
   createInterface({ input: child.stderr, crlfDelay: Infinity }).on('line', line => { send({ t: 'err', line }) })
-  // 'close', not 'exit': 'exit' fires before the pipes drain, and the turn's
-  // last result line would be lost.
+  // Release the session at exit. Drain the last result until close, but a
+  // descendant that inherited a pipe cannot hold the keeper open forever.
+  child.once('exit', (code, signal) => {
+    endedBy ??= 'child'
+    writeInfo()
+    setTimeout(() => {
+      if (exit === undefined) reportExit(code, signal, 'child exited with a pipe still open')
+    }, EXIT_LINGER_MS).unref()
+  })
   child.on('close', (code, signal) => { reportExit(code, signal, `childExit code=${String(code)} signal=${String(signal)}`) })
 
   log(`start pid=${String(process.pid)} claudePid=${String(child.pid)}`)
@@ -266,6 +280,8 @@ export function runKeeper(dir: string): void {
   armOrphan()
 
   const server = createServer(sock => {
+    // Never join a partial frame from a lost connection to a new Host's input.
+    let pendingInput = ''
     sock.on('error', () => {})
     const release = (): void => {
       if (client !== sock) return
@@ -312,7 +328,7 @@ export function runKeeper(dir: string): void {
         log(`attach unacked=${String(unacked.size)} buffered=${String(buffer.length)} dropped=${String(dropped)}`)
       }
       if (message.t === 'hello') {
-        sock.write(`${JSON.stringify({ t: 'hello', pid: process.pid, claudePid: child.pid, buffered: unacked.size + buffer.length, dropped, ...(proxy === undefined ? {} : { proxy }) })}\n`)
+        sock.write(`${JSON.stringify({ t: 'hello', pid: process.pid, claudePid: child.pid, forwarded: [...forwarded], buffered: unacked.size + buffer.length, dropped, ...(proxy === undefined ? {} : { proxy }) })}\n`)
         if (dropped > 0) sock.write(`${JSON.stringify({ t: 'err', line: `keeper: ${String(dropped)} output lines dropped while detached` })}\n`)
         for (const line of unacked.values()) sock.write(line)
         for (const line of buffer) sock.write(line)
@@ -322,9 +338,22 @@ export function runKeeper(dir: string): void {
       } else if (message.t === 'ack' && typeof message.n === 'number') {
         // Everything up to n is used: the client reads in order.
         if (client === sock) for (const n of [...unacked.keys()]) if (n <= message.n) unacked.delete(n)
+      } else if (message.t === 'idle') {
+        forwarded.clear()
       } else if (message.t === 'in' && typeof message.line === 'string') {
-        if (exit === undefined) {
-          child.stdin.write(message.line)
+        if (exit === undefined && endedBy === null) {
+          const frames = (pendingInput + message.line).split('\n')
+          pendingInput = frames.pop()!
+          for (const line of frames) {
+            child.stdin.write(`${line}\n`)
+            if (!line.includes('"uuid"')) continue
+            try {
+              const frame: unknown = JSON.parse(line)
+              if (isRecord(frame) && frame.type === 'user' && typeof frame.uuid === 'string') forwarded.add(frame.uuid)
+            } catch {
+              // A non-JSON line has no SDK prompt ID.
+            }
+          }
           // A submission timestamp, not a receipt from the CLI. Never enqueue for replay.
           if (typeof message.probe === 'number' && Number.isSafeInteger(message.probe) && !sock.destroyed) {
             const atMs = Number(process.hrtime.bigint() / 1_000_000n)

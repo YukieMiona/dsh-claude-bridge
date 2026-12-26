@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process'
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -196,6 +196,24 @@ describe('keeper', () => {
     expect(readKeeperInfo(dir)?.exit, 'output extends the idle limit').toBeNull()
     await until(() => readKeeperInfo(dir)?.exit != null, 2_000)
     expect(readKeeperInfo(dir)).toMatchObject({ endedBy: 'orphan', exit: { code: 0 } })
+  })
+
+  it('continues the handshake when the keeper record cannot be written', async () => {
+    const { dir, sock } = startKeeper()
+    const first = await attach(sock, dir)
+    mkdirSync(join(dir, 'keeper.json.tmp'))
+    const detached = new Promise<void>(resolve => { first.onExit(() => { resolve() }) })
+    first.close()
+    await detached
+    const second = await attachKeeper(sock, 1_000, dir)
+    connections.push(second)
+    const reply = lines(second, 1)
+    second.write('ready\n')
+    expect(await reply).toEqual([['echo:ready', 1]])
+    const ended = new Promise<void>(resolve => { second.onExit(() => { resolve() }) })
+    second.kill(true)
+    await ended
+    expect(readFileSync(join(dir, 'keeper.log'), 'utf8')).toContain('cannot write keeper info')
   })
 
   it('refuses a competing attach without disconnecting the live Host', async () => {

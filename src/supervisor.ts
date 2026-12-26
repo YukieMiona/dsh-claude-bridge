@@ -1455,8 +1455,7 @@ export class ClaudeSupervisor {
     await this.#makeRoom(true)
     const entry = await this.#createEntry(agent, record.model, record.thinkingMode as ClaudeThinkingMode | undefined, undefined, undefined, dir)
     keeperTrace(`${sessionId}: attached; waiting for SDK initialization`)
-    for (const uuid of record.promptUuids) entry.sentPrompts.add(uuid)
-    this.#restoreKept(entry, record, writtenAt)
+    record = this.#restoreKept(entry, record, writtenAt)
     this.#entries.set(sessionId, entry)
     try {
       await entry.sdkInitialization
@@ -1960,17 +1959,23 @@ export class ClaudeSupervisor {
     }
   }
 
-  #saveRecovery(entry: SupervisorEntry): void {
+  #saveRecovery(entry: SupervisorEntry, submitting = false): void {
     if (!(entry.process instanceof KeeperClaudeProcess) || entry.process.detached || entry.state === 'disposed') return
     try {
-      writeAdoptRecord(entry.process.dir, this.#keeperRecord(entry), true)
+      const record = this.#keeperRecord(entry)
+      // A crash before the SDK writes a queued prompt leaves no receipt.
+      const verifyPrompts = submitting && entry.active ? [...entry.active.ownedPromptUuids] : undefined
+      writeAdoptRecord(entry.process.dir, verifyPrompts ? { ...record, verifyPrompts } : record, true)
+      if (!record.midTurn) entry.process.forgetReceipts()
     } catch (error) {
       this.#logger?.warn(`dsh-claude: could not save the keeper state for ${entry.sessionId}: ${errorSummary(error)}`)
     }
   }
 
   /** A keeper's record: what its Claude holds, bound to its Claude session. */
-  #restoreKept(entry: SupervisorEntry, record: KeeperAdoptRecord, writtenAt: number): void {
+  #restoreKept(entry: SupervisorEntry, record: KeeperAdoptRecord, writtenAt: number): KeeperAdoptRecord {
+    if (entry.process instanceof KeeperClaudeProcess) record = entry.process.confirmed(record)
+    for (const uuid of record.promptUuids) entry.sentPrompts.add(uuid)
     if (record.messageIds !== undefined) this.#receive(entry.sessionId, record.claudeSessionId ?? this.#conversationOf(entry), record.messageIds)
     else if (record.midTurn) this.#legacyKept.set(entry.sessionId, writtenAt)
     for (const pending of record.pendingIds ?? []) entry.pendingIds.set(pending.uuid, pending.ids)
@@ -1979,6 +1984,7 @@ export class ClaudeSupervisor {
       entry.orphanScheduledTurn = true
     }
     this.#saveRecovery(entry)
+    return record
   }
 
   /** Ids of a turn's parts that the kept Claude got from the earlier Host,
@@ -2283,7 +2289,6 @@ export class ClaudeSupervisor {
       // A turn the kept Claude is still running must not be ended by a model
       // or effort change; that change waits for the next turn, as it does
       // for a turn the adoption pass reattached.
-      tookOverMidTurn = kept?.record.midTurn === true
       try {
         entry = await this.#createEntry(
           request.agent,
@@ -2295,9 +2300,9 @@ export class ClaudeSupervisor {
           timing,
         )
         if (kept !== undefined) {
-          for (const uuid of kept.record.promptUuids) entry.sentPrompts.add(uuid)
-          this.#restoreKept(entry, kept.record, kept.writtenAt)
-          keptPromptUuids = kept.record.promptUuids
+          const record = this.#restoreKept(entry, kept.record, kept.writtenAt)
+          tookOverMidTurn = record.midTurn
+          keptPromptUuids = record.promptUuids
           removeAdoptRecord(kept.dir)
           this.#logger?.warn(`dsh-claude: a turn in ${sessionId} took over Claude Code from keeper ${kept.dir}`)
         }
@@ -3370,7 +3375,7 @@ export class ClaudeSupervisor {
    *  of it, which the CLI sent before it read this prompt (L1). */
   #writePrompt(entry: SupervisorEntry, prompt: SDKUserMessage['message']['content'], uuid: ReturnType<typeof randomUUID>): void {
     if (!entry.pumpReading) entry.initUnsure.add(uuid)
-    this.#saveRecovery(entry)
+    this.#saveRecovery(entry, true)
     entry.input.push(sdkUserMessage(prompt, uuid))
   }
 
@@ -3554,6 +3559,7 @@ export class ClaudeSupervisor {
           && this.#keptMidTurn.has(entry.sessionId) && (keptMark === undefined || keptMark === conversation)) {
           this.#keptMidTurn.delete(entry.sessionId)
         }
+        this.#saveRecovery(entry)
       }
     }
     if (active === undefined) return
@@ -4247,7 +4253,7 @@ export class ClaudeSupervisor {
     })
     active.promptSent = true
     entry.sentPrompts.add(active.promptUuid)
-    this.#saveRecovery(entry)
+    this.#saveRecovery(entry, true)
     entry.input.push(sdkUserMessage(BACKGROUND_TASK_REPORT_PROMPT, active.promptUuid))
   }
 
