@@ -26,6 +26,8 @@ export const textOf = (message: UserMessage | undefined): string | undefined => 
 export class HostProcess {
   readonly warnings: string[] = []
   readonly agent: Agent
+  /** What the Host gives a plugin: its events and its agents. */
+  readonly ctx: Context
   readonly unmount: () => void
   now: number
   stopping = false
@@ -64,7 +66,7 @@ export class HostProcess {
       },
       followup: (message: UserMessage) => { splice('next-turn', queues['next-turn'].length, 0, [message]) },
     }) as unknown as Agent
-    const ctx = {
+    this.ctx = {
       on: (name: string, listener: Listener) => {
         const set = this.#listeners.get(name) ?? new Set()
         this.#listeners.set(name, set.add(listener))
@@ -74,8 +76,8 @@ export class HostProcess {
         get: () => (this.#live ? this.agent : undefined),
         list: () => (this.#live ? [this.agent] : []),
       },
-    }
-    this.unmount = mountWaitingMessages(ctx as unknown as Context, {
+    } as unknown as Context
+    this.unmount = mountWaitingMessages(this.ctx, {
       ownsSession: () => (options.preset ?? 'claude') === 'claude',
       hostStopping: () => this.stopping,
       recordWriter: () => (this.records ? (type, data) => this.append(type, data).seq : undefined),
