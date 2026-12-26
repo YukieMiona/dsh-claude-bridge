@@ -22,11 +22,7 @@ An install from a web address, or one with the older name `@norman-else/dsh-clau
 
 In DSH, open **Plugins**, select **Claude Link**, and click **Uninstall**. The Claude transcripts, the plugin data in `$DSH_HOME/plugins/dsh-claude`, and the Git worktrees that the plugin made stay on the disk. A Claude Code that still runs ends about a minute later: let DSH run until then.
 
-Plugin 0.1.57 and earlier also copied a preset to `$DSH_HOME/.agent-presets/claude`. Host 0.1.7 and later do not read it, so you can delete that folder. For a DSH that you start with a command, this line deletes it, but keeps a preset that you changed. Run it before you remove the plugin:
-
-```sh
-dsh plugin --profile web exec dsh-claude remove-preset
-```
+Plugin 0.1.57 and earlier also copied a preset to `$DSH_HOME/.agent-presets/claude`. Host 0.1.7 and later do not read it, so you can delete that folder.
 
 ## Start DSH without the desktop app
 
@@ -80,11 +76,13 @@ The sign-in line of the README is for a Claude subscription. For an Anthropic Co
 
 ## Check Claude Code
 
-Run the check of the plugin from its folder:
+For a DSH that you start with a command, run this line in a terminal. It works in PowerShell too.
 
 ```sh
-node lib/bin.mjs doctor
+node "$HOME/.dsh/profiles/web/node_modules/dsh-claude-link/lib/bin.mjs" doctor
 ```
+
+If you set `DSH_HOME`, or use another profile than `web`, change that part of the path.
 
 It prints the version and the path of Claude Code, whether you are signed in, and what to do next. If Claude Code is in an unusual place, add `--executable` and the absolute path. To set that path for DSH, use **Settings → Claude Link → Runtime → Executable path**.
 

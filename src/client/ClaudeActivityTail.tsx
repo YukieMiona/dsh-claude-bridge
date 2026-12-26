@@ -95,10 +95,12 @@ function TurnChangesCard({ changes, t, onOpen }: {
     <button type="button" className="dsh-claude-turn-changes" title={t('turnChangesOpen')} onClick={onOpen}>
       <span>
         {t(count === 1 ? 'turnChangesFile' : 'turnChangesFiles', { count })}
-        {' · '}
-        <span className="dsh-claude-diff-add">+{changes.additions}</span>
-        {' '}
-        <span className="dsh-claude-diff-delete">−{changes.deletions}</span>
+        {changes.additions === undefined ? null : <>
+          {' · '}
+          <span className="dsh-claude-diff-add">+{changes.additions}</span>
+          {' '}
+          <span className="dsh-claude-diff-delete">−{changes.deletions}</span>
+        </>}
       </span>
       <span className="dsh-claude-turn-changes-files">
         {listed.map(path => <span key={path} className="dsh-claude-turn-changes-file" title={path}>{baseName(path)}</span>)}

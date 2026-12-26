@@ -718,6 +718,11 @@ export const heroBranchMenu: CSSProperties = {
   boxShadow: 'var(--dsw-shadow-lv3)',
 }
 
+export const heroBranchMenuAbove: CSSProperties = {
+  top: 'auto',
+  bottom: 'calc(100% + 6px)',
+}
+
 export const heroBranchSearchRow: CSSProperties = {
   display: 'flex',
   alignItems: 'center',

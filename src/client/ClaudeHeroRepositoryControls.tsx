@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from 'react'
 import { createPortal } from 'react-dom'
 import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import { IconBranchOutlineRegular, IconCheckOutlineRegular, IconChevronDownOutlineRegular, IconRefreshOutlineRegular, IconSearchOutlineRegular, Tooltip } from '@deepseek-ai/dsh-client-ui-primitives'
@@ -34,6 +34,9 @@ export interface ClaudeHeroRepositoryControlsInjected {
     tickets: readonly JiraTicket[],
     onProgress: (progress: BatchTicketProgress) => void,
   ) => Promise<void>
+  /** Make the message box read-only and show `reason` in it while it is empty,
+   *  or give it back. */
+  lockComposer: (reason: string | undefined) => void
 }
 
 type StandardProps = PropsRuntime<'conversation.input.dock'>
@@ -190,6 +193,23 @@ function TicketIcon() {
   )
 }
 
+/** The height a list of this row can need. */
+const LIST_ROOM = 300
+const BRANCH_LIST_ID = 'claude-branch-list'
+
+/** The new-session composer can sit at the bottom of the window. A list opens
+ *  above its button when it does not fit below and there is more room above. */
+function useListSide(open: boolean, picker: RefObject<HTMLElement | null>): CSSProperties | undefined {
+  const [above, setAbove] = useState(false)
+  useLayoutEffect(() => {
+    const button = open ? picker.current?.getBoundingClientRect() : undefined
+    if (button === undefined) return
+    const below = window.innerHeight - button.bottom
+    setAbove(below < LIST_ROOM && button.top > below)
+  }, [open, picker])
+  return above ? styles.heroBranchMenuAbove : undefined
+}
+
 export function ClaudeHeroRepositoryCapsule({
   branches, selected, worktree, busy, menuOpen, worktreeLabel, searchPlaceholder, emptySearchLabel,
   refreshLabel, refreshing, refreshNotice, worktreeLocked = false,
@@ -216,6 +236,7 @@ export function ClaudeHeroRepositoryCapsule({
   const pickerRef = useRef<HTMLSpanElement>(null)
   const searchRef = useRef<HTMLInputElement>(null)
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([])
+  const listSide = useListSide(menuOpen, pickerRef)
   const [query, setQuery] = useState('')
   const [activeIndex, setActiveIndex] = useState(0)
   const [refreshHovered, setRefreshHovered] = useState(false)
@@ -255,11 +276,12 @@ export function ClaudeHeroRepositoryCapsule({
   }
 
   const handleMenuKeyDown = (event: ReactKeyboardEvent): void => {
+    if (event.nativeEvent.isComposing) return
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp' || event.key === 'Home' || event.key === 'End') {
       event.preventDefault()
       const key = event.key as 'ArrowDown' | 'ArrowUp' | 'Home' | 'End'
       setActiveIndex(current => branchMenuNavigationIndex(current, filtered.length, key))
-    } else if (event.key === 'Enter') {
+    } else if (event.key === 'Enter' && event.target === searchRef.current) {
       event.preventDefault()
       chooseActive()
     } else if (event.key === 'Escape') {
@@ -274,8 +296,11 @@ export function ClaudeHeroRepositoryCapsule({
         <button
           type="button"
           style={styles.heroBranchTrigger}
-          aria-haspopup="menu"
+          // Not a `menu`: a theme can open the menus of this row on hover and
+          // close them when the pointer leaves the button.
+          aria-haspopup="listbox"
           aria-expanded={menuOpen}
+          aria-controls={menuOpen ? BRANCH_LIST_ID : undefined}
           disabled={busy}
           onClick={() => { onMenuOpenChange(!menuOpen) }}
         >
@@ -284,7 +309,7 @@ export function ClaudeHeroRepositoryCapsule({
           <IconChevronDownOutlineRegular />
         </button>
         {menuOpen ? (
-          <span role="menu" aria-activedescendant={filtered[activeIndex] === undefined ? undefined : `claude-branch-option-${activeIndex}`} style={styles.heroBranchMenu} onKeyDown={handleMenuKeyDown}>
+          <span style={{ ...styles.heroBranchMenu, ...listSide }} onKeyDown={handleMenuKeyDown}>
             <span style={styles.heroBranchSearchRow}>
               <label style={{ ...styles.heroBranchSearch, ...styles.heroBranchSearchGrow }}>
                 <IconSearchOutlineRegular />
@@ -294,6 +319,8 @@ export function ClaudeHeroRepositoryCapsule({
                   value={query}
                   placeholder={searchPlaceholder}
                   aria-label={searchPlaceholder}
+                  aria-controls={BRANCH_LIST_ID}
+                  aria-activedescendant={filtered[activeIndex] === undefined ? undefined : `claude-branch-option-${activeIndex}`}
                   style={styles.heroBranchSearchInput}
                   onChange={event => { setQuery(event.currentTarget.value) }}
                 />
@@ -327,15 +354,15 @@ export function ClaudeHeroRepositoryCapsule({
                 {refreshNotice.text}
               </span>
             )}
-            <span style={styles.heroBranchList}>
+            <span id={BRANCH_LIST_ID} role="listbox" aria-label={searchPlaceholder} style={styles.heroBranchList}>
               {filtered.length === 0 ? <span style={styles.heroBranchEmpty}>{emptySearchLabel}</span> : filtered.map((branch, index) => (
                 <button
                   ref={element => { optionRefs.current[index] = element }}
                   id={`claude-branch-option-${index}`}
                   key={branch}
                   type="button"
-                  role="menuitem"
-                  aria-current={branch === selected ? 'true' : undefined}
+                  role="option"
+                  aria-selected={branch === selected}
                   data-active={index === activeIndex ? 'true' : undefined}
                   style={{ ...styles.heroBranchItem, ...(index === activeIndex ? styles.heroBranchItemActive : {}) }}
                   onMouseEnter={() => { setActiveIndex(index) }}
@@ -382,7 +409,7 @@ export function ClaudeHeroRepositoryCapsule({
 }
 
 export function ClaudeHeroRepositoryControls({
-  sessionId, useSessions, useWorkspaces, input, t, prepare, prepareMany,
+  sessionId, useSessions, useWorkspaces, input, t, prepare, prepareMany, lockComposer,
 }: ClaudeHeroRepositoryControlsProps) {
   const cwd = useSessions(state => state.byId[sessionId]?.cwd)
   const workspacePath = useWorkspaces(state => state.items.find(item => item.sessionIds.includes(sessionId))?.path)
@@ -409,6 +436,7 @@ export function ClaudeHeroRepositoryControls({
   const [ticketError, setTicketError] = useState<string>()
   const ticketPickerRef = useRef<HTMLSpanElement>(null)
   const ticketSearchRef = useRef<HTMLInputElement>(null)
+  const ticketListSide = useListSide(ticketMenuOpen, ticketPickerRef)
   const pendingRef = useRef(false)
   const refreshRef = useRef<AbortController>()
   const path = workspacePath ?? cwd
@@ -511,6 +539,14 @@ export function ClaudeHeroRepositoryControls({
       event.stopPropagation()
       pendingRef.current = true
       setBusy(true)
+      // The message waits here for seconds. A second Enter would send it from
+      // the original checkout, and an edit would change what was sent.
+      lockComposer(t(worktree || tickets.length > 1 ? 'repositoryProgressTitle' : 'repositoryProgress_switching-branch'))
+      const finish = (): void => {
+        pendingRef.current = false
+        setBusy(false)
+        lockComposer(undefined)
+      }
       setProgressError(undefined)
       setError(undefined)
       setBatchDone(undefined)
@@ -528,10 +564,7 @@ export function ClaudeHeroRepositoryControls({
           setTickets([])
         }, (reason: unknown) => {
           setProgressError(reason instanceof Error ? reason.message : String(reason))
-        }).finally(() => {
-          pendingRef.current = false
-          setBusy(false)
-        })
+        }).finally(finish)
         return
       }
       const ticket = tickets[0]
@@ -540,10 +573,7 @@ export function ClaudeHeroRepositoryControls({
         const message = reason instanceof Error ? reason.message : String(reason)
         if (worktree) setProgressError(message)
         else setError(message)
-      }).finally(() => {
-        pendingRef.current = false
-        setBusy(false)
-      })
+      }).finally(finish)
     }
     document.addEventListener('keydown', submit, true)
     document.addEventListener('click', submit, true)
@@ -551,7 +581,7 @@ export function ClaudeHeroRepositoryControls({
       document.removeEventListener('keydown', submit, true)
       document.removeEventListener('click', submit, true)
     }
-  }, [branches, busy, changed, input.draft, portal, prepare, prepareMany, selected, tickets, worktree])
+  }, [branches, busy, changed, input.draft, lockComposer, portal, prepare, prepareMany, selected, t, tickets, worktree])
 
   // The ticket menu only exists once a Jira connection is configured.
   useEffect(() => {
@@ -678,7 +708,7 @@ export function ClaudeHeroRepositoryControls({
               </button>
             </Tooltip>
             {ticketMenuOpen ? (
-              <span role="menu" style={{ ...styles.heroBranchMenu, ...styles.heroTicketMenu }} onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); setTicketMenuOpen(false) } }}>
+              <span role="menu" style={{ ...styles.heroBranchMenu, ...styles.heroTicketMenu, ...ticketListSide }} onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); setTicketMenuOpen(false) } }}>
                 <label style={styles.heroBranchSearch}>
                   <IconSearchOutlineRegular />
                   <input
@@ -736,6 +766,7 @@ export function ClaudeHeroRepositoryControls({
             ) : null}
           </span>
         </span>}
+        {busy && progressStage === undefined ? <span role="status" style={styles.heroRepositoryStatus}>{t('repositoryProgress_switching-branch')}</span> : null}
         {error === undefined ? null : <span role="alert" style={styles.heroRepositoryError}>{error}</span>}
         {batchDone === undefined ? null : <span role="status" style={styles.heroRepositoryStatus}>{t('heroBatchStarted', { count: batchDone })}</span>}
       </>}

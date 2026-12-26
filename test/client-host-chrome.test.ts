@@ -24,6 +24,13 @@ describe('host chrome suppression', () => {
     expect(HOST_CHROME_CSS).not.toContain('header:has(.dsh-claude-header-diff)')
   })
 
+  it('hides the worktree option of the Host only beside this plugin\'s own picker, and never a checked one', () => {
+    // Claude Code does not follow the directory that option sets. Another
+    // preset, or a folder without the plugin's picker, keeps it.
+    const rules = HOST_CHROME_CSS.split('}').filter(rule => rule.includes('data-forge-worktree'))
+    expect(rules).toEqual(['[data-phase="hero"]:has([data-dsh-claude-hero-controls]>*) [data-forge-worktree]:not(:has(input:checked)){display:none!important'])
+  })
+
   it('hides the Host access selector only in a tool row holding this plugin\'s own', () => {
     // The Host element is found by the PermissionSelect module's own local
     // name, and only inside a row where the plugin's selector has mounted:

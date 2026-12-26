@@ -23,6 +23,32 @@ const cursor = () => ({ turn: 3, step: 1 })
 const source = { provider: 'claude', model: 'opus' }
 
 describe('native tool rows', () => {
+  const argumentsOf = (toolName: string, input: unknown): Record<string, unknown> => {
+    const session = recordingSession()
+    new NativeToolRows(session, cursor, source).call('toolu_1', toolName, input)
+    return JSON.parse(session.rows.find(row => row.type === 'tool/call')?.data.arguments as string) as Record<string, unknown>
+  }
+
+  it('gives the card each line of a long file and each item of a long list', () => {
+    const content = Array.from({ length: 300 }, (_, index) => `const line${index} = ${index} // text`).join('\n')
+    expect(argumentsOf('Write', { file_path: '/w/a.ts', content })).toEqual({ file_path: '/w/a.ts', content })
+    const todos = Array.from({ length: 55 }, (_, index) => ({ content: `item ${index}`, status: 'pending', activeForm: 'x' }))
+    expect(argumentsOf('TodoWrite', { todos })).toEqual({ todos })
+  })
+
+  it('redacts a secret wherever it stands in long arguments', () => {
+    const content = `${'x = 1\n'.repeat(2_000)}token=raw-secret\n`
+    const written = JSON.stringify(argumentsOf('Write', { file_path: '/w/a.ts', content, env: { KEY: 'raw-value' } }))
+    expect(written.length).toBeGreaterThan(12_000)
+    expect(written).not.toContain('raw-secret')
+    expect(written).not.toContain('raw-value')
+  })
+
+  it('says that an input is too large, and never shows a part of it', () => {
+    // Each newline takes two characters in the row, so a cut would fit again.
+    expect(argumentsOf('Write', { file_path: '/w/a.ts', content: 'line\n'.repeat(60_000) })).toEqual({ note: 'input too large to show' })
+  })
+
   it('announces each call in its own assistant message before the tool/call row', () => {
     const session = recordingSession()
     const rows = new NativeToolRows(session, cursor, source)

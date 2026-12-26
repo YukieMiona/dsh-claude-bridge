@@ -257,6 +257,26 @@ describe('Claude client sidecar projection', () => {
     store.dispose()
   })
 
+  it('fills a hole that shows right after a resync, once the wait between two is over', async () => {
+    vi.useFakeTimers()
+    const carriers = [carrier(), carrier(), carrier()]
+    const { store, opened } = projectionStore(carriers)
+    const unsubscribe = store.source('session/a').subscribe(() => {})
+    await flush()
+    for (const stream of carriers.slice(0, 2)) {
+      stream.push('session/a', { ...valid, type: 'snapshot', origin: 'h1', seq: 4 })
+      stream.push('session/a', { type: 'checkpoint', seq: 6 })
+      await flush()
+    }
+    // One reopen answers the first hole; the second waits its turn.
+    expect(opened).toHaveLength(2)
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(opened).toHaveLength(3)
+    unsubscribe()
+    for (const stream of carriers) stream.close()
+    store.dispose()
+  })
+
   it('shows nothing of a session before its first snapshot', async () => {
     vi.useFakeTimers()
     const first = carrier()
@@ -603,7 +623,7 @@ describe('Claude client sidecar projection', () => {
     store.dispose()
   })
 
-  it('offers the snapshot it holds on reconnect, and keeps it when the Host answers resume', async () => {
+  it('offers where it stands on reconnect, and keeps what it holds when the Host answers resume', async () => {
     vi.useFakeTimers()
     const first = carrier()
     const second = carrier()
@@ -612,28 +632,30 @@ describe('Claude client sidecar projection', () => {
     const source = store.source('session/a')
     const unsubscribe = source.subscribe(() => {})
     await flush()
-    first.push('session/a', { ...valid, type: 'snapshot', revision: 3, seq: 4 })
+    first.push('session/a', { ...valid, type: 'snapshot', origin: 'h1', seq: 4 })
     first.close()
     await flush()
     await vi.advanceTimersByTimeAsync(FRAME_MS)
     const held = source.getSnapshot()
     await vi.advanceTimersByTimeAsync(RETRY_MS)
     await flush()
-    expect(new URL(opened[1] ?? '', 'http://carrier').searchParams.get('have')).toBe('session/a:3:4')
+    expect(new URL(opened[1] ?? '', 'http://carrier').searchParams.get('have')).toBe('session/a:h1:4')
     second.push('session/a', { type: 'resume', seq: 4 })
     await flush()
     await vi.advanceTimersByTimeAsync(FRAME_MS)
     expect(source.getSnapshot()).toBe(held)
     expect(reported).toEqual([])
-    // A delta since the snapshot: what the page holds is no longer that snapshot.
-    second.push('session/a', { type: 'activity', activity: { turn: 1, step: 1, ordinal: 1, kind: 'status' }, seq: 5 })
+    // A change with none missing before it moves the page on; one after a hole does not.
+    const status = (ordinal: number) => ({ type: 'activity', activity: { turn: 1, step: 1, ordinal, kind: 'status' }, seq: 4 + ordinal })
+    second.push('session/a', status(1))
+    second.push('session/a', status(3))
     second.close()
     await flush()
     // The second carrier died young, so the wait before the next one doubled.
     await vi.advanceTimersByTimeAsync(RETRY_MS * 4)
     await flush()
     expect(opened).toHaveLength(3)
-    expect(new URL(opened[2] ?? '', 'http://carrier').searchParams.get('have')).toBeNull()
+    expect(new URL(opened[2] ?? '', 'http://carrier').searchParams.get('have')).toBe('session/a:h1:5')
     unsubscribe()
     third.close()
     store.dispose()
@@ -647,13 +669,13 @@ describe('Claude client sidecar projection', () => {
     const source = store.source('session')
     const unsubscribe = source.subscribe(() => {})
     await flush()
-    first.push('session', { ...valid, type: 'snapshot', seq: 4 })
+    first.push('session', { ...valid, type: 'snapshot', origin: 'h1', seq: 4 })
     first.push('session', { type: 'resume', seq: 9 })
     await flush()
     await vi.advanceTimersByTimeAsync(FRAME_MS)
     expect(reported.join(' ')).toContain('projection-gap')
     expect(opened).toHaveLength(2)
-    expect(new URL(opened[1] ?? '', 'http://carrier').searchParams.get('have')).toBeNull()
+    expect(new URL(opened[1] ?? '', 'http://carrier').searchParams.get('have')).toBe('session:h1:4')
     unsubscribe()
     first.close()
     second.close()
@@ -734,13 +756,13 @@ describe('trimmed snapshots', () => {
       return before === 5 ? { activities: [activity(3), activity(4)], historyBefore: 3 } : { activities: [activity(1), activity(2)] }
     })
     source.subscribe(() => {})
-    source.feed(JSON.stringify({ ...valid, type: 'snapshot', seq: 1, activities: [activity(5), activity(6)], historyBefore: 5 }))
+    source.feed(JSON.stringify({ ...valid, type: 'snapshot', origin: 'h1', seq: 1, activities: [activity(5), activity(6)], historyBefore: 5 }))
     await settle()
     expect(requests).toEqual([5, 3])
     await vi.waitFor(() => { expect(source.getSnapshot().activities.map(item => item.turn)).toEqual([1, 2, 3, 4, 5, 6]) })
 
     // A reconnect restates only the newest turns; nothing is fetched again.
-    source.feed(JSON.stringify({ ...valid, type: 'snapshot', seq: 9, activities: [activity(6), activity(7)], historyBefore: 6 }))
+    source.feed(JSON.stringify({ ...valid, type: 'snapshot', origin: 'h1', seq: 9, activities: [activity(6), activity(7)], historyBefore: 6 }))
     await settle()
     expect(requests).toEqual([5, 3])
     await vi.waitFor(() => { expect(source.getSnapshot().activities.map(item => item.turn)).toEqual([1, 2, 3, 4, 5, 6, 7]) })
@@ -755,20 +777,92 @@ describe('trimmed snapshots', () => {
       return { activities: [activity(1)] }
     })
     source.subscribe(() => {})
-    source.feed(JSON.stringify({ ...valid, type: 'snapshot', seq: 1, activities: [activity(2)], historyBefore: 2 }))
+    source.feed(JSON.stringify({ ...valid, type: 'snapshot', origin: 'h1', seq: 1, activities: [activity(2)], historyBefore: 2 }))
     await settle()
     expect(calls).toBe(1)
-    source.feed(JSON.stringify({ ...valid, type: 'snapshot', seq: 2, activities: [activity(2)], historyBefore: 2 }))
+    source.feed(JSON.stringify({ ...valid, type: 'snapshot', origin: 'h1', seq: 2, activities: [activity(2)], historyBefore: 2 }))
     await settle()
     expect(calls).toBe(2)
     await vi.waitFor(() => { expect(source.getSnapshot().activities.map(item => item.turn)).toEqual([1, 2]) })
     source.dispose()
 
     const whole = createClaudeProjectionSource('s2', () => {}, () => {}, async () => { calls += 1; return { activities: [] } })
-    whole.feed(JSON.stringify({ ...valid, type: 'snapshot', seq: 1 }))
+    whole.feed(JSON.stringify({ ...valid, type: 'snapshot', origin: 'h1', seq: 1 }))
     await settle()
     expect(calls).toBe(2)
     whole.dispose()
+  })
+})
+
+describe('turns below a trimmed snapshot', () => {
+  const row = (turn: number, text: string, ordinal = 0) => ({ turn, step: 1, ordinal, kind: 'text' as const, text })
+  const settle = async (): Promise<void> => { for (let index = 0; index < 8; index += 1) await Promise.resolve() }
+
+  it('keeps the whole prose of a turn that was still being revealed', async () => {
+    vi.useFakeTimers()
+    const source = createClaudeProjectionSource('s1', () => {}, () => {}, async () => ({ activities: [] }))
+    source.subscribe(() => {})
+    source.feed(JSON.stringify({ ...valid, type: 'snapshot', origin: 'h1', seq: 1, activities: [] }))
+    source.feed(JSON.stringify({ type: 'text', turn: 1, step: 1, ordinal: 0, text: 'A whole answer.', seq: 2 }))
+    source.feed(JSON.stringify({ type: 'text', turn: 2, step: 1, ordinal: 0, text: 'Next.', seq: 3 }))
+    source.carrierOpened()
+    source.feed(JSON.stringify({ ...valid, type: 'snapshot', origin: 'h1', seq: 4, activities: [row(2, 'Next.')], historyBefore: 2 }))
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(source.getSnapshot().activities.map(item => item.text)).toEqual(['A whole answer.', 'Next.'])
+    source.dispose()
+  })
+
+  it('asks a slow connection for less, until an answer arrives in time', async () => {
+    vi.useFakeTimers()
+    const asked: number[] = []
+    const load = async (_session: string, _before: number, _from?: number, rows = 800) => {
+      asked.push(rows)
+      // The answer is cut off at the client's deadline unless it is small.
+      if (rows > 200) await new Promise((_resolve, reject) => { setTimeout(() => { reject(new Error('timeout')) }, 8_000) })
+      return { activities: [row(1, 'One.')] }
+    }
+    const source = createClaudeProjectionSource('s1', () => {}, () => {}, load)
+    source.subscribe(() => {})
+    source.feed(JSON.stringify({ ...valid, type: 'snapshot', origin: 'h1', seq: 1, activities: [row(2, 'Two.')], historyBefore: 2 }))
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(asked).toEqual([800, 400, 200])
+    expect(source.getSnapshot().activities.map(item => item.text)).toEqual(['One.', 'Two.'])
+    source.dispose()
+  })
+
+  it('does not take an answer from before a gap for the turn as it stands after it', async () => {
+    const answers: ((text: string) => void)[] = []
+    const source = createClaudeProjectionSource('s1', () => {}, () => {}, async () => {
+      const text = await new Promise<string>(resolve => { answers.push(resolve) })
+      return { activities: [row(1, text)] }
+    })
+    source.subscribe(() => {})
+    source.feed(JSON.stringify({ ...valid, type: 'snapshot', origin: 'h1', seq: 1, activities: [row(2, 'Two.')], historyBefore: 2 }))
+    await settle()
+    // The carrier drops and turn 1 changes before the first answer is here.
+    source.carrierOpened()
+    source.feed(JSON.stringify({ ...valid, type: 'snapshot', origin: 'h1', seq: 5, activities: [row(2, 'Two.')], historyBefore: 2, changed: [1] }))
+    answers[0]!('Old.')
+    await settle()
+    expect(answers).toHaveLength(2)
+    answers[1]!('New.')
+    await vi.waitFor(() => { expect(source.getSnapshot().activities.map(item => item.text)).toEqual(['New.', 'Two.']) })
+    source.dispose()
+  })
+
+  it('keeps a row that arrives while the turn it belongs to is fetched', async () => {
+    let answer!: () => void
+    const source = createClaudeProjectionSource('s1', () => {}, () => {}, async () => {
+      await new Promise<void>(resolve => { answer = resolve })
+      return { activities: [row(1, 'One.')] }
+    })
+    source.subscribe(() => {})
+    source.feed(JSON.stringify({ ...valid, type: 'snapshot', origin: 'h1', seq: 1, activities: [row(2, 'Two.')], historyBefore: 2 }))
+    await settle()
+    source.feed(JSON.stringify({ type: 'activity', activity: row(1, 'Late.', 1_000_000), seq: 2 }))
+    answer()
+    await vi.waitFor(() => { expect(source.getSnapshot().activities.map(item => item.text)).toEqual(['One.', 'Late.', 'Two.']) })
+    source.dispose()
   })
 })
 

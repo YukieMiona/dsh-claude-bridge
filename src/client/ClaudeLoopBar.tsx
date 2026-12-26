@@ -100,7 +100,7 @@ function GoalIcon() {
   )
 }
 
-/** Typed for the user when they clear the goal; Claude Code handles it at once, mid-turn too. */
+/** Sent for the user when they clear the goal; Claude Code handles it at once, mid-turn too. */
 export const CLEAR_GOAL_PROMPT = '/goal clear'
 
 export function goalTiming(goal: ClaudeGoalView, now: number, t: Translate): string {
@@ -124,7 +124,7 @@ export function GoalChip({ loop, t }: { loop: ClaudeLoopView | undefined; t: Tra
 export function ClaudeGoalBar({ goal, t, submitPrompt }: {
   goal: ClaudeGoalView
   t: Translate
-  submitPrompt?: (draft: string, mode?: 'append' | 'idle') => boolean
+  submitPrompt?: (text: string) => Promise<boolean>
 }) {
   const now = useNow(true)
   const narrow = useIsMobile()
@@ -138,7 +138,7 @@ export function ClaudeGoalBar({ goal, t, submitPrompt }: {
       <span style={styles.loopBarTiming} aria-live="off">{goalTiming(goal, now, t)}</span>
       {submitPrompt === undefined ? null : (
         <span style={styles.loopBarActions}>
-          <button type="button" style={styles.loopBarButton} onClick={() => { submitPrompt(CLEAR_GOAL_PROMPT) }}>{t('goalClear')}</button>
+          <button type="button" style={styles.loopBarButton} onClick={() => { void submitPrompt(CLEAR_GOAL_PROMPT) }}>{t('goalClear')}</button>
         </span>
       )}
     </div>
@@ -165,7 +165,7 @@ export function ClaudeLoopBar({ loop, running, t, submitPrompt }: {
   loop: ClaudeLoopView | undefined
   running: boolean
   t: Translate
-  submitPrompt?: (draft: string, mode?: 'append' | 'idle') => boolean
+  submitPrompt?: (text: string) => Promise<boolean>
 }) {
   const items = loop === undefined ? [] : loopItems(loop, t)
   const now = useNow(items.some(item => item.at !== undefined))
@@ -187,9 +187,9 @@ export function ClaudeLoopBar({ loop, running, t, submitPrompt }: {
       {submitPrompt === undefined ? null : (
         <span style={styles.loopBarActions}>
           {first.prompt === undefined || narrow ? null : (
-            <button type="button" style={styles.loopBarButton} disabled={running} onClick={() => { submitPrompt(first.prompt as string, 'idle') }}>{t('loopRunNow')}</button>
+            <button type="button" style={styles.loopBarButton} disabled={running} onClick={() => { void submitPrompt(first.prompt as string) }}>{t('loopRunNow')}</button>
           )}
-          <button type="button" style={styles.loopBarButton} onClick={() => { submitPrompt(STOP_LOOP_PROMPT) }}>{t('loopStop')}</button>
+          <button type="button" style={styles.loopBarButton} onClick={() => { void submitPrompt(STOP_LOOP_PROMPT) }}>{t('loopStop')}</button>
         </span>
       )}
     </div>

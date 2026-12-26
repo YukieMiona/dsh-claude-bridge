@@ -239,22 +239,35 @@ export function apply(ctx: Context): void {
   const conversation = ctx.get('conversation') as IConversation | undefined
   const connection = ctx.get('connection') as ConnectionHandle | undefined
   const remote = ctx.get('remote') as RemoteFace | undefined
-  /** Composer submit hook shared by the repository feedback affordances.
-   *  'append' keeps any user draft and adds the prompt below it; 'idle'
-   *  submits only when the composer is empty and reports false otherwise. */
-  const submitPromptFor = (sessionId: string): ((draft: string, mode?: 'append' | 'idle') => boolean) | undefined => {
+  /** Send a message that the person did not type. It goes past the composer:
+   *  the draft and its attachments leave only when the person sends them. */
+  const sendMessage = async (sessionId: string, text: string): Promise<void> => {
+    const scope = sessions?.scope(sessionId as SessionId)
+    if (scope === undefined) throw new Error('Claude session is unavailable')
+    await (ctx.extend(scope) as unknown as { conversation: { send(line: string): Promise<unknown> } }).conversation.send(text)
+  }
+  const sending = new Map<string, Promise<boolean>>()
+  /** `sendMessage` for a button. A second click while the same text is on its
+   *  way joins the first. Answers whether the Host took the message; the Host
+   *  shows a refusal itself. */
+  const submitPromptFor = (sessionId: string): ((text: string) => Promise<boolean>) | undefined => {
     if (sessions === undefined || conversation === undefined) return undefined
-    return (draft, mode = 'append') => {
-      const scope = sessions.scope(sessionId as SessionId)
-      if (scope === undefined) return false
-      const input = sessionInput(conversation, scope)
-      const current = input.state.getSnapshot().draft
-      if (current.trim() === '') input.setDraft(draft)
-      else if (mode === 'append') input.setDraft(`${current}\n\n${draft}`)
-      else return false
-      input.submit()
-      return true
+    return (text) => {
+      const key = `${sessionId}\n${text}`
+      const started = sending.get(key)
+      if (started !== undefined) return started
+      const sent = sendMessage(sessionId, text).then(() => true, () => false).finally(() => { sending.delete(key) })
+      sending.set(key, sent)
+      return sent
     }
+  }
+  /** Put text in the composer without sending it, below what is typed there. */
+  const addToDraft = conversation === undefined ? undefined : (sessionId: string, text: string): void => {
+    const scope = sessions?.scope(sessionId as SessionId)
+    if (scope === undefined) return
+    const input = sessionInput(conversation, scope)
+    const current = input.state.getSnapshot().draft
+    input.setDraft(current.trim() === '' ? text : `${current}\n\n${text}`)
   }
   const uiSession = ctx.get('uiSession') as UiSessionFace | undefined
   if (uiSession !== undefined) {
@@ -552,19 +565,10 @@ ${error.stack ?? ''}`
     // and the repository status readout (20.5).
     order: 18,
     locale: namespace,
-    inject: (sessionId: string): ClaudeReviewCommentsInjected => ({
-      t,
-      sessionId,
-      ...(sessions === undefined || conversation === undefined ? {} : {
-        submitWith: (fallbackDraft: string) => {
-          const scope = sessions.scope(sessionId as SessionId)
-          if (scope === undefined) return
-          const input = sessionInput(conversation, scope)
-          if (input.state.getSnapshot().draft.trim() === '') input.setDraft(fallbackDraft)
-          input.submit()
-        },
-      }),
-    }),
+    inject: (sessionId: string): ClaudeReviewCommentsInjected => {
+      const submitPrompt = submitPromptFor(sessionId)
+      return { t, sessionId, ...(submitPrompt === undefined ? {} : { submitPrompt }) }
+    },
   }, ClaudeReviewComments))
   // The repository as one line of dim text in the statistics row under the
   // composer (the Host's usage pills sit at 0 and 1, its context meter after
@@ -635,11 +639,7 @@ ${error.stack ?? ''}`
       ...(sessions === undefined ? {} : {
         // Claude's own /compact, sent like any Claude slash command: the
         // composer path would hand the draft to DSH's /compact instead.
-        compact: async () => {
-          const scope = sessions.scope(sessionId as SessionId)
-          if (scope === undefined) throw new Error('Claude session is unavailable')
-          await (ctx.extend(scope) as unknown as { conversation: { send(line: string): Promise<unknown> } }).conversation.send('/compact')
-        },
+        compact: () => sendMessage(sessionId, '/compact'),
       }),
     }),
   }, ClaudeCompactCard))
@@ -661,15 +661,7 @@ ${error.stack ?? ''}`
     t={t}
     currentSessionId={() => sessions === undefined ? undefined : mainSessionId(sessions.list.getSnapshot())}
     ownsSession={sessionId => projections.source(sessionId).getSnapshot().owned}
-    {...(sessions === undefined || conversation === undefined ? {} : {
-      insertIntoChat: (sessionId: string, text: string) => {
-        const scope = sessions.scope(sessionId as SessionId)
-        if (scope === undefined) return
-        const input = sessionInput(conversation, scope)
-        const current = input.state.getSnapshot().draft
-        input.setDraft(current.trim() === '' ? text : `${current}\n\n${text}`)
-      },
-    })}
+    {...(sessions === undefined || addToDraft === undefined ? {} : { insertIntoChat: addToDraft })}
   />))
   /** Compose the chat view the rewind control reads.
    *
@@ -733,13 +725,7 @@ ${error.stack ?? ''}`
       chatOf: sessionId => claudeChatSource(sessionId),
       projectionOf: sessionId => projections.source(sessionId),
       menu: rewindMenu,
-      ...(conversation === undefined ? {} : {
-        setDraft: (sessionId: string, text: string) => {
-          const scope = sessions.scope(sessionId as SessionId)
-          if (scope === undefined) return
-          sessionInput(conversation, scope).setDraft(text)
-        },
-      }),
+      ...(addToDraft === undefined ? {} : { addToDraft }),
     }
     ctx.slots.inject('shell.overlay', () => ctx.slots.register({
       name: 'shell.overlay',
@@ -857,6 +843,7 @@ ${error.stack ?? ''}`
       locale: namespace,
       inject: (sourceSessionId: SessionId): ClaudeHeroRepositoryControlsInjected => ({
         t,
+        lockComposer: reason => { conversation.blocks.set(sourceSessionId, reason === undefined ? undefined : { reason }) },
         prepare: async (cwd, branch, useWorktree, onProgress, ticket) => {
           const sourceScope = sessions.scope(sourceSessionId)
           if (sourceScope === undefined) throw new Error(t('repositorySessionUnavailable'))
@@ -879,7 +866,9 @@ ${error.stack ?? ''}`
             })
           }
           if (prepared.mode === 'checkout') {
-            if (draft !== rawDraft) sourceInput.setDraft(draft)
+            // A rewrite of the draft can land while the checkout is prepared:
+            // what goes out is what the box held at Enter.
+            if (sourceInput.state.getSnapshot().draft !== draft) sourceInput.setDraft(draft)
             sourceInput.submit()
             return
           }

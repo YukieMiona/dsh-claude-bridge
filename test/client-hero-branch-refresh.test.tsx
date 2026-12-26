@@ -63,6 +63,8 @@ function refreshControl(container: HTMLElement): HTMLButtonElement {
 }
 
 afterEach(() => {
+  vi.restoreAllMocks()
+  vi.unstubAllGlobals()
   if (mounted === undefined) return
   const { root, container } = mounted
   act(() => { root.unmount() })
@@ -88,6 +90,74 @@ describe('branch menu refresh control', () => {
     act(() => { button.dispatchEvent(new MouseEvent('mouseover', { bubbles: true })) })
 
     expect(button.getAttribute('style')).not.toBe(resting)
+  })
+})
+
+describe('branch list', () => {
+  /** A theme can open each `menu` popup of the hero row on hover and close it
+   *  when the pointer leaves the button, on its way to the rows. */
+  it('is not a menu popup, so a hover rule for menus leaves it to the click', () => {
+    const container = mount()
+
+    const trigger = container.querySelector('button[aria-expanded]')
+    expect(trigger?.getAttribute('aria-haspopup')).toBe('listbox')
+    expect(container.querySelector('[aria-haspopup="menu"]')).toBeNull()
+    const list = document.getElementById(trigger?.getAttribute('aria-controls') ?? '')
+    expect(list?.getAttribute('role')).toBe('listbox')
+    expect([...list?.querySelectorAll('[role="option"]') ?? []].map(row => [row.textContent, row.getAttribute('aria-selected')])).toEqual([['main', 'true']])
+  })
+
+  it('names the highlighted row on the search field, which keeps the focus', () => {
+    const container = mount({ branches: ['main', 'next'] })
+    const search = container.querySelector<HTMLInputElement>('input')!
+
+    act(() => { search.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true })) })
+
+    expect(document.activeElement).toBe(search)
+    expect(document.getElementById(search.getAttribute('aria-activedescendant') ?? '')?.textContent).toBe('next')
+  })
+
+  const press = (target: Element, init: KeyboardEventInit): KeyboardEvent => {
+    const event = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...init })
+    act(() => { target.dispatchEvent(event) })
+    return event
+  }
+
+  it('takes Enter in the search field as the choice, but not the Enter that ends an IME composition', () => {
+    const onSelect = vi.fn()
+    const search = mount({ onSelect }).querySelector('input')!
+
+    press(search, { key: 'Enter', isComposing: true })
+    expect(onSelect).not.toHaveBeenCalled()
+    press(search, { key: 'Enter' })
+    expect(onSelect).toHaveBeenCalledExactlyOnceWith('main')
+  })
+
+  it('leaves Enter on the refresh button to that button', () => {
+    const onSelect = vi.fn()
+    const event = press(refreshControl(mount({ onSelect })), { key: 'Enter' })
+
+    expect(event.defaultPrevented).toBe(false)
+    expect(onSelect).not.toHaveBeenCalled()
+  })
+
+  const placed = (top: number, height = 1000): CSSStyleDeclaration => {
+    vi.stubGlobal('innerHeight', height)
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({ top, bottom: top + 26 } as DOMRect)
+    return (mount().querySelector('[role="listbox"]')!.parentElement as HTMLElement).style
+  }
+
+  it('opens above a trigger at the bottom of the window', () => {
+    const style = placed(853)
+    expect(style.bottom).toBe('calc(100% + 6px)')
+    expect(style.top).toBe('auto')
+  })
+
+  it('opens below where the list fits, or where there is no more room above', () => {
+    expect(placed(400).top).toBe('calc(100% + 6px)')
+    act(() => { mounted?.root.unmount() })
+    mounted?.container.remove()
+    expect(placed(100, 300).top).toBe('calc(100% + 6px)')
   })
 })
 

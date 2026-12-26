@@ -1,7 +1,8 @@
 import type { ChatConversationViewNode } from '@deepseek-ai/dsh-client-ui-chat/client'
 import type { ConversationMatch, ConversationNodeDefinition } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type { TurnTailOwnerProps } from '@deepseek-ai/dsh-client-ui-chat/client'
-import { isWorkflowAgentParent, type ClaudeActivityEvent, type ClaudeActivityPhase, type ClaudeTaskInfo, type ClaudeTaskStatus, type ClaudeUsage, type ClaudeWorkflowProgress } from '../events.ts'
+import { editDiffs, fileEdit, inputString, type EditDiff, type FileEdit } from '../file-edit.ts'
+import { TRUNCATED, isWorkflowAgentParent, type ClaudeActivityEvent, type ClaudeActivityPhase, type ClaudeTaskInfo, type ClaudeTaskStatus, type ClaudeUsage, type ClaudeWorkflowProgress } from '../events.ts'
 import { API_RETRY_TITLE, CALL_RECORD_TYPE, PROSE_MARK, PROSE_RECORD_TYPE, RECAP_RECORD_TYPE, TASK_TOOL_NAMES, isClaudeProvider } from '../constants.ts'
 import { isProjectedTaskActivity } from './task-projection.ts'
 import { turnCutShort, turnEndedEarly, type ClaudeEarlyEnd } from './undrawn-prose.ts'
@@ -23,12 +24,6 @@ export interface ClaudeActivityChatData {
   subcalls: readonly ClaudeSubcall[]
 }
 
-export interface ClaudeTranscriptDiff {
-  path: string
-  oldText: string | null
-  newText: string
-}
-
 /** One question Claude asked through AskUserQuestion, with what was chosen. */
 export interface ClaudeQuestionAnswer {
   readonly question: string
@@ -46,9 +41,11 @@ export interface ClaudeTranscriptTool {
   output?: string
   phase?: ClaudeActivityPhase
   isError?: boolean
+  /** Set once an edit of a file succeeded. */
+  edit?: Partial<FileEdit>
   additions?: number
   deletions?: number
-  diffs?: readonly ClaudeTranscriptDiff[]
+  diffs?: readonly EditDiff[]
   subcalls: readonly ClaudeSubcall[]
   /** A Workflow call's run, from the task board: its tool result only says
    *  that the run started, so the board is what shows it working. */
@@ -330,11 +327,6 @@ function cardAnswers(
   return previous.answers ?? questionAnswers(resultDetail)
 }
 
-function inputString(input: Record<string, unknown> | undefined, key: string): string | undefined {
-  const value = input?.[key]
-  return typeof value === 'string' && value.length > 0 ? value : undefined
-}
-
 /** Read the compaction figures the supervisor stored as redacted JSON detail.
  *  Every field is optional: an older CLI reports the boundary without metadata,
  *  and the divider still renders — just without the token counts. */
@@ -350,32 +342,30 @@ function compactionOf(activity: ClaudeActivityEvent): ClaudeCompaction {
   }
 }
 
-function lineCount(text: string): number {
-  return text.length === 0 ? 0 : text.split(/\r?\n/u).length
+const EDIT_TOOLS: ReadonlySet<string> = new Set(['Edit', 'MultiEdit', 'Write', 'NotebookEdit'])
+
+/** What an edit call changed; undefined for any other call. A call stored
+ *  before `edit` was has only its input. When that was cut, its lines are not
+ *  known, and its path only while the input still parses. */
+function callEdit(call: ClaudeActivityEvent): Partial<FileEdit> | undefined {
+  if (call.edit !== undefined) return call.edit
+  if (call.toolName === undefined || !EDIT_TOOLS.has(call.toolName)) return undefined
+  const input = inputRecord(call.detail)
+  if (input !== undefined && call.detail?.includes(TRUNCATED) !== true && !/\[\d+ more items\]/u.test(call.detail ?? '')) return fileEdit(call.toolName, input)
+  const path = inputString(input, 'file_path') ?? inputString(input, 'notebook_path')
+  return path === undefined ? {} : { path }
 }
 
-function editDiffs(toolName: string, input: Record<string, unknown> | undefined): readonly ClaudeTranscriptDiff[] | undefined {
-  const path = inputString(input, 'file_path')
-  if (path === undefined) return undefined
-  if (toolName === 'MultiEdit' && Array.isArray(input?.edits)) {
-    const diffs = input.edits.flatMap(edit => {
-      if (edit === null || typeof edit !== 'object' || Array.isArray(edit)) return []
-      const item = edit as Record<string, unknown>
-      const newText = inputString(item, 'new_string')
-      if (newText === undefined) return []
-      return [{ path, oldText: inputString(item, 'old_string') ?? null, newText }]
-    })
-    return diffs.length === 0 ? undefined : diffs
+/** Sum the lines of several edits; undefined when those of one are not known. */
+function sumLines(edits: readonly Partial<FileEdit>[]): { additions: number; deletions: number } | undefined {
+  let additions = 0
+  let deletions = 0
+  for (const { added, removed } of edits) {
+    if (added === undefined || removed === undefined) return undefined
+    additions += added
+    deletions += removed
   }
-  if (toolName === 'Edit') {
-    const newText = inputString(input, 'new_string')
-    return newText === undefined ? undefined : [{ path, oldText: inputString(input, 'old_string') ?? null, newText }]
-  }
-  if (toolName === 'Write') {
-    const content = inputString(input, 'content')
-    return content === undefined ? undefined : [{ path, oldText: null, newText: content }]
-  }
-  return undefined
+  return { additions, deletions }
 }
 
 function askedQuestions(input: Record<string, unknown> | undefined): readonly string[] {
@@ -620,13 +610,13 @@ export function latestTurnUsage(
 export interface ClaudeTurnChanges {
   /** Changed paths, each once, in the order the turn first touched them. */
   readonly paths: readonly string[]
-  readonly additions: number
-  readonly deletions: number
+  /** Both absent when the lines of one call are not known. */
+  readonly additions?: number
+  readonly deletions?: number
 }
 
-/** Sum the turn's successful root file edits: Edit, MultiEdit and Write
- *  through editDiffs, and NotebookEdit, whose input carries the new cell
- *  source only, so it adds lines and removes none. A call counts once a
+/** Sum the turn's successful root file edits: Edit, MultiEdit, Write and
+ *  NotebookEdit. A call counts once a
  *  result without an error settled it; a denied, failed or unsettled call
  *  changed nothing. Host-drawn calls are stamped 'native' but keep their
  *  input, so the renderer does not matter here. A subagent's own calls are
@@ -649,26 +639,16 @@ export function turnChanges(activities: readonly ClaudeActivityEvent[], turn: nu
       failed.add(activity.toolUseId)
     }
   }
-  const paths: string[] = []
-  let additions = 0
-  let deletions = 0
+  const paths = new Set<string>()
+  const edits: Partial<FileEdit>[] = []
   for (const [id, call] of calls) {
     if (!settled.has(id) || failed.has(id)) continue
-    const input = inputRecord(call.detail)
-    if (call.toolName === 'NotebookEdit') {
-      const path = inputString(input, 'notebook_path')
-      if (path === undefined) continue
-      if (!paths.includes(path)) paths.push(path)
-      if (input?.edit_mode !== 'delete') additions += lineCount(inputString(input, 'new_source') ?? '')
-      continue
-    }
-    for (const diff of editDiffs(call.toolName!, input) ?? []) {
-      if (!paths.includes(diff.path)) paths.push(diff.path)
-      additions += lineCount(diff.newText)
-      deletions += diff.oldText === null ? 0 : lineCount(diff.oldText)
-    }
+    const edit = callEdit(call)
+    if (edit === undefined) continue
+    if (edit.path !== undefined) paths.add(edit.path)
+    edits.push(edit)
   }
-  return paths.length === 0 ? undefined : { paths, additions, deletions }
+  return paths.size === 0 ? undefined : { paths: [...paths], ...sumLines(edits) }
 }
 
 const turnChangesCache = new WeakMap<readonly ClaudeActivityEvent[], Map<number, string>>()
@@ -727,7 +707,7 @@ export function transcriptItemsForStep(
    *  late result, must still reach the card they belong to. The group's tool
    *  list is the very array the transcript item holds, so updating it here
    *  updates the drawn card. */
-  const homes = new Map<string, { tools: ClaudeTranscriptTool[]; index: number }>()
+  const homes = new Map<string, { tools: ClaudeTranscriptTool[]; index: number; call: ClaudeActivityEvent }>()
   /** Emit an activity's folded row where it first appears; later pings that
    *  fold onto the same row update it in place rather than stacking up. */
   const emitRow = (activity: ClaudeActivityEvent): void => {
@@ -741,16 +721,7 @@ export function transcriptItemsForStep(
   const flushGroup = (): void => {
     if (group === undefined || group.tools.length === 0) return
     const current = group
-    const diffs = current.tools.flatMap(tool => tool.diffs ?? [])
-    const additions = diffs.reduce((total, diff) => total + lineCount(diff.newText), 0)
-    const deletions = diffs.reduce((total, diff) => total + (diff.oldText === null ? 0 : lineCount(diff.oldText)), 0)
-    const files = new Set(diffs.map(diff => diff.path)).size
-    items.push({
-      kind: 'tools',
-      ordinal: current.ordinal,
-      tools: current.tools,
-      ...(diffs.length === 0 ? {} : { additions, deletions, files }),
-    })
+    items.push(toolsItem(current.ordinal, current.tools))
     group = undefined
     for (const activity of current.trailingActivities) emitRow(activity)
   }
@@ -773,7 +744,7 @@ export function transcriptItemsForStep(
     }
     if (activity.kind === 'tool-call' && activity.toolUseId !== undefined && activity.toolName !== undefined) {
       group ??= { ordinal: activity.ordinal, tools: [], trailingActivities: [] }
-      homes.set(activity.toolUseId, { tools: group.tools, index: group.tools.length })
+      homes.set(activity.toolUseId, { tools: group.tools, index: group.tools.length, call: activity })
       const input = inputRecord(activity.detail)
       const recorded = activity.toolName === ASK_USER_QUESTION ? answered.get(activity.toolUseId) : undefined
       group.tools.push({
@@ -796,8 +767,7 @@ export function transcriptItemsForStep(
       if (previous !== undefined) {
         const failed = activity.isError === true || activity.phase === 'failed' || activity.kind === 'permission'
         const diffs = failed ? undefined : editDiffs(previous.toolName, inputRecord(previous.input))
-        const additions = diffs?.reduce((total, diff) => total + lineCount(diff.newText), 0)
-        const deletions = diffs?.reduce((total, diff) => total + (diff.oldText === null ? 0 : lineCount(diff.oldText)), 0)
+        const edit = failed ? undefined : callEdit(home.call)
         const answers = activity.kind === 'permission' ? undefined : cardAnswers(previous, activity.detail, failed)
         home.tools[index] = {
           ...previous,
@@ -806,7 +776,8 @@ export function transcriptItemsForStep(
           ...(activity.detail === undefined ? {} : { output: activity.detail }),
           ...(activity.phase === undefined ? {} : { phase: activity.phase }),
           ...(activity.isError === undefined ? {} : { isError: activity.isError }),
-          ...(diffs === undefined ? {} : { diffs, additions: additions ?? 0, deletions: deletions ?? 0 }),
+          ...(diffs === undefined ? {} : { diffs }),
+          ...(edit === undefined ? {} : { edit, ...sumLines([edit]) }),
           ...(activity.kind === 'permission' ? { output: activity.summary, isError: true } : {}),
         }
       }
@@ -891,11 +862,9 @@ export function itemsForCall(items: readonly ClaudeTranscriptItem[], toolUseId: 
 }
 
 function toolsItem(ordinal: number, tools: ClaudeTranscriptTool[]): ClaudeTranscriptItem {
-  const diffs = tools.flatMap(tool => tool.diffs ?? [])
-  if (diffs.length === 0) return { kind: 'tools', ordinal, tools }
-  const additions = diffs.reduce((total, diff) => total + lineCount(diff.newText), 0)
-  const deletions = diffs.reduce((total, diff) => total + (diff.oldText === null ? 0 : lineCount(diff.oldText)), 0)
-  return { kind: 'tools', ordinal, tools, additions, deletions, files: new Set(diffs.map(diff => diff.path)).size }
+  const edits = tools.flatMap(tool => tool.edit ?? [])
+  if (edits.length === 0) return { kind: 'tools', ordinal, tools }
+  return { kind: 'tools', ordinal, tools, ...sumLines(edits), files: new Set(edits.map(edit => edit.path)).size }
 }
 
 /** Give each Workflow card its run from the task board, joined by the call

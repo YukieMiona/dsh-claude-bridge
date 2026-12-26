@@ -1,7 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type { ServerResponse } from 'node:http'
-import { CLAUDE_HISTORY_PATH, CLAUDE_PROJECTION_PATH } from './constants.ts'
+import { CLAUDE_HISTORY_PATH, CLAUDE_PROJECTION_PATH, LATE_ORDINAL_BASE, PROJECTION_HISTORY_CHUNK } from './constants.ts'
 import { registerPluginRoute, type PluginRouteIo } from './http.ts'
 import { MAX_MULTIPLEX_SESSIONS } from './plugin-budget.ts'
 import type { ClaudeSidecarProjection, ClaudeSidecarRepository } from './sidecar.ts'
@@ -36,23 +36,24 @@ export function carrierKey(url: URL): string {
   return `${MULTI_SEGMENT}:anonymous-${anonymousCarriers}`
 }
 
-/** What a page already holds of one lane: the snapshot's revision and count. */
-export interface LaneHeld { readonly revision: number; readonly seq: number }
+/** Where a page stands on one lane: it has each change up to the count `seq`
+ *  of `origin` (ClaudeSidecarRepository.origin). */
+export interface LaneHeld { readonly origin: string; readonly seq: number }
 
 type ProjectionTarget =
   | { readonly kind: 'snapshot'; readonly sessionId: string }
   | { readonly kind: 'multi'; readonly sessionIds: readonly string[]; readonly held: ReadonlyMap<string, LaneHeld> }
 
-/** `have=<session>:<revision>:<seq>,...`; malformed or unlisted entries are dropped. */
+/** `have=<session>:<origin>:<seq>,...`; malformed or unlisted entries are dropped. */
 export function heldFromUrl(url: URL, sessionIds: readonly string[]): ReadonlyMap<string, LaneHeld> {
   const held = new Map<string, LaneHeld>()
   const raw = url.searchParams.get('have')
   if (raw === null) return held
   const listed = new Set(sessionIds)
   for (const entry of raw.split(',')) {
-    const match = /^(.+):(\d{1,15}):(\d{1,15})$/u.exec(entry)
+    const match = /^(.+):([a-z0-9]{1,15}):(\d{1,15})$/u.exec(entry)
     if (match === null || !listed.has(match[1] as string)) continue
-    held.set(match[1] as string, { revision: Number(match[2]), seq: Number(match[3]) })
+    held.set(match[1] as string, { origin: match[2] as string, seq: Number(match[3]) })
   }
   return held
 }
@@ -101,8 +102,6 @@ interface ProjectionMeta {
 export const PROJECTION_RECENT_TURNS = 4
 /** A history this short is sent whole: trimming it would save nothing worth a second request. */
 export const PROJECTION_WHOLE_BELOW = 600
-/** Roughly how many activities one history request answers with. */
-export const PROJECTION_HISTORY_CHUNK = 800
 
 type Activities = ClaudeSidecarProjection['activities']
 
@@ -157,15 +156,16 @@ export function recentActivities(activities: Activities): { activities: Activiti
   return { activities: wireActivities(activities.filter(activity => activity.turn >= cutoff)), historyBefore: cutoff }
 }
 
-/** One piece of older history: the newest whole turns before `before`. */
-export function historyChunk(activities: Activities, before: number): { activities: Activities; historyBefore?: number } {
-  const older = activities.filter(activity => activity.turn < before)
+/** One piece of older history: the newest whole turns before `before`, down to
+ *  `floor`, about `rows` rows in all. */
+export function historyChunk(activities: Activities, before: number, floor = 0, rows = PROJECTION_HISTORY_CHUNK): { activities: Activities; historyBefore?: number } {
+  const older = activities.filter(activity => activity.turn < before && activity.turn >= floor)
   const turns = [...new Set(older.map(activity => activity.turn))].sort((left, right) => right - left)
   let from = before
   let count = 0
   for (const turn of turns) {
     const size = older.reduce((total, activity) => total + (activity.turn === turn ? 1 : 0), 0)
-    if (count > 0 && count + size > PROJECTION_HISTORY_CHUNK) break
+    if (count > 0 && count + size > Math.min(rows, PROJECTION_HISTORY_CHUNK)) break
     from = turn
     count += size
   }
@@ -173,7 +173,7 @@ export function historyChunk(activities: Activities, before: number): { activiti
   return { activities: wireActivities(chunk), ...(older.length > chunk.length ? { historyBefore: from } : {}) }
 }
 
-function envelope(projection: ClaudeSidecarProjection, meta: ProjectionMeta, scope: 'whole' | 'recent' = 'whole'): Record<string, unknown> {
+function envelope(projection: ClaudeSidecarProjection, meta: ProjectionMeta, scope: 'whole' | 'recent' = 'whole'): { historyBefore?: number; [key: string]: unknown } {
   const shown = scope === 'recent' ? recentActivities(projection.activities) : { activities: projection.activities }
   return {
     schemaVersion: projection.schemaVersion,
@@ -319,6 +319,17 @@ export function registerClaudeProjectionRoute(
     return probed
   }
 
+  /** The turns whose rows can differ from those of a page that stands at `stood`.
+   *
+   *  A count of another origin says nothing about the rows written since. Such
+   *  a page asks for its newest turn and all after it on its own; here it
+   *  learns of the older turns that got rows late, and of any change since. */
+  const changedSince = (sessionId: string, activities: Activities, stood: LaneHeld): number[] => {
+    if (stood.origin === sidecar.origin(sessionId)) return sidecar.changedTurns(sessionId, stood.seq)
+    const late = activities.filter(activity => activity.ordinal >= LATE_ORDINAL_BASE).map(activity => activity.turn)
+    return [...new Set([...late, ...sidecar.changedTurns(sessionId, 0)])]
+  }
+
   const streamMulti = async (res: ServerResponse, io: PluginRouteIo, sessionIds: readonly string[], held: ReadonlyMap<string, LaneHeld> = new Map()): Promise<void> => {
     info(`dsh-claude: projection stream opened for ${sessionIds.length} session(s)`)
     let textDeltas = 0
@@ -367,40 +378,60 @@ export function registerClaudeProjectionRoute(
      *  runs. The page judges no hole in the count of a session before its
      *  snapshot, so the interval below tries again until it is out. */
     const unread = new Map<string, boolean>()
-    const writeSnapshot = async (sessionId: string, offered?: LaneHeld): Promise<void> => {
-      let projection: ClaudeSidecarProjection
+    /** Where the page stands on each lane, as it said or as this carrier told it since. */
+    const stands = new Map(held)
+    /** State one lane as of the count `seq`, so the first delta after this
+     *  line has a number to be contiguous with. */
+    const writeState = (sessionId: string, projection: ClaudeSidecarProjection, seq: number): void => {
+      const stood = stands.get(sessionId)
+      const origin = sidecar.origin(sessionId)
+      stands.set(sessionId, { origin, seq })
+      // The repository probe runs a chain of git commands and a `gh pr view`
+      // over the network -- seconds, where the transcript is already in
+      // memory. It rides a later meta line so the prose paints first.
+      const meta = metas.get(sessionId) ?? firstMeta(sessionId)
+      metas.set(sessionId, meta)
+      // The page already holds exactly this state. Sending the snapshot again
+      // is what made every reopen cost every lane's transcript.
+      if (stood?.origin === origin && stood.seq === seq) {
+        writeLine({ type: 'resume', session: sessionId, seq })
+        writeMeta(sessionId, meta)
+        writeSideQuestion(sessionId)
+        return
+      }
+      const state = envelope(projection, meta, 'recent')
+      const { historyBefore } = state
+      const changed = stood === undefined || historyBefore === undefined
+        ? []
+        : changedSince(sessionId, projection.activities, stood).filter(turn => turn < historyBefore)
+      writeLine({
+        type: 'snapshot',
+        session: sessionId,
+        origin,
+        seq,
+        ...state,
+        ...(changed.length === 0 ? {} : { changed }),
+        ...sideQuestionOf(sessionId),
+      })
+    }
+    const writeSnapshot = async (sessionId: string): Promise<void> => {
+      let activities: Activities
       try {
-        projection = await sidecar.read(sessionId)
+        activities = await sidecar.readAt(sessionId, (projection, seq) => {
+          writeState(sessionId, projection, seq)
+          return projection.activities
+        })
       } catch (error) {
         if (!unread.has(sessionId)) ctx.logger?.warn?.(`dsh-claude: no snapshot of ${sessionId} for the page yet: ${error instanceof Error ? error.message : String(error)}`)
         unread.set(sessionId, false)
         throw error
       }
       unread.delete(sessionId)
-      const seq = sidecar.sequence(sessionId)
-      // The page already holds exactly this state: nothing written since its
-      // snapshot (revision), and nothing published (count). Sending the
-      // snapshot again is what made every reopen cost every lane's transcript.
-      const current = offered !== undefined && offered.revision === projection.revision && offered.seq === seq
-      // The repository probe runs a chain of git commands and a `gh pr view`
-      // over the network -- seconds, where the transcript is already in
-      // memory. It rides a later meta line so the prose paints first.
-      const meta = metas.get(sessionId) ?? firstMeta(sessionId)
-      metas.set(sessionId, meta)
-      // Where the notification stream stands as of this read, so the first
-      // delta after this line has a number to be contiguous with.
-      if (current) {
-        writeLine({ type: 'resume', session: sessionId, seq })
-        writeMeta(sessionId, meta)
-        writeSideQuestion(sessionId)
-      } else {
-        writeLine({ type: 'snapshot', session: sessionId, seq, ...envelope(projection, meta, 'recent'), ...sideQuestionOf(sessionId) })
-      }
       const writeIfNew = (next: ProjectionMeta): void => {
         if (closed || JSON.stringify(next) === JSON.stringify(metas.get(sessionId))) return
         writeMeta(sessionId, next)
       }
-      writeIfNew(await assembleMeta(sessionId, projection.activities, writeIfNew))
+      writeIfNew(await assembleMeta(sessionId, activities, writeIfNew))
     }
     // Subscribe every lane synchronously, before the first await: a delta that
     // lands while the snapshots are still assembling belongs to this carrier.
@@ -460,7 +491,7 @@ export function registerClaudeProjectionRoute(
     // Per-session, in parallel: a wedged repository probe costs its own lane
     // its first paint, not everyone else's.
     for (const sessionId of sessionIds) {
-      void writeSnapshot(sessionId, held.get(sessionId)).catch(() => undefined)
+      void writeSnapshot(sessionId).catch(() => undefined)
     }
     // One sweep at a time. Each lane's probe chains git commands and a network
     // `gh pr view`, and the interval has no idea how long the last one took --
@@ -548,7 +579,8 @@ export function registerClaudeProjectionRoute(
     },
   })
 
-  // Older turns, a piece at a time: `GET <path>?session=<id>&before=<turn>`.
+  // Older turns, a piece at a time: `GET <path>?session=<id>&before=<turn>`,
+  // with `from=<turn>` and `rows=<count>` to ask for less.
   registerPluginRoute(ctx, {
     mode: 'unary',
     kind: 'exact',
@@ -558,9 +590,11 @@ export function registerClaudeProjectionRoute(
     handler: async io => {
       const sessionId = io.url.searchParams.get('session') ?? ''
       const before = Number(io.url.searchParams.get('before'))
-      if (!validSessionId(sessionId) || !Number.isInteger(before) || before < 0) return { status: 400, value: { error: 'invalid-request' } }
+      const from = Number(io.url.searchParams.get('from') ?? 0)
+      const rows = Number(io.url.searchParams.get('rows') ?? PROJECTION_HISTORY_CHUNK)
+      if (!validSessionId(sessionId) || ![before, from, rows].every(value => Number.isInteger(value) && value >= 0)) return { status: 400, value: { error: 'invalid-request' } }
       const projection = await sidecar.read(sessionId)
-      return { status: 200, value: historyChunk(projection.activities, before) }
+      return { status: 200, value: historyChunk(projection.activities, before, from, rows) }
     },
   })
 }

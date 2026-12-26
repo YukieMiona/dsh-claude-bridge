@@ -75,7 +75,7 @@ describe('Claude review comments', () => {
       useClaudeProjection={hook(projection)}
       t={t}
       sessionId="session"
-      submitWith={vi.fn()}
+      submitPrompt={vi.fn()}
     />)
     expect(markup).toMatch(/aria-label="reviewCommentsSend"[^>]*><svg\b/u)
   })

@@ -5,8 +5,8 @@ import type { RepositoryStatus } from '../repository-status.ts'
 import type { ReviewComment } from '../review-comments.ts'
 import type { ClaudeLoopView } from '../loop-schedule.ts'
 import type { SideQuestionView } from '../side-question.ts'
-import { CLAUDE_HISTORY_PATH, CLAUDE_PROJECTION_PATH, MAX_EXTRA_REPOSITORIES, isClaudeRenderMode } from '../constants.ts'
-import { MAX_MULTIPLEX_SESSIONS } from '../plugin-budget.ts'
+import { CLAUDE_HISTORY_PATH, CLAUDE_PROJECTION_PATH, MAX_EXTRA_REPOSITORIES, PROJECTION_HISTORY_CHUNK, isClaudeRenderMode } from '../constants.ts'
+import { MAX_MULTIPLEX_SESSIONS, ROUTE_BUDGET_MS } from '../plugin-budget.ts'
 import { MAX_REWIND_RANGES, type ClaudeRewindRange } from '../rewind.ts'
 import { isClaudePermissionMode, isClaudePermissionSelector, type ClaudePermissionModeView, type ClaudePermissionSelector } from '../permission-mode.ts'
 import { pluginProjectionStream, pluginRead } from './plugin-transport.ts'
@@ -279,6 +279,13 @@ export function stepKeyOf(turn: number, step: number): string {
   return `${turn}:${step}`
 }
 
+function rowKey(row: { readonly turn: number; readonly step: number; readonly ordinal: number }): string {
+  return `${row.turn}:${row.step}:${row.ordinal}`
+}
+
+/** The turns from `from` up to, not including, `before`. */
+interface TurnRange { readonly from: number; readonly before: number }
+
 const EMPTY_ACTIVITIES: readonly ClaudeActivityEvent[] = []
 
 /** Identity-stable per-step slice; untouched steps never re-render while
@@ -298,9 +305,9 @@ export interface ClaudeProjectionSource extends HostObservable<ClaudeClientProje
   dispose(): void
   /** Apply one NDJSON line the store demultiplexed to this session. */
   feed(line: string): void
-  /** `<revision>:<seq>` of the snapshot this reducer holds, while no line has
-   *  changed it since. The carrier offers it so the Host can answer with a
-   *  `resume` line rather than the same snapshot again. */
+  /** `<origin>:<seq>`: this reducer has each change up to the count `seq` of
+   *  the Host's counts `origin`. The carrier offers it, so the Host can answer
+   *  with a `resume` line, or name the older turns that changed since. */
   resumeToken?(): string | undefined
   /** A new carrier is open. Its first lines can come before the snapshot or
    *  `resume` line that states where this session stands. */
@@ -334,13 +341,13 @@ function delay(ms: number): Promise<void> {
  *  is what the store uses to decide which sessions the carrier subscribes to. */
 export interface ClaudeHistoryChunk {
   readonly activities: readonly ClaudeActivityEvent[]
-  /** Present while still older turns remain on the Host. */
+  /** Present while still older turns of the range remain on the Host. */
   readonly historyBefore?: number
 }
 
-/** Ask the Host for the turns before `before`; the carrier's snapshot holds only the newest. */
-export async function fetchClaudeHistory(sessionId: string, before: number): Promise<ClaudeHistoryChunk> {
-  const value = await pluginRead<unknown>(CLAUDE_HISTORY_PATH, 'fast', undefined, { query: { session: sessionId, before: String(before) } })
+/** Ask the Host for the turns before `before`, down to `from`, about `rows` rows at most. */
+export async function fetchClaudeHistory(sessionId: string, before: number, from: number, rows: number): Promise<ClaudeHistoryChunk> {
+  const value = await pluginRead<unknown>(CLAUDE_HISTORY_PATH, 'fast', undefined, { query: { session: sessionId, before: String(before), from: String(from), rows: String(rows) } })
   const parsed = parseClaudeClientProjection({ schemaVersion: 1, revision: 0, owned: false, commands: [], activities: (value as { activities?: unknown } | undefined)?.activities })
   const next = (value as { historyBefore?: unknown } | undefined)?.historyBefore
   return { activities: parsed.activities, ...(nonNegativeInteger(next) ? { historyBefore: next } : {}) }
@@ -350,13 +357,23 @@ export function createClaudeProjectionSource(
   sessionId: string,
   onDemand: (active: boolean) => void = () => {},
   onDesync: (kind: string, detail: string) => void = () => {},
-  loadHistory: (sessionId: string, before: number) => Promise<ClaudeHistoryChunk> = fetchClaudeHistory,
+  loadHistory: (sessionId: string, before: number, from: number, rows: number) => Promise<ClaudeHistoryChunk> = fetchClaudeHistory,
 ): ClaudeProjectionSource {
-  /** The turn the next history request asks before; undefined when nothing older is owed. */
-  let historyBefore: number | undefined
-  /** Whether every turn older than the snapshot's is already held here. */
-  let historyHeld = false
-  let historyLoading = false
+  // The rule for older turns: this page has every row as of `position`, except
+  // in the turns of `owed`. A snapshot restates the newest turns and adds each
+  // older turn that can have changed since `position` to `owed`; an answer
+  // takes its turns out. The history is complete when `owed` is empty.
+  /** The last change this page got with none missing before it, and the newest turn it had then. */
+  let position: { readonly origin: string; readonly seq: number; readonly turn: number } | undefined
+  /** Turn ranges to ask the Host for, oldest first, apart from each other. */
+  let owed: TurnRange[] = []
+  /** The oldest turn that the last snapshot restated; nothing from here on is owed. */
+  let restatedFrom = 0
+  /** The request on its way, and the rows that lines brought since it left. */
+  let asking: (TurnRange & { readonly newer: Set<string> }) | undefined
+  let askedInVain = 0
+  let askRows = PROJECTION_HISTORY_CHUNK
+  let askAgain: ReturnType<typeof setTimeout> | undefined
   let snapshot = EMPTY_CLAUDE_PROJECTION
   let revision = 0
   /** Last carrier line this reducer applied, by the server's count. Undefined
@@ -366,9 +383,6 @@ export function createClaudeProjectionSource(
    *  snapshot or a `resume` line. The Host subscribes before it reads the
    *  snapshot, so a session that is writing sends changes first. */
   let restated = false
-  /** The Host's revision and count as of the last snapshot; see `resumeToken`. */
-  let snapshotRevision: number | undefined
-  let snapshotSeq: number | undefined
   /** Whether a snapshot ever arrived. Changes that outrun the first one are
    *  kept but not shown: without it they read as a session with no plan, no
    *  repository and no owner. */
@@ -488,27 +502,62 @@ export function createClaudeProjectionSource(
     frame = undefined
   }
 
-  /** Fetch older turns a piece at a time, newest first, until none are owed. */
+  /** Add the turns from `from` up to `before` to those the Host is asked for. */
+  const owe = (from: number, before: number): void => {
+    let range = { from, before: Math.min(before, restatedFrom) }
+    if (range.from >= range.before) return
+    const apart: TurnRange[] = []
+    for (const other of owed) {
+      if (other.before < range.from || other.from > range.before) apart.push(other)
+      else range = { from: Math.min(other.from, range.from), before: Math.max(other.before, range.before) }
+    }
+    owed = [...apart, range].sort((left, right) => left.from - right.from)
+  }
+
+  /** Put the Host's `rows` in place of the turns from `from` up to `before`,
+   *  under the rows that lines brought while the answer was on its way. */
+  const restate = (from: number, before: number, rows: readonly ClaudeActivityEvent[], newer: ReadonlySet<string>): void => {
+    const kept: ClaudeActivityEvent[] = []
+    for (let index = stepOrder.length - 1; index >= 0; index -= 1) {
+      const { turn, key } = stepOrder[index]!
+      if (turn < from || turn >= before) continue
+      kept.push(...(byStep.get(key) ?? []).filter(item => newer.has(rowKey(item))))
+      byStep.delete(key)
+      stepOrder.splice(index, 1)
+    }
+    for (const item of rows) if (item.turn >= from && item.turn < before) ensureStep(item.turn, item.step).push(item)
+    for (const item of kept) upsertActivity(item)
+  }
+
+  /** Fetch the owed turns a piece at a time, newest first, until none are left. */
   const loadOlder = (): void => {
-    if (disposed || historyLoading || historyBefore === undefined) return
-    historyLoading = true
-    const before = historyBefore
-    loadHistory(sessionId, before).then((chunk) => {
-      historyLoading = false
+    if (disposed || asking !== undefined) return
+    clearTimeout(askAgain)
+    const range = owed.pop()
+    if (range === undefined) return
+    const request = { ...range, newer: new Set<string>() }
+    asking = request
+    const askedAt = Date.now()
+    loadHistory(sessionId, range.before, range.from, askRows).then((chunk) => {
+      asking = undefined
       if (disposed) return
-      for (const activity of chunk.activities) {
-        // Never over a record the carrier has since restated or updated.
-        const held = byStep.get(stepKeyOf(activity.turn, activity.step))
-        if (held?.some(item => item.ordinal === activity.ordinal) !== true) upsertActivity(activity)
-      }
-      historyBefore = chunk.historyBefore
-      if (historyBefore === undefined) historyHeld = true
+      askedInVain = 0
+      const from = chunk.historyBefore ?? range.from
+      // A snapshot that came first has restated the turns from `restatedFrom` on.
+      restate(from, Math.min(range.before, restatedFrom), chunk.activities, request.newer)
+      owe(range.from, from)
       revision += 1
       schedulePublish()
       loadOlder()
     }, () => {
-      // Left owed: the next snapshot line asks again.
-      historyLoading = false
+      asking = undefined
+      if (disposed) return
+      owe(range.from, range.before)
+      // An answer that did not arrive in its time is too much for this connection.
+      if (Date.now() - askedAt >= ROUTE_BUDGET_MS.fast) askRows = Math.max(1, Math.floor(askRows / 2))
+      askedInVain += 1
+      askAgain = setTimeout(() => { if (listeners.size > 0) loadOlder() }, Math.min(MAX_RETRY_DELAY_MS, RETRY_DELAY_MS * 2 ** (askedInVain - 1)))
+      ;(askAgain as { unref?: () => void }).unref?.()
     })
   }
 
@@ -584,6 +633,14 @@ export function createClaudeProjectionSource(
     onDesync(kind, `${sessionId}: ${detail}`)
   }
 
+  /** A numbered line was applied. `position` follows only while no count is
+   *  missing: after a hole it stays, until a snapshot fills the hole. */
+  const advance = (count: number, turn?: unknown): void => {
+    seq = count
+    if (position === undefined || count !== position.seq + 1) return
+    position = { ...position, seq: count, turn: nonNegativeInteger(turn) ? Math.max(position.turn, turn) : position.turn }
+  }
+
   const applyLine = (line: string): void => {
     const trimmed = line.trim()
     if (trimmed.length === 0) return
@@ -598,12 +655,15 @@ export function createClaudeProjectionSource(
     if (event.type === 'resume' || event.type === 'snapshot') restated = true
     // A checkpoint carries no change: it only restates where the stream ended,
     // which is the sole way a turn's LAST lost delta ever becomes visible.
-    // The Host still stands where this reducer's snapshot left it, so the
-    // snapshot it would send is the one already held. Anything else is a hole.
+    // The Host stands where this reducer does, so the snapshot it would send is
+    // already held, but for the turns still owed. Anything else is a hole.
     if (event.type === 'resume') {
-      if (!nonNegativeInteger(event.seq) || seq === undefined || event.seq !== seq) {
-        desync('projection-gap', `resume at ${String(event.seq)}, applied ${String(seq)}`)
+      if (position === undefined || event.seq !== position.seq) {
+        desync('projection-gap', `resume at ${String(event.seq)}, applied ${String(position?.seq)}`)
+        return
       }
+      seq = position.seq
+      loadOlder()
       return
     }
     if (event.type === 'checkpoint') {
@@ -621,10 +681,9 @@ export function createClaudeProjectionSource(
       switch (event.type) {
         case 'snapshot': {
           const next = parseClaudeClientProjection(event)
+          const rewound = JSON.stringify(rewind?.ranges ?? []) !== JSON.stringify(next.rewind?.ranges ?? [])
           known = true
           seq = nonNegativeInteger(event.seq) ? event.seq : undefined
-          snapshotSeq = seq
-          snapshotRevision = nonNegativeInteger(next.revision) ? next.revision : undefined
           revision = next.revision
           owned = next.owned
           commands = next.commands
@@ -639,25 +698,27 @@ export function createClaudeProjectionSource(
           loop = next.loop
           sideQuestion = next.sideQuestion
           // A trimmed snapshot restates only the newest turns. Older turns
-          // already held stay: they are not restated, and fetching them again
-          // on every reconnect is the cost the trimming exists to avoid.
-          const trimmedBefore = nonNegativeInteger((event as { historyBefore?: unknown }).historyBefore) ? (event as { historyBefore: number }).historyBefore : undefined
+          // already held stay on the page: fetching them again on every
+          // reconnect is the cost the trimming exists to avoid.
+          restatedFrom = nonNegativeInteger(event.historyBefore) ? event.historyBefore : 0
+          for (const { full } of reveal.values()) upsertActivity(full)
           const kept: ClaudeActivityEvent[] = []
-          if (trimmedBefore !== undefined) {
-            for (const entry of stepOrder) {
-              if (entry.turn >= trimmedBefore) break
-              for (const item of byStep.get(entry.key) ?? []) kept.push(item)
-            }
+          for (const entry of stepOrder) {
+            if (entry.turn >= restatedFrom) break
+            for (const item of byStep.get(entry.key) ?? []) kept.push(item)
           }
-          reset(trimmedBefore === undefined ? next.activities : [...kept, ...next.activities])
-          if (trimmedBefore === undefined) {
-            historyBefore = undefined
-            historyHeld = true
-          } else if (!historyHeld) {
-            // Continue from as far down as an earlier load got, else start here.
-            historyBefore = historyBefore === undefined ? trimmedBefore : Math.min(historyBefore, trimmedBefore)
-            queueMicrotask(loadOlder)
-          }
+          reset([...kept, ...next.activities])
+          const stillOwed = owed
+          owed = []
+          for (const range of stillOwed) owe(range.from, range.before)
+          if (position === undefined) owe(0, restatedFrom)
+          // A count of another origin does not tell which turns changed.
+          else if (position.origin !== event.origin) owe(rewound ? 0 : position.turn, restatedFrom)
+          if (Array.isArray(event.changed)) for (const turn of event.changed) if (nonNegativeInteger(turn)) owe(turn, turn + 1)
+          position = typeof event.origin === 'string' && seq !== undefined
+            ? { origin: event.origin, seq, turn: next.activities.at(-1)?.turn ?? 0 }
+            : undefined
+          queueMicrotask(loadOlder)
           break
         }
         case 'text':
@@ -674,6 +735,7 @@ export function createClaudeProjectionSource(
         case 'activity':
           validateEnvelopeFragment({ activities: [event.activity] })
           upsertActivity(event.activity as ClaudeActivityEvent)
+          asking?.newer.add(rowKey(event.activity as ClaudeActivityEvent))
           revision += 1
           break
         case 'tasks':
@@ -719,7 +781,7 @@ export function createClaudeProjectionSource(
           // sequenced line still advances the count: leaving it where it was would
           // make the NEXT line read as a hole and drop a healthy stream into a
           // resync. Nothing visible changed, so nothing is published.
-          if (nonNegativeInteger(event.seq)) seq = event.seq
+          if (nonNegativeInteger(event.seq)) advance(event.seq)
           return
       }
     } catch {
@@ -729,7 +791,7 @@ export function createClaudeProjectionSource(
       desync('projection-delta-rejected', `rejected ${event.type}`)
       return
     }
-    if (nonNegativeInteger(event.seq)) seq = event.seq
+    if (nonNegativeInteger(event.seq)) advance(event.seq, record(event.activity)?.turn ?? event.turn)
     schedulePublish()
   }
 
@@ -737,9 +799,7 @@ export function createClaudeProjectionSource(
     getSnapshot: () => snapshot,
     feed: applyLine,
     carrierOpened: () => { restated = false },
-    resumeToken: () => seq !== undefined && seq === snapshotSeq && snapshotRevision !== undefined
-      ? `${snapshotRevision}:${seq}`
-      : undefined,
+    resumeToken: () => position === undefined ? undefined : `${position.origin}:${position.seq}`,
     subscribe(listener) {
       if (disposed) return () => {}
       listeners.add(listener)
@@ -760,6 +820,7 @@ export function createClaudeProjectionSource(
       disposed = true
       listeners.clear()
       cancelFrame()
+      clearTimeout(askAgain)
       onDemand(false)
     },
   }
@@ -769,7 +830,7 @@ export function createClaudeProjectionSource(
  *
  *  Every reopen used to restate every lane: opening one more session re-sent
  *  the snapshots of all the others, measured at about 28 MB for nine lanes in
- *  six minutes. A lane whose snapshot is still current costs a `resume` line. */
+ *  six minutes. A lane that is still current costs a `resume` line. */
 export function carrierPath(lanes: readonly string[], tokenFor: (sessionId: string) => string | undefined): string {
   const have = lanes.flatMap(sessionId => {
     const token = tokenFor(sessionId)
@@ -809,6 +870,8 @@ export class ClaudeProjectionStore {
   readonly #report: (kind: string, detail: string) => void
   readonly #resyncCooldownMs: number
   #resyncedAt = 0
+  /** Set while a hole waits for the floor between two resyncs. */
+  #resyncTimer: ReturnType<typeof setTimeout> | undefined
   /** Whether the carrier is in a run of failures. One report per outage: the
    *  retry loop runs every couple of seconds and a beacon per attempt would
    *  be the plugin reporting its own noise. */
@@ -867,10 +930,16 @@ export class ClaudeProjectionStore {
   #resync(kind: string, detail: string): void {
     if (this.#disposed) return
     this.#report(kind, detail)
-    const now = Date.now()
-    if (now - this.#resyncedAt < this.#resyncCooldownMs) return
-    this.#resyncedAt = now
-    this.#reopen()
+    if (this.#resyncTimer !== undefined) return
+    const wait = this.#resyncedAt + this.#resyncCooldownMs - Date.now()
+    const reopen = (): void => {
+      this.#resyncTimer = undefined
+      this.#resyncedAt = Date.now()
+      this.#reopen()
+    }
+    if (wait <= 0) return reopen()
+    this.#resyncTimer = setTimeout(reopen, wait)
+    ;(this.#resyncTimer as { unref?: () => void }).unref?.()
   }
 
   /** A page nobody is looking at needs no live transcript. Left open, its
@@ -912,6 +981,7 @@ export class ClaudeProjectionStore {
     this.#unwatchVisibility?.()
     if (this.#settle !== undefined) clearTimeout(this.#settle)
     this.#settle = undefined
+    clearTimeout(this.#resyncTimer)
     this.#controller?.abort()
     this.#controller = undefined
     for (const source of this.#sources.values()) source.dispose()

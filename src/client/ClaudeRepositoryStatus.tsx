@@ -25,8 +25,9 @@ export interface ClaudeRepositoryStatusInjected {
   t: (key: ClaudeCodeSettingsKey, params?: Record<string, unknown>) => string
   /** Open the diff panel, on another checkout the session wrote into when `root` is given. */
   openDiff: (root?: string) => void
-  /** Submit the composer, seeding the given draft text when it is empty. */
-  submitPrompt?: (draft: string, mode?: 'append' | 'idle') => boolean
+  /** Send a message to Claude, and answer whether the Host took it; the
+   *  composer keeps its draft. */
+  submitPrompt?: (text: string) => Promise<boolean>
   /** Delete the DSH workspace owning this session (after its worktree is gone). */
   deleteWorkspace?: () => Promise<void>
 }
@@ -220,7 +221,7 @@ export function AutoFixControl({ sessionId, repository, root, running, t, submit
   /** Whether a turn is in flight; the watcher only submits into an idle session. */
   running: boolean
   t: ClaudeRepositoryStatusInjected['t']
-  submitPrompt?: (draft: string, mode?: 'append' | 'idle') => boolean
+  submitPrompt?: (text: string) => Promise<boolean>
 }) {
   const pullRequest = repository.pullRequest
   const open = pullRequest?.state === 'open'
@@ -242,9 +243,13 @@ export function AutoFixControl({ sessionId, repository, root, running, t, submit
         checks === 'failing' ? loadFailingChecks(sessionId, number, undefined, root).catch((): readonly FailingCheck[] => []) : Promise.resolve<readonly FailingCheck[]>([]),
       ])
       if (cancelled) return
-      const plan = planAutoFix(autoFixMemory(scope), comments, failing)
-      // A non-empty user draft defers this round instead of clobbering it.
-      if (plan.prompt !== undefined && submitPrompt(`${linkedPreamble(repository, root, t)}${plan.prompt}`, 'idle')) rememberAutoFix(scope, plan.memory)
+      const memory = autoFixMemory(scope)
+      const plan = planAutoFix(memory, comments, failing)
+      if (plan.prompt === undefined) return
+      // Before the send: a round that starts while it is on its way must not
+      // send the same feedback again.
+      rememberAutoFix(scope, plan.memory)
+      if (!await submitPrompt(`${linkedPreamble(repository, root, t)}${plan.prompt}`)) rememberAutoFix(scope, memory)
     }
     void tick()
     const timer = setInterval(() => { void tick() }, AUTO_FIX_INTERVAL_MS)
@@ -288,7 +293,7 @@ export function FailingChecksControl({ sessionId, repository, root, t, submitPro
   /** A linked checkout the pull request belongs to. */
   root?: string | undefined
   t: ClaudeRepositoryStatusInjected['t']
-  submitPrompt?: (draft: string, mode?: 'append' | 'idle') => boolean
+  submitPrompt?: (text: string) => Promise<boolean>
 }) {
   const pullNumber = repository.pullRequest.number
   const [open, setOpen] = useState(false)
@@ -344,7 +349,7 @@ export function FailingChecksControl({ sessionId, repository, root, t, submitPro
           ))}
           {!loading && error === undefined && checks.length === 0 ? <span style={styles.repositoryChecksHint}>{t('checksCardEmpty')}</span> : null}
           {submitPrompt !== undefined && checks.length > 0 ? (
-            <button type="button" style={styles.repositoryChecksFix} onClick={() => { submitPrompt(`${linkedPreamble(repository, root, t)}${composeChecksPrompt(checks)}`); setOpen(false) }}>{t('checksCardFix')}</button>
+            <button type="button" style={styles.repositoryChecksFix} onClick={() => { void submitPrompt(`${linkedPreamble(repository, root, t)}${composeChecksPrompt(checks)}`); setOpen(false) }}>{t('checksCardFix')}</button>
           ) : null}
         </span>
       ) : null}
@@ -369,7 +374,7 @@ export function ConflictControl({ sessionId, repository, root, t, report, submit
   root?: string | undefined
   t: ClaudeRepositoryStatusInjected['t']
   report: (text: string) => void
-  submitPrompt?: (draft: string, mode?: 'append' | 'idle') => boolean
+  submitPrompt?: (text: string) => Promise<boolean>
 }) {
   const [dialog, setDialog] = useState<ResolveDialogState>()
   const operation = repository.operation
@@ -447,7 +452,7 @@ export function ConflictControl({ sessionId, repository, root, t, report, submit
           </div>
           {conflicts.length === 0 ? null : <ul style={styles.diffModalConflicts}>{conflicts.map(file => <li key={file}>{file}</li>)}</ul>}
           {conflicts.length === 0 || submitPrompt === undefined ? null : (
-            <button type="button" style={styles.diffModalConflictResolve} onClick={() => { submitPrompt(`${linkedPreamble(repository, root, t)}${composeConflictsPrompt(conflicts, operation, repository.pullRequest?.baseBranch)}`); closeDialog() }}>{t('conflictResolve')}</button>
+            <button type="button" style={styles.diffModalConflictResolve} onClick={() => { void submitPrompt(`${linkedPreamble(repository, root, t)}${composeConflictsPrompt(conflicts, operation, repository.pullRequest?.baseBranch)}`); closeDialog() }}>{t('conflictResolve')}</button>
           )}
           {repository.remote === undefined ? null : (
             <label className="dshClaudeUtilityOption" style={styles.diffModalCheckbox}>
@@ -487,7 +492,7 @@ export function UpdateBranchControl({ sessionId, repository, root, t, report, su
   root?: string | undefined
   t: ClaudeRepositoryStatusInjected['t']
   report: (text: string) => void
-  submitPrompt?: (draft: string, mode?: 'append' | 'idle') => boolean
+  submitPrompt?: (text: string) => Promise<boolean>
 }) {
   const [dialog, setDialog] = useState<UpdateDialogState>()
   const [method, setMethod] = useState<'merge' | 'rebase'>('rebase')
@@ -565,7 +570,7 @@ export function UpdateBranchControl({ sessionId, repository, root, t, report, su
             <p style={styles.diffModalStatus}>{t('diffUpdateBranchConflicts')}</p>
             <ul style={styles.diffModalConflicts}>{dialog.conflicts.map(file => <li key={file}>{file}</li>)}</ul>
             {submitPrompt === undefined ? null : (
-              <button type="button" style={styles.diffModalConflictResolve} onClick={() => { submitPrompt(`${linkedPreamble(repository, root, t)}${composeConflictsPrompt(dialog.conflicts ?? [], method, base)}`); closeDialog() }}>{t('diffUpdateBranchResolve')}</button>
+              <button type="button" style={styles.diffModalConflictResolve} onClick={() => { void submitPrompt(`${linkedPreamble(repository, root, t)}${composeConflictsPrompt(dialog.conflicts ?? [], method, base)}`); closeDialog() }}>{t('diffUpdateBranchResolve')}</button>
             )}
           </>}
           {dialog.error === undefined ? null : <p role="alert" style={styles.diffModalError}>{dialog.error}</p>}
@@ -749,7 +754,7 @@ function RepositoryControls({ sessionId, repository, root, running, t, report, o
   t: ClaudeRepositoryStatusInjected['t']
   report: (text: string) => void
   openDiff: () => void
-  submitPrompt?: (draft: string, mode?: 'append' | 'idle') => boolean
+  submitPrompt?: (text: string) => Promise<boolean>
   deleteWorkspace?: () => Promise<void>
 }) {
   const pullRequest = repository.pullRequest
@@ -814,7 +819,7 @@ export function LinkedRepositoryBar({ sessionId, repository, running, t, openDif
   t: ClaudeRepositoryStatusInjected['t']
   openDiff: (root?: string) => void
   report: (text: string) => void
-  submitPrompt?: (draft: string, mode?: 'append' | 'idle') => boolean
+  submitPrompt?: (text: string) => Promise<boolean>
 }) {
   const key = repository.root ?? `${repository.remote ?? repository.cwd}#${repository.pullRequest?.number ?? ''}`
   if (repository.status !== 'ready') {

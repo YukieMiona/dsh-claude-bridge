@@ -95,6 +95,20 @@ describe('Rewriting the draft from the composer tool row', () => {
     expect(trigger()?.getAttribute('aria-label')).toBe(en.promptRefineUndo)
   })
 
+  it('keeps what was typed while the rewrite ran', async () => {
+    const replaceDraft = vi.fn()
+    const notify = vi.fn()
+    let finish = (_text: string): void => {}
+    const { render } = mount({ draft: 'fix the thing', replaceDraft, notify, refine: () => new Promise<string>(resolve => { finish = resolve }) })
+
+    click(trigger())
+    render('fix the thing in the parser')
+    await act(async () => { finish('a clearer prompt') })
+
+    expect(replaceDraft).not.toHaveBeenCalled()
+    expect(notify).toHaveBeenCalledWith('info', en.promptRefineStale)
+  })
+
   it('offers the original back, because setDraft is not an undoable step', async () => {
     const replaceDraft = vi.fn()
     const { render } = mount({ draft: 'fix the thing', replaceDraft, refine: async () => 'a clearer prompt' })

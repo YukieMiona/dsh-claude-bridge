@@ -8,8 +8,7 @@ import { installedClaudePaths, isWindowsShim, parseClaudeVersion, preferNativeWi
 import { CLAUDE_INSTALL_STEPS, CLAUDE_MISSING_HELP, claudeSignInHelp, type HelpText } from './setup-help.ts'
 
 // A person runs this command in a terminal, outside the Host. No
-// `@deepseek-ai` package resolves there: import one only inside the command
-// that needs it.
+// `@deepseek-ai` package resolves there: import none here.
 
 function option(name: string): string | undefined {
   const index = process.argv.indexOf(name)
@@ -86,12 +85,7 @@ async function doctor(): Promise<number> {
 async function main(): Promise<number> {
   const command = process.argv[2] ?? 'doctor'
   if (command === 'doctor') return doctor()
-  if (command === 'remove-preset') {
-    const { removeManagedPreset } = await import('./preset-installer.ts')
-    process.stdout.write(`${await removeManagedPreset()}\n`)
-    return 0
-  }
-  process.stderr.write(`Usage: dsh-claude [doctor [--executable PATH] | remove-preset]\n`)
+  process.stderr.write(`Usage: dsh-claude [doctor [--executable PATH]]\n`)
   return 2
 }
 

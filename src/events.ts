@@ -6,6 +6,7 @@ import {
   isClaudeRenderMode,
   type ClaudeRenderMode,
 } from './constants.ts'
+import { fileEdit, type FileEdit } from './file-edit.ts'
 
 export type ClaudeActivityKind =
   | 'text'
@@ -93,6 +94,8 @@ export interface ClaudeActivityEvent {
   title?: string
   summary?: string
   detail?: string
+  /** What a file edit changes, read from the input before `detail` is cut. */
+  edit?: FileEdit
   /** Redacted visible Claude prose used by the plugin-owned interleaved transcript. */
   text?: string
   isError?: boolean
@@ -181,10 +184,16 @@ export function redactText(value: string, maxChars = MAX_DETAIL_CHARS): string {
   )
 }
 
-export function redactValue(value: unknown, depth = 0, seen = new WeakSet<object>()): unknown {
+/** How much of a value `redactValue` keeps: characters of each string, items
+ *  of each list and keys of each object. */
+export interface RedactLimits { readonly chars: number; readonly items: number; readonly keys: number }
+const DETAIL_LIMITS: RedactLimits = { chars: MAX_DETAIL_CHARS, items: MAX_ARRAY_ITEMS, keys: MAX_OBJECT_KEYS }
+export const NO_LIMITS: RedactLimits = { chars: Infinity, items: Infinity, keys: Infinity }
+
+export function redactValue(value: unknown, limits = DETAIL_LIMITS, depth = 0, seen = new WeakSet<object>()): unknown {
   if (depth > MAX_DEPTH) return '[max-depth]'
   if (value === null || typeof value === 'boolean' || typeof value === 'number') return value
-  if (typeof value === 'string') return redactText(value)
+  if (typeof value === 'string') return redactText(value, limits.chars)
   if (typeof value === 'bigint') return value.toString()
   if (typeof value === 'undefined') return null
   if (typeof value === 'function' || typeof value === 'symbol') return `[${typeof value}]`
@@ -196,16 +205,16 @@ export function redactValue(value: unknown, depth = 0, seen = new WeakSet<object
   seen.add(value)
   try {
     if (Array.isArray(value)) {
-      const items = value.slice(0, MAX_ARRAY_ITEMS).map(item => redactValue(item, depth + 1, seen))
-      if (value.length > MAX_ARRAY_ITEMS) items.push(`[${value.length - MAX_ARRAY_ITEMS} more items]`)
+      const items = value.slice(0, limits.items).map(item => redactValue(item, limits, depth + 1, seen))
+      if (value.length > limits.items) items.push(`[${value.length - limits.items} more items]`)
       return items
     }
     const result: Record<string, unknown> = {}
     const entries = Object.entries(value as Record<string, unknown>)
-    for (const [key, item] of entries.slice(0, MAX_OBJECT_KEYS)) {
-      result[key] = SECRET_KEY.test(key) ? REDACTED : redactValue(item, depth + 1, seen)
+    for (const [key, item] of entries.slice(0, limits.keys)) {
+      result[key] = SECRET_KEY.test(key) ? REDACTED : redactValue(item, limits, depth + 1, seen)
     }
-    if (entries.length > MAX_OBJECT_KEYS) result.__truncatedKeys = entries.length - MAX_OBJECT_KEYS
+    if (entries.length > limits.keys) result.__truncatedKeys = entries.length - limits.keys
     return result
   } finally {
     seen.delete(value)
@@ -281,6 +290,10 @@ export function normalizeActivity(
   }
   const detail = safeDetail(activity.detail, detailBudgetFor(activity))
   if (detail !== undefined) normalized.detail = detail
+  const edit = activity.edit ?? (activity.kind === 'tool-call' ? fileEdit(activity.toolName, activity.detail) : undefined)
+  if (edit !== undefined) {
+    normalized.edit = { path: redactText(String(edit.path), MAX_SUMMARY_CHARS), added: nonNegativeInteger(edit.added), removed: nonNegativeInteger(edit.removed) }
+  }
   if (activity.text !== undefined) normalized.text = redactText(activity.text, MAX_TRANSCRIPT_TEXT_CHARS)
   if (activity.isError !== undefined) normalized.isError = activity.isError
   if (activity.usage !== undefined) {

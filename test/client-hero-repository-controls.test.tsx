@@ -44,7 +44,7 @@ describe('Claude hero repository capsule', () => {
     expect(hasNoRepository(new Error('offline'))).toBe(false)
   })
 
-  it('uses DSH menu and custom checkbox semantics without native form controls', () => {
+  it('uses list and custom checkbox semantics without native form controls', () => {
     const markup = renderToStaticMarkup(<ClaudeHeroRepositoryCapsule
       branches={['main', 'feature/payments']}
       selected="feature/payments"
@@ -62,7 +62,7 @@ describe('Claude hero repository capsule', () => {
       onWorktreeChange={vi.fn()}
     />)
 
-    expect(markup).toContain('aria-haspopup="menu"')
+    expect(markup).toContain('aria-haspopup="listbox"')
     expect(markup).toContain('feature/payments')
     expect(markup).toContain('role="checkbox"')
     expect(markup).toContain('aria-checked="true"')

@@ -59,14 +59,14 @@ function fileDiffs(args: unknown): { path: string; oldText: string | null; newTe
     for (const edit of arguments_.edits) {
       const item = record(edit)
       const oldText = str(item?.old_string)
-      const newText = str(item?.new_string)
-      if (newText === undefined) continue
+      const newText = item?.new_string
+      if (typeof newText !== 'string') continue
       diffs.push({ path, oldText: oldText ?? null, newText })
     }
     return diffs.length > 0 ? diffs : undefined
   }
-  const newText = str(arguments_?.new_string) ?? arguments_?.content
-  if (typeof newText !== 'string' || newText.length === 0) return undefined
+  const newText = arguments_?.new_string ?? arguments_?.content
+  if (typeof newText !== 'string') return undefined
   const oldText = str(arguments_?.old_string)
   return [{ path, oldText: oldText ?? null, newText }]
 }

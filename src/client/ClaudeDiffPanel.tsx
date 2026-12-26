@@ -38,8 +38,8 @@ export interface ClaudeDiffPanelInjected {
   t: (key: ClaudeCodeSettingsKey, params?: Record<string, unknown>) => string
   sessionId: string
   closeDetails: () => void
-  /** Submit the composer, seeding the given draft text when it is empty. */
-  submitPrompt?: (draft: string, mode?: 'append' | 'idle') => boolean
+  /** Send a message to Claude; the composer keeps its draft. */
+  submitPrompt?: (text: string) => Promise<boolean>
   /** Open on this checkout rather than the session's own (see `repositories`). */
   initialRoot?: string
 }
@@ -971,7 +971,7 @@ export function ClaudeDiffPanel({ useClaudeProjection, t, sessionId, closeDetail
               </div>
             )}
             {openThreadCount > 0 && submitPrompt !== undefined ? (
-              <button type="button" style={styles.diffPrCommentsButton} title={t('prCommentsSend')} aria-label={t('prCommentsButton', { count: openThreadCount })} onClick={() => submitPrompt(composeCommentsPrompt(ghThreads))}>
+              <button type="button" style={styles.diffPrCommentsButton} title={t('prCommentsSend')} aria-label={t('prCommentsButton', { count: openThreadCount })} onClick={() => { void submitPrompt(composeCommentsPrompt(ghThreads)) }}>
                 <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                   <path d="M2.75 2.75h10.5a1 1 0 0 1 1 1v6.5a1 1 0 0 1-1 1H8.2l-3.2 2.9v-2.9H2.75a1 1 0 0 1-1-1v-6.5a1 1 0 0 1 1-1Z" />
                 </svg>
@@ -1020,7 +1020,7 @@ export function ClaudeDiffPanel({ useClaudeProjection, t, sessionId, closeDetail
               activeTargetKey={activeTargetKey}
               onReplyToThread={replyToThread}
               onThreadResolvedChange={changeThreadResolved}
-              onSendThreadToAi={submitPrompt === undefined ? undefined : thread => { submitPrompt(composeCommentsPrompt([thread])) }}
+              onSendThreadToAi={submitPrompt === undefined ? undefined : thread => { void submitPrompt(composeCommentsPrompt([thread])) }}
               editorAnchor={commentEditor !== undefined && commentEditor.root === root && commentEditor.path === file.path ? commentEditor : undefined}
               editorNode={commentEditorNode}
               onOpenEditor={anchor => openCommentEditor(file.path, anchor)}
