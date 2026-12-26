@@ -48,7 +48,7 @@ import {
 import { WorkflowTranscripts } from './workflow-transcripts.ts'
 import { createAutoModeEscalation, createPermissionBridge } from './permission.ts'
 import { PlanFeedbackGate } from './plan-feedback.ts'
-import { createUserQuestionBridge } from './user-question.ts'
+import { createUserQuestionBridge, replayedQuestionResult } from './user-question.ts'
 import type { ClaudeRegionBlockedError, RegionGate, RegionWatch } from './region-gate.ts'
 import { rewoundMessageIds } from './rewind.ts'
 import { ClaudeSidecarRepository, type ClaudeSidecarProjection } from './sidecar.ts'
@@ -3182,6 +3182,7 @@ export class ClaudeSupervisor {
         agent: active.agent,
         cursor: active.cursor,
         markActivity: () => { active.sawActivity = true },
+        ...(active.rows === undefined ? {} : { recordAnswers: active.rows.recordAnswers.bind(active.rows) }),
         recordDenial: (toolUseId: string) => { active.deniedToolUseIds.add(toolUseId) },
         hasFullAccess: async () => {
           await this.#syncPermissionMode(entry)
@@ -3710,7 +3711,7 @@ export class ClaudeSupervisor {
           // Written before the sidecar record, which reads it to decide
           // who draws the card. The prose before the call goes in the same
           // batch, as marked rows the plugin draws just above the card.
-          // PLUGIN_DRAWN_TOOLS (Task, Agent, AskUserQuestion, Workflow) get
+          // PLUGIN_DRAWN_TOOLS (Task, Agent, Workflow) get
           // a call record instead, with their prose before it, so the card
           // draws in call order; without one it stays in the step's group.
           const hostRow = active.rows?.call(message.toolUseId, message.toolName, message.input, rowProse(active)) === true
@@ -3757,7 +3758,9 @@ export class ClaudeSupervisor {
         const calledTool = active.openCalls.get(message.toolUseId)
         active.openCalls.delete(message.toolUseId)
         if (message.parentToolUseId === undefined) {
-          active.rows?.result(message.toolUseId, message.content ?? message.output, message.isError)
+          const replayed = calledTool === 'AskUserQuestion' && !message.isError
+            ? replayedQuestionResult(message.output, message.toolUseId) : undefined
+          active.rows?.result(message.toolUseId, replayed ?? message.content ?? message.output, message.isError)
           active.steps?.result(message.toolUseId, message.content ?? message.output, message.isError)
         }
         this.#disarmAutoBackground(active, message.toolUseId)

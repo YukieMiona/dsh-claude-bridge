@@ -13,6 +13,7 @@ export interface ActiveUserQuestionContext {
   agent: Agent
   cursor: ClaudeActivityCursor
   markActivity?: () => void
+  recordAnswers?: (toolUseId: string, answers: AskUserQuestionAnswerItem[]) => void
   appendActivity: (activity: ClaudeActivityInput) => Promise<void>
 }
 
@@ -47,7 +48,8 @@ function optionalText(value: unknown): string | undefined {
   return typeof value === 'string' && value.length > 0 ? value : undefined
 }
 
-function parseQuestions(input: Record<string, unknown>, toolUseID: string): AskUserQuestionItem[] | undefined {
+export function parseQuestions(input: unknown, toolUseID: string): AskUserQuestionItem[] | undefined {
+  if (input === null || typeof input !== 'object' || !('questions' in input)) return undefined
   if (!Array.isArray(input.questions) || input.questions.length === 0 || input.questions.length > 20) return undefined
   const seen = new Set<string>()
   const questions: AskUserQuestionItem[] = []
@@ -82,6 +84,23 @@ function answerText(answer: AskUserQuestionAnswerItem | undefined, multiSelect: 
   const custom = optionalText(answer.custom)
   if (!multiSelect && custom !== undefined) return custom
   return [...answer.selected, ...(custom === undefined ? [] : [custom])].join(', ')
+}
+
+/** A replay can have the CLI result without a live question callback.
+ *  Its answers have already been joined. Never split a label on a comma. */
+export function replayedQuestionResult(output: unknown, toolUseId: string): unknown {
+  if (output === null || typeof output !== 'object' || !('answers' in output)) return undefined
+  const answers = output.answers
+  if (answers === null || typeof answers !== 'object' || Array.isArray(answers)) return undefined
+  const questions = parseQuestions(output, toolUseId)
+  if (questions === undefined) return undefined
+  const items: AskUserQuestionAnswerItem[] = []
+  for (const { id, question } of questions) {
+    const text = Object.hasOwn(answers, question) ? (answers as Record<string, unknown>)[question] : undefined
+    if (typeof text !== 'string') return undefined
+    items.push({ id, selected: [], custom: text })
+  }
+  return { answers: items }
 }
 
 export function createUserQuestionBridge(
@@ -135,6 +154,14 @@ export function createUserQuestionBridge(
           : `Answered in DeepSeek Harness · ${chosen.join(' / ')}`,
         detail: { answers },
       })
+      // The Host card pairs answers by id. Preserve multi-select labels and
+      // apply the same single-select override as the answer sent to Claude.
+      active.recordAnswers?.(options.toolUseID, questions.map(({ id, multiSelect }) => {
+        const answer = answersById.get(id)
+        const custom = optionalText(answer?.custom)
+        const selected = !multiSelect && custom !== undefined ? [] : answer?.selected ?? []
+        return { id, selected, ...(custom === undefined ? {} : { custom }) }
+      }))
       return {
         behavior: 'allow',
         updatedInput: { ...input, answers },

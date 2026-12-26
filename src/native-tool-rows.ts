@@ -2,6 +2,8 @@ import { existsSync, realpathSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { ToolCallId, createAssistantMessage, createToolResultMessage, type TokenUsage } from '@deepseek-ai/dsh-llm'
+import type { AskUserQuestionAnswerItem } from '@deepseek-ai/dsh-user-questions'
+import { parseQuestions } from './user-question.ts'
 import { NO_LIMITS, redactText, redactValue, safeDetail } from './events.ts'
 import { CALL_RECORD_TYPE, PROSE_MARK, PROSE_RECORD_TYPE } from './constants.ts'
 
@@ -27,7 +29,7 @@ import { CALL_RECORD_TYPE, PROSE_MARK, PROSE_RECORD_TYPE } from './constants.ts'
 
 /** Claude Code tool names mapped to the names of the Host's tool cards
  *  (dsh-client-ui-tool toolviews). The cards read Claude's own argument keys
- *  (`command`, `file_path`, `pattern`), so arguments pass through unchanged.
+ *  (`command`, `file_path`, `pattern`), except for the question card.
  *  A name not listed keeps Claude's name and gets the generic card. */
 export const HOST_TOOL_NAMES: Readonly<Record<string, string>> = Object.freeze({
   Bash: 'bash',
@@ -40,21 +42,20 @@ export const HOST_TOOL_NAMES: Readonly<Record<string, string>> = Object.freeze({
   WebFetch: 'web_fetch',
   WebSearch: 'web_search',
   TodoWrite: 'todo_write',
+  AskUserQuestion: 'ask_user_question',
 })
 
 import { dshToolCardsOn } from './live-settings.ts'
 
-/** Claude tools the plugin keeps drawing: a Task or Agent card nests its
- *  subagent's calls, an AskUserQuestion card shows the answers, and the Host
- *  has no card for a Workflow (it drew a generic row with the raw script). */
-export const PLUGIN_DRAWN_TOOLS: ReadonlySet<string> = new Set(['Task', 'Agent', 'AskUserQuestion', 'Workflow'])
+/** Task and Agent cards nest subagent calls. The Host has no Workflow card. */
+export const PLUGIN_DRAWN_TOOLS: ReadonlySet<string> = new Set(['Task', 'Agent', 'Workflow'])
 
 /** Bridged DSH tools (`mcp__dsh__<name>`) whose DSH card reads the same
  *  arguments and the same result text the bridge passes through, so the
  *  card can take the bare name (global setting `dshToolCards`). */
 export const DSH_CARD_TOOLS: ReadonlySet<string> = new Set([
   'subagent', 'wait_agent', 'list_agents', 'send_message', 'list_subagent_models', 'timeline_tasks', 'timeline_tree',
-  'timeline_read', 'timeline_pull',
+  'timeline_read', 'timeline_pull', 'job_output',
 ])
 const DSH_BRIDGE_PREFIX = 'mcp__dsh__'
 
@@ -141,6 +142,8 @@ export class NativeToolRows {
   readonly #source: { provider: string; model: string }
   /** Open calls: Claude's id to the seq of its `tool/call` row. */
   readonly #open = new Map<string, number>()
+  /** The answer panel can finish before the SDK sends the call or its result. */
+  readonly #answers = new Map<string, AskUserQuestionAnswerItem[]>()
   /** Every call this turn wrote, answered or not. */
   readonly #drawn = new Set<string>()
   /** Plugin-drawn calls placed by a call record (`anchor`). */
@@ -233,7 +236,10 @@ export class NativeToolRows {
     const { turn, step } = this.#cursor()
     const callId = ToolCallId(toolUseId)
     const name = hostToolName(toolName)
-    const args = callArguments(input)
+    const questions = toolName === 'AskUserQuestion' ? parseQuestions(input, toolUseId) : undefined
+    const args = callArguments(questions === undefined ? input : {
+      questions: questions.map(({ multiSelect, ...item }) => ({ ...item, multi_select: multiSelect })),
+    })
     const announcement = createAssistantMessage({
       content: [{ type: 'tool-call', id: callId, name, arguments: args }],
       source: this.#source,
@@ -367,11 +373,17 @@ export class NativeToolRows {
     }
   }
 
+  recordAnswers(toolUseId: string, answers: AskUserQuestionAnswerItem[]): void {
+    if (!this.#closed) this.#answers.set(toolUseId, answers)
+  }
+
   /** Write the result of a call this turn announced. Returns whether it was written. */
   result(toolUseId: string, output: unknown, isError: boolean): boolean {
     const callSeq = this.#open.get(toolUseId)
     if (callSeq === undefined || this.#closed) return false
     this.#open.delete(toolUseId)
+    const answers = this.#answers.get(toolUseId)
+    this.#answers.delete(toolUseId)
     const { turn, step } = this.#cursor()
     try {
       this.#session.append([
@@ -380,7 +392,7 @@ export class NativeToolRows {
           step,
           message: createToolResultMessage({
             callId: ToolCallId(toolUseId),
-            content: [{ type: 'text', text: resultText(output) }],
+            content: [{ type: 'text', text: resultText(isError || answers === undefined ? output : { answers }) }],
             isError,
           }),
         }, { surfaceOp: 'append', sourceEventSeqs: [callSeq] }],

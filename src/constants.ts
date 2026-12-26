@@ -134,7 +134,7 @@ export const CLAUDE_PROMPT_REFINE_PATH = '/plugins/dsh-claude/prompts/refine'
  *  text blocks, and when the Host passes the load probe, root Claude tools are
  *  written as the Host's own tool rows with their announcing message
  *  (native-tool-rows.ts), so the Host draws them as its tool cards. Task,
- *  Agent, Workflow and AskUserQuestion cards, and rows the Host has no card for, stay
+ *  Agent and Workflow cards, and rows the Host has no card for, stay
  *  plugin-drawn. */
 /** The `source` key that marks a native prose row the plugin draws in place,
  *  between the Host tool cards (native-tool-rows.ts, client claudeProseDefinition). */
