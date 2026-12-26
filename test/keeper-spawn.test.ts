@@ -2,10 +2,11 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { SpawnOptions } from '@anthropic-ai/claude-agent-sdk'
-import { dropKeeperSpec, writeKeeperSpec } from '../src/keeper-client.ts'
-import { KEEPER_ORPHAN_MS, KeeperClaudeProcess, keeperSupported, pruneKeeperDirs, startKeeper } from '../src/keeper-spawn.ts'
+import { dropKeeperSpec, keeperHost, readKeeperInfo, writeKeeperSpec } from '../src/keeper-client.ts'
+import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
+import { detachedKeepers, KEEPER_ORPHAN_MS, KeeperClaudeProcess, keeperSupported, pruneKeeperDirs, startKeeper } from '../src/keeper-spawn.ts'
 import { dirname } from 'node:path'
 import { createManagedClaudeSpawner } from '../src/spawn.ts'
 
@@ -230,6 +231,101 @@ describe('Claude through a keeper', () => {
     expect(readdirSync(root).some(name => name.endsWith('.tmp'))).toBe(true)
     dropKeeperSpec(root)
     expect(readdirSync(root).filter(name => name.endsWith('.tmp'))).toEqual([])
+  })
+
+  it.each(['inherited stderr', 'slow shutdown', 'reused keeper PID'])('restarts a session despite %s', async reason => {
+    const { root, script } = fixture()
+    const spec = { command: process.execPath, args: [script], cwd: root, env: {}, sessionId: 'restart' }
+    const launch = { root, scope: false, entry: ENTRY }
+    const begin = (args = spec.args) => {
+      const kept = new KeeperClaudeProcess(startKeeper({ ...spec, args }, launch))
+      processes.push(kept)
+      return kept
+    }
+    if (reason === 'reused keeper PID') {
+      const stale = join(root, 'stale')
+      mkdirSync(stale)
+      writeFileSync(join(stale, 'keeper.json'), JSON.stringify({
+        pid: process.pid, keeperStart: '0', sessionId: spec.sessionId, owner: keeperHost(), attached: true, exit: null,
+      }))
+    } else if (reason === 'inherited stderr') {
+      const old = begin(['-e', `
+        require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 3500)'], {
+          stdio: ['ignore', 'ignore', 'inherit']
+        }).unref()
+        process.stdout.write('final answer\\n')
+      `])
+      expect(await nextLines(old, 1)).toEqual(['final answer'])
+      const pid = readKeeperInfo(old.dir)!.claudePid!
+      await vi.waitFor(() => { expect(() => process.kill(pid, 0)).toThrow() }, { timeout: 2_000 })
+    } else {
+      const old = begin(['-e', `
+        process.on('SIGTERM', () => {})
+        process.stdin.on('data', () => require('node:fs').writeFileSync('late-prompt', 'received'))
+        process.stdout.write('ready\\n')
+      `])
+      await nextLines(old, 1)
+      old.kill('SIGTERM')
+      await vi.waitFor(() => { expect(readKeeperInfo(old.dir)?.endedBy).toBe('client') })
+      old.stdin.write('late\n')
+    }
+    const next = begin()
+    const reply = nextLines(next, 1)
+    next.stdin.write('new turn\n')
+    expect(await reply).toEqual(['echo:new turn'])
+    expect(existsSync(join(root, 'late-prompt'))).toBe(false)
+  }, 12_000)
+
+  it('refuses a second start before the first keeper can report its PID', async () => {
+    const { root, script } = fixture()
+    const spec = { command: process.execPath, args: [script], cwd: root, env: {}, sessionId: 'same' }
+    const launch = { root, scope: false, entry: ENTRY }
+    const first = new KeeperClaudeProcess(startKeeper(spec, launch))
+    processes.push(first)
+    expect(() => { processes.push(new KeeperClaudeProcess(startKeeper(spec, launch))) }).toThrow(/keeper/)
+    const reply = nextLines(first, 1)
+    first.stdin.write('only one\n')
+    expect(await reply).toEqual(['echo:only one'])
+  })
+
+  it.each([undefined, { pid: process.ppid, start: null }])('warns and starts separately for a legacy keeper or missing process start time: %j', async owner => {
+    const { root, script } = fixture()
+    const legacy = join(root, 'legacy')
+    mkdirSync(legacy)
+    const info = { pid: process.pid, sessionId: 'same', exit: null, ...(owner && { owner: { ...owner, home: dshHomePath() }, attached: false }) }
+    writeFileSync(join(legacy, 'keeper.json'), JSON.stringify(info))
+    writeFileSync(join(legacy, 'recovery.json'), JSON.stringify({ sessionId: 'same', model: 'default', midTurn: true, promptUuids: [] }))
+    expect(detachedKeepers(root)).toEqual([])
+    const spec = { command: process.execPath, args: [script], cwd: root, env: {}, sessionId: 'same' }
+    const logs: string[] = []
+    const next = new KeeperClaudeProcess(startKeeper(spec, { root, scope: false, entry: ENTRY, log: line => { logs.push(line) } }))
+    processes.push(next)
+    const reply = nextLines(next, 1)
+    next.stdin.write('new\n')
+    expect(await reply).toEqual(['echo:new'])
+    expect(logs.filter(line => line.includes('legacy'))).toHaveLength(1)
+  })
+
+  it('distinguishes a reused owner PID from a live owner and a different DSH home', () => {
+    const { root } = fixture()
+    const dir = join(root, 'detached')
+    mkdirSync(dir)
+    const record = { sessionId: 'same', model: 'default', midTurn: true, promptUuids: ['alpha'] }
+    writeFileSync(join(dir, 'recovery.json'), JSON.stringify(record))
+    const scan = (home: string, start: string) => {
+      const owner = { home, start, pid: process.ppid }
+      writeFileSync(join(dir, 'keeper.json'), JSON.stringify({ pid: process.pid, sessionId: 'same', attached: false, owner, exit: null }))
+      return detachedKeepers(root)
+    }
+    expect(scan(join(root, 'other-home'), '0')).toEqual([])
+    if (!existsSync(`/proc/${String(process.ppid)}/stat`)) {
+      expect(scan(dshHomePath(), '0')).toEqual([])
+      return
+    }
+    const stat = readFileSync(`/proc/${String(process.ppid)}/stat`, 'utf8')
+    const start = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19]!
+    expect(scan(dshHomePath(), start)).toEqual([])
+    expect(scan(dshHomePath(), `${start}0`)[0]?.record).toEqual(record)
   })
 
   it('gives the keeper an orphan limit, so a Host that dies without unloading does not leave Claude running', () => {
