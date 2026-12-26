@@ -235,7 +235,7 @@ describe('Claude repository bar with linked checkouts', () => {
     act(() => { button.click() })
     const confirm = [...document.querySelectorAll('button')].find(item => item.textContent === en.diffConfirm)
     await act(async () => { confirm?.click() })
-    expect(cleanup).toHaveBeenCalledWith('/clone-b', 'main', 'fix', 'a'.repeat(40))
+    expect(cleanup).toHaveBeenCalledWith('/clone-b', 'main', 'fix', 'a'.repeat(40), 'session-1')
     vi.restoreAllMocks()
     act(() => { root.unmount() })
     container.remove()
@@ -282,7 +282,7 @@ describe('Claude repository bar with linked checkouts', () => {
       const container = document.createElement('div')
       document.body.append(container)
       const root = createRoot(container)
-      act(() => { root.render(<CleanupControl repository={repository!} t={t} report={vi.fn()} />) })
+      act(() => { root.render(<CleanupControl repository={repository!} t={t} report={vi.fn()} sessionId="source" />) })
       return { container, unmount: () => { act(() => { root.unmount() }); container.remove() } }
     }
     const worktree = { status: 'ready' as const, cwd: '/wt', root: '/wt', branch: 'PSOS-5569', worktree: true, dirty: false, remote: 'org/a' }
@@ -294,7 +294,7 @@ describe('Claude repository bar with linked checkouts', () => {
     expect(document.body.textContent).toContain(en.cleanupDescriptionUnmerged)
     const confirm = [...document.querySelectorAll('button')].find(item => item.textContent === en.diffConfirm)
     await act(async () => { confirm?.click() })
-    expect(cleanup).toHaveBeenCalledWith('/wt', undefined, 'PSOS-5569', undefined)
+    expect(cleanup).toHaveBeenCalledWith('/wt', undefined, 'PSOS-5569', undefined, 'source')
     clean.unmount()
     const dirty = render({ ...worktree, dirty: true })
     expect(has(dirty.container)).toBe(false)

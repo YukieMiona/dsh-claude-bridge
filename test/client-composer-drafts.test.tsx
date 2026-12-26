@@ -28,7 +28,7 @@ interface Entry {
 
 /** The plugin in a Host that has one message box for each session. As in the
  *  Host, a blocked box takes no Enter and no Send, and a sent draft leaves it. */
-function page() {
+function page(session?: object) {
   const drafts = new Map<string, string>()
   const blocked = new Set<string>()
   const sent: { readonly sessionId: string; readonly text: string }[] = []
@@ -50,7 +50,8 @@ function page() {
   const services: Record<string, unknown> = {
     sessions: {
       scope: (sessionId: string) => ({ sessionId }),
-      list: { getSnapshot: () => ({ byId: {} }), subscribe: () => nothing },
+      binding: () => undefined,
+      list: { getSnapshot: () => ({ byId: { s1: { id: 's1', cwd: '/repo', updatedAt: 1 } } }), subscribe: () => nothing },
       retain: () => ({
         ready: Promise.resolve(),
         release: nothing,
@@ -72,7 +73,7 @@ function page() {
     },
     uiWorkspace: { connectWorkspace: async () => 'worktree-session', openSession: nothing },
     connection: {},
-    remote: { agentPresets: { select: async () => ({ ok: true, value: 'claude' }) } },
+    remote: { session, agentPresets: { select: async () => ({ ok: true, value: 'claude' }) } },
   }
   apply({
     effect: () => nothing,
@@ -251,15 +252,34 @@ describe('rewind to an earlier message', () => {
   })
 })
 
+describe('prompt history', () => {
+  it.each([false, true])('reads session events when the page alias exists: %s', async alias => {
+    const records = [{ type: 'event', event: { type: 'user/message', seq: 1, time: 1,
+      data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'fix the bug' }] } } }]
+    const events = vi.fn(async () => ({ ok: true, value: { records, hasMore: false } }))
+    const legacy = vi.fn(events)
+    const host = page({ events, ...(alias ? { page: legacy } : {}) })
+    const Search = host.entry('claude-history-search').component as () => ReactElement<{ read(id: string): AsyncIterable<readonly string[]> }>
+    const prompts = []
+    for await (const batch of Search().props.read('s1')) prompts.push(...batch)
+    expect(prompts).toEqual(['fix the bug'])
+    expect(legacy).not.toHaveBeenCalled()
+    expect(events).toHaveBeenCalledWith({ address: { kind: 'session', sessionId: 's1' }, maxMessages: expect.any(Number) }, expect.any(AbortSignal))
+  })
+})
+
 describe('a new session that waits for its checkout', () => {
   /** The new-session screen, with a checkout that ends when the test says so. */
-  async function hero(result: RepositorySetupResult) {
+  async function hero(result: RepositorySetupResult, session: { cwd?: string } = { cwd: '/repo' }) {
+    const branchReads: string[] = []
     const encoder = new TextEncoder()
     let stream: ReadableStreamDefaultController<Uint8Array> | undefined
     let preparations = 0
     __setPluginFetch(async (url) => {
       if (String(url).startsWith(`${CLAUDE_REPOSITORY_SETUP_PATH}/branches`)) {
-        return Response.json({ root: '/repo', current: 'main', dirty: false, branches: ['main', 'feature/a'], remoteBranches: [] })
+        const root = new URL(String(url), 'https://example.org').searchParams.get('cwd')!
+        branchReads.push(root)
+        return Response.json({ root, current: 'main', dirty: false, branches: ['main', 'feature/a'], remoteBranches: [] })
       }
       if (url !== CLAUDE_REPOSITORY_SETUP_PATH) return new Response('{}', { status: 404 })
       preparations += 1
@@ -282,13 +302,14 @@ describe('a new session that waits for its checkout', () => {
     mount(<Controls
       {...inject!('hero')}
       sessionId="hero"
-      useSessions={(select: (value: unknown) => unknown) => select({ byId: { hero: { cwd: '/repo' } } })}
-      useWorkspaces={(select: (value: unknown) => unknown) => select({ items: [] })}
+      useSessions={(select: (value: unknown) => unknown) => select({ byId: { hero: session } })}
+      useWorkspaces={(select: (value: unknown) => unknown) => select({ items: [{ workspaceId: 'ws', sessionIds: ['hero'], path: '/other' }] })}
       input={{ draft: 'fix the login' }}
     />)
     await settle()
     return {
       ...host,
+      branchReads,
       preparations: () => preparations,
       enter: async () => {
         act(() => { input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })) })
@@ -303,6 +324,16 @@ describe('a new session that waits for its checkout', () => {
     }
   }
   const checkout: RepositorySetupResult = { mode: 'checkout', root: '/repo', path: '/repo', branch: 'feature/a' }
+
+  it('loads the session checkout after the workspace changes its main directory', async () => {
+    expect((await hero(checkout)).branchReads).toEqual(['/repo'])
+  })
+
+  it('does not borrow the workspace directory while the session directory is unknown', async () => {
+    const screen = await hero(checkout, {})
+    expect(screen.branchReads).toEqual([])
+    expect(document.querySelector('[role="checkbox"]')).toBeNull()
+  })
 
   it('sends the message once, after the branch switch', async () => {
     const screen = await hero(checkout)

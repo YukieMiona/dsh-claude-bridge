@@ -553,6 +553,19 @@ describe('repository setup service', () => {
     expect(cleanup.flat()).not.toContain('status')
   })
 
+  it('keeps leased and unleased worktrees with an active subdirectory', async () => {
+    const { root, leasePath, worktreeRoot } = await roots()
+    const fake = runtime([{ stdout: `${root}\n` }, { stdout: '# branch.head main\n' }, { stdout: 'main\n' }, ...Array.from({ length: 6 }, () => ({ stdout: '' }))])
+    const service = new RepositorySetupService(fake, { leasePath, worktreeRoot, cleanupGraceMs: 0 })
+    const leased = await service.setup(root, 'main', true)
+    const unleased = join(worktreeRoot, 'extra')
+    const active = [join(leased.path, 'src'), join(unleased, 'src')]
+    for (const path of active) await mkdir(path, { recursive: true })
+    await service.cleanupOrphans(active)
+    expect(fake.spawn.mock.calls.some(([call]) => call.argv.includes('remove'))).toBe(false)
+    expect(existsSync(unleased)).toBe(true)
+  })
+
   it('keeps the sessions of a worktree that Git refuses to remove', async () => {
     const { root, leasePath, worktreeRoot } = await roots()
     const setup = runtime([{ stdout: `${root}\n` }, { stdout: '# branch.head main\n' }, { stdout: 'main\n' }, ...Array.from({ length: 6 }, () => ({ stdout: '' }))])

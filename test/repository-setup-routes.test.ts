@@ -164,6 +164,38 @@ describe('repository setup route', () => {
 })
 
 describe('repository setup cleanup route', () => {
+  it.each([
+    { main: '/wt', others: ['/wt/module', '/wt-backup', '/WT'], archived: ['source', 's0'], deleted: false },
+    { main: '/new', others: ['/wt/module'], archived: ['source', 's0'], deleted: false },
+    { main: '/wt', others: ['/wt/module'], archived: ['source', 's0'], deleted: true },
+    { main: '/wt', others: [], archived: ['source'], deleted: false, join: true },
+    { main: '/wt', others: ['/wt'], archived: ['source', 's0'], deleted: true, legacy: true },
+  ])('archives only sessions in the removed tree: %j', async ({ main, others, archived, deleted, join, legacy }) => {
+    const headers = [{ id: 'source', cwd: '/wt' }, ...others.map((cwd, i) => ({ id: `s${i}`, cwd }))]
+    const workspace = {
+      id: 'ws', ...(legacy ? { path: main } : { defaultEnvironmentId: 'env' }),
+      get sessionIds() { return headers.map(header => header.id) },
+      getSessionHeaders: () => [...headers],
+    }
+    const registry = {
+      list: () => [workspace],
+      ...(legacy ? {} : { environments: {
+        require: () => ({ id: 'env', resources: [{ kind: 'dir', path: main }] }),
+        mainDirectory: () => main,
+      } }),
+      archiveSession: vi.fn(async () => { if (join) headers.push({ id: 'late', cwd: '/other' }) }),
+      delete: vi.fn(async () => true),
+    }
+    const ctx = Object.assign(context(), { get: (key: string) => key === 'workspaceRegistry' ? registry : undefined })
+    const service = { cleanupMerged: async () => ({ mode: 'worktree', root: '/repo', branch: 'feature' }) }
+    registerRepositorySetupRoute(ctx, service as unknown as RepositorySetupService)
+    const res = response()
+    await ctx.handler(request('POST', `${CLAUDE_REPOSITORY_SETUP_PATH}/cleanup`, { path: '/wt', sessionId: 'source' }), res)
+    expect(res.statusCode).toBe(200)
+    expect(registry.archiveSession.mock.calls).toEqual(archived.map(id => [id]))
+    expect(registry.delete.mock.calls).toEqual(deleted ? [['ws']] : [])
+  })
+
   it('cleans up merged checkouts through the service', async () => {
     const ctx = context()
     const service = {
