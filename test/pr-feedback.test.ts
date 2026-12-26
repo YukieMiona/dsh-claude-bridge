@@ -149,6 +149,20 @@ describe('pull request feedback service', () => {
     expect(argv.join(' ')).toContain('reviewThreads')
   })
 
+  it.each(['git', 'gh'])('finds %s when it is installed after a failed request', async tool => {
+    const remote = { stdout: 'git@github.com:Mercaso/store.git\n' }
+    const fake = runtime([...(tool === 'gh' ? [remote] : []), remote, { stdout: graphqlThreads([]) }])
+    let installed = false
+    fake.resolveExecutable.mockImplementation(async (name: string) => {
+      if (name === tool && !installed) throw new Error('not found')
+      return `/bin/${name}`
+    })
+    const service = new PullRequestFeedbackService(fake)
+    await expect(service.threads('/repo', 12)).rejects.toThrow(tool === 'gh' ? 'GitHub CLI is unavailable.' : 'not found')
+    installed = true
+    await expect(service.threads('/repo', 12)).resolves.toEqual([])
+  })
+
   it('reports a GraphQL failure instead of an empty review', async () => {
     const fake = runtime([
       { stdout: 'git@github.com:Mercaso/store.git\n' },

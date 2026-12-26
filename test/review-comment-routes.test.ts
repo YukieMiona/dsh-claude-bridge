@@ -71,11 +71,11 @@ describe('Claude review comment routes', () => {
 
     const added = response()
     await ctx.handler(request(`${CLAUDE_REVIEW_COMMENT_PATH}?sessionId=owned`, {
-      path: 'src/a.ts', line: 12, side: 'new', text: 'Rename this.',
+      path: 'src/a.ts', line: 12, side: 'new', text: 'Rename this.', root: '/linked',
     }), added)
     expect(added.statusCode).toBe(200)
     const comment = (JSON.parse(added.body) as { comment: { id: string } }).comment
-    expect(store.list('owned')).toHaveLength(1)
+    expect(store.list('owned')).toMatchObject([{ path: 'src/a.ts', root: '/linked' }])
 
     const removed = response()
     await ctx.handler(request(`${CLAUDE_REVIEW_COMMENT_PATH}/remove?sessionId=owned`, { id: comment.id }), removed)

@@ -416,9 +416,6 @@ export class RepositorySetupService {
           continue
         }
         try {
-          // Best effort: a Host that cannot archive must not strand the lease,
-          // and the worktree removal below is what the user asked for.
-          await archiveSessions?.(item.path).catch(() => undefined)
           if (await pathExists(item.path)) {
             const removed = await this.#run(git, ['worktree', 'remove', '--force', '--', item.path], item.root)
             if (removed.exitCode !== 0) {
@@ -430,6 +427,9 @@ export class RepositorySetupService {
             // worktree registration before the lease follows it.
             await this.#run(git, ['worktree', 'prune'], item.root).catch(() => undefined)
           }
+          // Only once the folder is gone: a sweep that keeps it runs again. Best
+          // effort: a Host that cannot archive must not strand the lease.
+          await archiveSessions?.(item.path).catch(() => undefined)
           if (item.pluginGeneratedBranch) {
             await this.#run(git, ['branch', '-D', '--', item.branch], item.root).catch(() => undefined)
           }
@@ -481,8 +481,8 @@ export class RepositorySetupService {
         // A lost lease is still the user's deleted workspace: its sessions
         // have to be archived here too, or the Host rebuilds the workspace
         // from their headers on the next boot.
-        await archiveSessions?.(path).catch(() => undefined)
         await rm(path, { recursive: true, force: true })
+        await archiveSessions?.(path).catch(() => undefined)
       } catch {
         // A directory that vanished under us, or one we may not remove; the
         // next pass sees it again.

@@ -153,12 +153,14 @@ describe('Claude client sidecar projection', () => {
   it('validates pending review comments', () => {
     const comment = { id: 'c1', path: 'src/a.ts', line: 12, side: 'new', text: 'Rename this.' }
     expect(parseClaudeClientProjection({ ...valid, reviewComments: [comment] }).reviewComments).toEqual([comment])
+    expect(parseClaudeClientProjection({ ...valid, reviewComments: [{ ...comment, root: '/b' }] }).reviewComments).toEqual([{ ...comment, root: '/b' }])
     expect(parseClaudeClientProjection({ ...valid, reviewComments: [] }).reviewComments).toEqual([])
     for (const bad of [
       [{ ...comment, id: '' }],
       [{ ...comment, path: '' }],
       [{ ...comment, line: -1 }],
       [{ ...comment, side: 'left' }],
+      [{ ...comment, root: 7 }],
       [{ ...comment, text: 'x'.repeat(2_001) }],
       'not-an-array',
     ]) {
@@ -252,6 +254,26 @@ describe('Claude client sidecar projection', () => {
     unsubscribe()
     first.close()
     second.close()
+    store.dispose()
+  })
+
+  it('shows nothing of a session before its first snapshot', async () => {
+    vi.useFakeTimers()
+    const first = carrier()
+    const { store } = projectionStore([first])
+    const source = store.source('session/a')
+    const stop = source.subscribe(() => {})
+    await flush()
+    first.push('session/a', { type: 'activity', activity: { turn: 1, step: 1, ordinal: 4, kind: 'status' }, seq: 3 })
+    await flush()
+    await vi.advanceTimersByTimeAsync(FRAME_MS)
+    expect(source.getSnapshot()).toBe(EMPTY_CLAUDE_PROJECTION)
+    first.push('session/a', { ...valid, type: 'snapshot', seq: 4 })
+    await flush()
+    await vi.advanceTimersByTimeAsync(FRAME_MS)
+    expect(source.getSnapshot().activities).toEqual(valid.activities)
+    stop()
+    first.close()
     store.dispose()
   })
 

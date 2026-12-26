@@ -16,6 +16,8 @@ export interface ReviewComment {
   readonly startLine?: number
   readonly side: ReviewCommentSide
   readonly text: string
+  /** Root of the checkout that `path` is in; absent for the session's own. */
+  readonly root?: string
 }
 
 export class ReviewCommentError extends Error {
@@ -36,7 +38,7 @@ function validSide(value: unknown): value is ReviewCommentSide {
 export class ReviewCommentStore {
   readonly #comments = new Map<string, ReviewComment[]>()
 
-  add(sessionId: string, input: { path: unknown; line: unknown; startLine?: unknown; side: unknown; text: unknown }): ReviewComment {
+  add(sessionId: string, input: { path: unknown; line: unknown; startLine?: unknown; side: unknown; text: unknown; root?: unknown }): ReviewComment {
     const path = typeof input.path === 'string' ? input.path.trim() : ''
     const text = typeof input.text === 'string' ? input.text.trim() : ''
     if (path.length === 0 || path.length > MAX_PATH_CHARS || /[\0\r\n]/u.test(path)) {
@@ -53,11 +55,15 @@ export class ReviewCommentStore {
     if (startLine !== undefined && (typeof startLine !== 'number' || !Number.isSafeInteger(startLine) || startLine < 1 || startLine > input.line)) {
       throw new ReviewCommentError('invalid-request', 'The comment start line is invalid.')
     }
+    const root = input.root
+    if (root !== undefined && (typeof root !== 'string' || root.length === 0 || root.length > MAX_PATH_CHARS || /[\0\r\n]/u.test(root))) {
+      throw new ReviewCommentError('invalid-request', 'The comment repository is invalid.')
+    }
     const existing = this.#comments.get(sessionId) ?? []
     if (existing.length >= MAX_COMMENTS_PER_SESSION) {
       throw new ReviewCommentError('too-many-comments', 'Too many pending review comments. Remove one before adding another.')
     }
-    const comment: ReviewComment = { id: randomUUID(), path, line: input.line, ...(startLine === undefined || startLine === input.line ? {} : { startLine }), side: input.side, text }
+    const comment: ReviewComment = { id: randomUUID(), path, line: input.line, ...(startLine === undefined || startLine === input.line ? {} : { startLine }), side: input.side, text, ...(root === undefined ? {} : { root }) }
     this.#comments.set(sessionId, [...existing, comment])
     return comment
   }
@@ -95,7 +101,7 @@ export class ReviewCommentStore {
 /** Render drained comments as the prompt block preceding the user's message text. */
 export function formatReviewComments(comments: readonly ReviewComment[]): string {
   const lines = comments.map((comment, index) => (
-    `${index + 1}. ${comment.path}:${comment.startLine === undefined ? comment.line : `${comment.startLine}-${comment.line}`}${comment.side === 'old' ? ' (old side)' : ''} — ${comment.text}`
+    `${index + 1}. ${comment.root === undefined ? '' : `${comment.root}/`}${comment.path}:${comment.startLine === undefined ? comment.line : `${comment.startLine}-${comment.line}`}${comment.side === 'old' ? ' (old side)' : ''} — ${comment.text}`
   ))
   return [
     '<user-review-comments>',
