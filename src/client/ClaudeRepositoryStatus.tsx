@@ -28,8 +28,6 @@ export interface ClaudeRepositoryStatusInjected {
   /** Send a message to Claude, and answer whether the Host took it; the
    *  composer keeps its draft. */
   submitPrompt?: (text: string) => Promise<boolean>
-  /** Delete the DSH workspace owning this session (after its worktree is gone). */
-  deleteWorkspace?: () => Promise<void>
 }
 
 export interface ClaudeRepositoryStatusProps extends ClaudeRepositoryStatusInjected {
@@ -585,14 +583,12 @@ interface CleanupDialogState {
   readonly error?: string
 }
 
-/** After a merge: remove the worktree (or switch a plain checkout back to
- *  base), delete the merged branch, and drop the DSH workspace along with the
- *  sessions it held. */
-export function CleanupControl({ repository, t, report, deleteWorkspace }: {
+/** The Host reconciles the initiating workspace only after it removes a worktree. */
+export function CleanupControl({ repository, t, report, sessionId }: {
   repository: RepositoryStatus
   t: ClaudeRepositoryStatusInjected['t']
   report: (text: string) => void
-  deleteWorkspace?: () => Promise<void>
+  sessionId: string
 }) {
   const [dialog, setDialog] = useState<CleanupDialogState>()
   const pullRequest = repository.pullRequest
@@ -610,10 +606,9 @@ export function CleanupControl({ repository, t, report, deleteWorkspace }: {
     // A pull request read by number: its clone is back on base already, so
     // the branch to delete has to be named rather than read off HEAD.
     const named = repository.pullRequestOnly === true || unmerged ? repository.branch : undefined
-    void cleanupMergedRepository(root, base, named, pullRequest?.headCommit).then(async result => {
+    void cleanupMergedRepository(root, base, named, pullRequest?.headCommit, sessionId).then(result => {
       report(t('cleanupCompleted', { branch: result.branch }))
       setDialog(undefined)
-      if (result.mode === 'worktree' && deleteWorkspace !== undefined) await deleteWorkspace()
     }, (reason: unknown) => {
       setDialog({ submitting: false, error: failureText(reason, t) })
     })
@@ -746,7 +741,7 @@ function LinkIcon() {
 /** Everything to the right of the branch: the diff counts and the pull
  *  request's controls. One row for the session checkout and each linked one;
  *  `root` scopes the requests to a linked checkout. */
-function RepositoryControls({ sessionId, repository, root, running, t, report, openDiff, submitPrompt, deleteWorkspace }: {
+function RepositoryControls({ sessionId, repository, root, running, t, report, openDiff, submitPrompt }: {
   sessionId: string
   repository: RepositoryStatus
   root?: string | undefined
@@ -755,7 +750,6 @@ function RepositoryControls({ sessionId, repository, root, running, t, report, o
   report: (text: string) => void
   openDiff: () => void
   submitPrompt?: (text: string) => Promise<boolean>
-  deleteWorkspace?: () => Promise<void>
 }) {
   const pullRequest = repository.pullRequest
   const merged = pullRequest?.state === 'merged'
@@ -786,7 +780,7 @@ function RepositoryControls({ sessionId, repository, root, running, t, report, o
           {t('repositoryState_merged')}
           {mergedAge === undefined ? null : <span style={styles.repositoryMergedAge}>· {t('repositoryMergedAgo', { age: mergedAge })}</span>}
         </span>
-        <CleanupControl repository={repository} t={t} report={report} {...(deleteWorkspace === undefined ? {} : { deleteWorkspace })} />
+        <CleanupControl sessionId={sessionId} repository={repository} t={t} report={report} />
       </>) : <>
         {pullRequest.checks === 'failing' && actionable
           ? <FailingChecksControl sessionId={sessionId} repository={{ ...repository, pullRequest }} root={root} t={t} {...prompt} />
@@ -1007,7 +1001,7 @@ export function ClaudeRepositoryLine({ sessionId, useSessions, useClaudeProjecti
  * loop, each in full with its controls. {@link ClaudeRepositoryLine} under
  * the composer opens and closes it.
  */
-export function ClaudeRepositoryStatus({ sessionId, useSessions, useClaudeProjection, t, openDiff, submitPrompt, deleteWorkspace }: ClaudeRepositoryStatusProps) {
+export function ClaudeRepositoryStatus({ sessionId, useSessions, useClaudeProjection, t, openDiff, submitPrompt }: ClaudeRepositoryStatusProps) {
   const running = useSessions(value => value.byId[sessionId]?.running === true)
   const blank = useSessions(value => value.byId[sessionId]?.blank === true)
   const owned = useClaudeProjection(value => value.owned)
@@ -1070,7 +1064,7 @@ export function ClaudeRepositoryStatus({ sessionId, useSessions, useClaudeProjec
         <span style={styles.repositoryBranch}>{branchLabel(repository, t)}</span>
       </Tooltip>
       {repository.worktree === true ? <span style={styles.repositoryWorktree} data-dsh-claude-worktree-label="">{t('repositoryWorktree')}</span> : null}
-      <RepositoryControls sessionId={sessionId} repository={repository} running={running} t={t} report={report} openDiff={() => openDiff()} {...(submitPrompt === undefined ? {} : { submitPrompt })} {...(deleteWorkspace === undefined ? {} : { deleteWorkspace })} />
+      <RepositoryControls sessionId={sessionId} repository={repository} running={running} t={t} report={report} openDiff={() => openDiff()} {...(submitPrompt === undefined ? {} : { submitPrompt })} />
     </div>
   )
 

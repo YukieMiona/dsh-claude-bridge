@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
-import { basename, isAbsolute, join, resolve } from 'node:path'
+import { basename, isAbsolute, join, relative, resolve } from 'node:path'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import type { SubprocessHandle, SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import { uniqueBranchName } from './branch-name.ts'
@@ -324,7 +324,7 @@ export class RepositorySetupService {
     const status = await this.#run(git, ['status', '--porcelain=v1', '--untracked-files=normal'], path)
     if (status.exitCode !== 0 || status.lossy) throw new RepositorySetupError('repository-unavailable', 'The repository state is unavailable.')
     if (status.stdout.trim().length > 0) throw new RepositorySetupError('dirty-workspace', 'Commit or stash workspace changes before cleaning up.')
-    const lease = (await this.#readLeases()).find(item => comparablePath(item.path) === comparablePath(path))
+    const lease = (await this.#readLeases()).find(item => relative(item.path, path) === '')
     if (lease !== undefined) {
       return this.#serialize(async () => {
         await this.#requireKept(git, path, [`refs/heads/${lease.branch}`, 'HEAD'], pullRequestHead)
@@ -390,7 +390,7 @@ export class RepositorySetupService {
   /** Reconcile leases against the set of directories still referenced by a
    *  workspace. Deleting a workspace is the user saying they are done with it,
    *  so an unreferenced worktree goes even with uncommitted changes; its
-   *  sessions are archived first, through `archiveSessions`, or the Host
+   *  sessions are archived after removal, through `archiveSessions`, or the Host
    *  rebuilds the deleted workspace from their headers on the next boot.
    *  Fresh leases are retained for a grace period so a worktree created
    *  moments ago cannot be swept before its workspace registration lands.
@@ -401,8 +401,19 @@ export class RepositorySetupService {
   cleanupOrphans(
     activePaths: readonly string[],
     archiveSessions?: (worktreePath: string) => Promise<void>,
+    readPaths?: () => readonly string[] | undefined,
   ): Promise<void> {
-    const active = new Set(activePaths.map(comparablePath))
+    const active = activePaths.map(comparablePath)
+    let incomplete = false
+    // A member can join while this pass waits behind a setup or a previous removal.
+    const claimed = (key: string, recheck = false): boolean => {
+      const inside = (path: string): boolean => path === key || path.startsWith(`${key}/`)
+      if (incomplete || active.some(inside)) return true
+      if (!recheck || !readPaths) return false
+      const current = readPaths()
+      if (current === undefined) incomplete = true
+      return current?.some(path => inside(comparablePath(path))) ?? true
+    }
     return this.#serialize(async () => {
       const leases = await this.#readLeases()
       const retained: WorktreeLease[] = []
@@ -411,12 +422,18 @@ export class RepositorySetupService {
       const now = Date.now()
       for (const item of leases) {
         const age = now - Date.parse(item.createdAt)
-        if (active.has(comparablePath(item.path)) || !(age >= this.#cleanupGraceMs)) {
+        const key = comparablePath(item.path)
+        if (claimed(key) || !(age >= this.#cleanupGraceMs)) {
           retained.push(item)
           continue
         }
         try {
-          if (await pathExists(item.path)) {
+          const exists = await pathExists(item.path)
+          if (claimed(key, true)) {
+            retained.push(item)
+            continue
+          }
+          if (exists) {
             const removed = await this.#run(git, ['worktree', 'remove', '--force', '--', item.path], item.root)
             if (removed.exitCode !== 0) {
               retained.push(item)
@@ -440,7 +457,7 @@ export class RepositorySetupService {
         }
       }
       if (changed) await this.#writeLeases(retained)
-      await this.#removeUnleasedDirectories(retained, active, now, archiveSessions)
+      await this.#removeUnleasedDirectories(retained, claimed, now, archiveSessions)
     })
   }
 
@@ -451,7 +468,7 @@ export class RepositorySetupService {
    *  write, so a worktree being created right now is never taken. */
   async #removeUnleasedDirectories(
     retained: readonly WorktreeLease[],
-    active: ReadonlySet<string>,
+    claimed: (key: string, recheck?: boolean) => boolean,
     now: number,
     archiveSessions?: (worktreePath: string) => Promise<void>,
   ): Promise<void> {
@@ -465,7 +482,7 @@ export class RepositorySetupService {
     for (const entry of entries) {
       const path = join(this.#legacyWorktreeRoot, entry)
       const key = comparablePath(path)
-      if (leased.has(key) || active.has(key)) continue
+      if (leased.has(key) || claimed(key)) continue
       try {
         const info = await stat(path)
         if (!info.isDirectory()) continue
@@ -477,7 +494,7 @@ export class RepositorySetupService {
         // A live checkout no lease claims is Claude's own `git worktree add`
         // next to the session's, with its pull request and maybe unpushed work.
         // ponytail: a lease lost to a crash now leaks its worktree; `git worktree list` still names it.
-        if (await pathExists(join(path, '.git'))) continue
+        if (await pathExists(join(path, '.git')) || claimed(key, true)) continue
         // A lost lease is still the user's deleted workspace: its sessions
         // have to be archived here too, or the Host rebuilds the workspace
         // from their headers on the next boot.

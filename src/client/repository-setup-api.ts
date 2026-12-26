@@ -130,10 +130,11 @@ export async function bindRepositoryLease(leaseId: string, sessionId: string): P
  *  linked pull request whose clone is back on base). `pullRequestHead` is the
  *  last commit of the merged pull request: the Host refuses a branch with a
  *  commit that is neither in it nor on a remote. */
-export async function cleanupMergedRepository(path: string, baseBranch?: string, branch?: string, pullRequestHead?: string): Promise<RepositoryCleanupResult> {
+export async function cleanupMergedRepository(path: string, baseBranch?: string, branch?: string, pullRequestHead?: string, sessionId?: string): Promise<RepositoryCleanupResult> {
   const body = await pluginWrite<Record<string, unknown>>(`${CLAUDE_REPOSITORY_SETUP_PATH}/cleanup`, 'remote', undefined, {
     json: {
       path,
+      ...(sessionId === undefined ? {} : { sessionId }),
       ...(baseBranch === undefined ? {} : { baseBranch }),
       ...(branch === undefined ? {} : { branch }),
       // A Host from before `pullRequestHead` checks for unpushed commits only when asked.

@@ -3,6 +3,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import { CLAUDE_REPOSITORY_SETUP_PATH } from './constants.ts'
 import { json, registerPluginRoute, type PluginRouteIo } from './http.ts'
+import { archiveCleanedWorkspace, type WorktreeRegistry } from './worktree-sessions.ts'
 import {
   RepositorySetupError,
   type RepositorySetupResult,
@@ -143,8 +144,18 @@ export function registerRepositorySetupRoute(
           const branch = typeof input.branch === 'string' && input.branch.length > 0 ? input.branch : undefined
           const baseBranch = typeof input.baseBranch === 'string' && input.baseBranch.length > 0 ? input.baseBranch : undefined
           const pullRequestHead = typeof input.pullRequestHead === 'string' && input.pullRequestHead.length > 0 ? input.pullRequestHead : undefined
+          const sessionId = optionalString(input, 'sessionId')
           const result = await service.cleanupMerged(path, baseBranch, branch, pullRequestHead)
           cleaned?.(path, branch)
+          if (result.mode === 'worktree' && sessionId) {
+            // The removal already succeeded. A registry failure must not invite a retry of the Git operation.
+            try {
+              const registry = ctx.get('workspaceRegistry') as WorktreeRegistry | undefined
+              if (registry) await archiveCleanedWorkspace(path, sessionId, registry)
+            } catch {
+              ctx.logger.warn('dsh-claude: worktree removed, workspace cleanup incomplete')
+            }
+          }
           return json(res, 200, result)
         }
         // The Host's own workspace deletion publishes no server-side event, so
