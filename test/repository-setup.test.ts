@@ -757,7 +757,7 @@ describe('merged cleanup', () => {
     const result = await service(setupRuntime).setup(root, 'main', true)
     await mkdir(result.path, { recursive: true })
     // Local commits nobody else has: refused, nothing removed.
-    const unpushed = runtime([{ stdout: '' }, { stdout: '2\n' }, { stdout: '' }, { stdout: '2\n' }])
+    const unpushed = runtime([{ stdout: '' }, { stdout: '2\n' }, { stdout: '' }, { stdout: '2\n' }, { stdout: '' }, { stdout: '2\n' }])
     await expect(service(unpushed).cleanupMerged(result.path))
       .rejects.toMatchObject<Partial<RepositorySetupError>>({ code: 'unpushed-commits' })
     expect(unpushed.spawn.mock.calls.some(call => call[0].argv.includes('remove'))).toBe(false)

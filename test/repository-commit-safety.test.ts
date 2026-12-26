@@ -188,6 +188,26 @@ describe('update branch by rebase', { timeout: 30_000 }, () => {
     await expect(act(mine, { action: 'update-branch', baseBranch: 'main' })).resolves.toMatchObject({ pushed: true })
   })
 
+  it('keeps a commit that was made while the refused push ran', async () => {
+    await feature()
+    await mainMoves('main.txt', 'main moves')
+    const hook = join(mine, '.git', 'hooks', 'pre-push')
+    await writeFile(hook, '#!/bin/sh\ngit commit -q --allow-empty -m "made meanwhile"\nexit 1\n')
+    await chmod(hook, 0o755)
+    await expect(act(mine, { action: 'update-branch', baseBranch: 'main' })).rejects.toMatchObject({ code: 'push-failed' })
+    expect(subjects(mine, 'feature')).toEqual(['made meanwhile', 'my work', 'main moves', 'base'])
+  })
+
+  it('leaves the branch alone that was switched to while the refused push ran', async () => {
+    await feature()
+    await mainMoves('main.txt', 'main moves')
+    const hook = join(mine, '.git', 'hooks', 'pre-push')
+    await writeFile(hook, '#!/bin/sh\ngit switch -q -c next\nexit 1\n')
+    await chmod(hook, 0o755)
+    await expect(act(mine, { action: 'update-branch', baseBranch: 'main' })).rejects.toMatchObject({ code: 'push-failed' })
+    expect(subjects(mine, 'next')).toEqual(['my work', 'main moves', 'base'])
+  })
+
   it('still works on a branch so old that Git has dropped its reflog', async () => {
     await feature()
     git(mine, 'reflog', 'expire', '--expire=now', '--all')
@@ -444,6 +464,30 @@ describe('clean up', { timeout: 30_000 }, () => {
     git(origin, 'branch', '-D', 'feature')
     await expect(cleanUp({ path })).resolves.toMatchObject({ status: 409, body: { error: 'unpushed-commits' } })
     expect(tip(mine, 'feature')).toBe(pushed)
+    expect(existsSync(path)).toBe(true)
+  })
+
+  it('needs no other remote once origin has every commit', async () => {
+    await feature()
+    git(mine, 'switch', '-q', 'main')
+    git(mine, 'remote', 'add', 'gone', join(home, 'gone.git'))
+    const path = join(home, 'wt')
+    git(mine, 'worktree', 'add', '-q', path, 'feature')
+    await expect(cleanUp({ path })).resolves.toMatchObject({ status: 200 })
+    expect(existsSync(path)).toBe(false)
+  })
+
+  it('does not take the word of a remote that cannot be asked', async () => {
+    const pushed = await feature()
+    const unpushed = await commit(mine, 'more.txt', 'only on the other remote')
+    git(mine, 'switch', '-q', 'main')
+    git(mine, 'remote', 'add', 'gone', join(home, 'gone.git'))
+    git(mine, 'update-ref', 'refs/remotes/gone/feature', unpushed)
+    const path = join(home, 'wt')
+    git(mine, 'worktree', 'add', '-q', path, 'feature')
+    expect((await cleanUp({ path })).status).not.toBe(200)
+    expect(tip(mine, 'feature')).toBe(unpushed)
+    expect(unpushed).not.toBe(pushed)
     expect(existsSync(path)).toBe(true)
   })
 
