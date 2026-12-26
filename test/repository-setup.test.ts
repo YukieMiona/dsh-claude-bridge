@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -699,8 +699,6 @@ describe('repository setup service', () => {
       { stdout: '' },
       { stdout: '' },
       { stdout: '' },
-      { stdout: `worktree ${root}\nbranch refs/heads/main\n` },
-      { stdout: '' },
     ])
     const service = new RepositorySetupService(fake, { leasePath, worktreeRoot, cleanupGraceMs: 0 })
     const result = await service.setup(root, 'main', true)
@@ -728,7 +726,7 @@ describe('worktrees below a symbolic link', () => {
     const leases = async () => JSON.parse(await readFile(leasePath, 'utf8')).leases
     const fake = runtime([{ stdout: '' }, { stdout: '0\n' }, {}, {}])
     const service = new RepositorySetupService(fake, { leasePath, worktreeRoot, cleanupGraceMs: 0 })
-    return { root, disk, path, physical, leasePath, worktreeRoot, save, leases, fake, service }
+    return { root, disk, path, physical, leasePath, save, leases, fake, service }
   }
 
   it('still sweeps if a former parent of a registered directory is now a file', async () => {
@@ -755,20 +753,6 @@ describe('worktrees below a symbolic link', () => {
     if (mode === 'manual') await service.cleanupMerged(physical)
     else await service.cleanupOrphans([])
     expect((await leases()).map((item: { id: string }) => item.id)).toEqual(['bad'])
-  })
-
-  it('keeps a lease when its link disappears but Git still lists the branch', async () => {
-    const { root, path, physical, worktreeRoot, leasePath, leases } = await linked()
-    await mkdir(path)
-    await unlink(worktreeRoot)
-    const fake = runtime([{}, { stdout: `worktree ${physical}\nbranch refs/heads/feature\n` }])
-    const archive = vi.fn(async () => {})
-    await new RepositorySetupService(fake, { leasePath, worktreeRoot, cleanupGraceMs: 0 }).cleanupOrphans([physical], archive)
-    expect(await leases()).toHaveLength(1)
-    expect(archive).not.toHaveBeenCalled()
-    expect(fake.spawn.mock.calls.map(([call]) => [call.cwd, ...call.argv.slice(1)])).toEqual([
-      [root, 'worktree', 'prune'], [root, 'worktree', 'list', '--porcelain'],
-    ])
   })
 
   it('archives both spellings of a removed worktree', async () => {

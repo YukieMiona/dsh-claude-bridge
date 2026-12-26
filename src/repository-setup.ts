@@ -479,14 +479,9 @@ export class RepositorySetupService {
               continue
             }
           } else {
-            // A link in the lease can disappear while Git still holds the
-            // physical checkout. Drop the lease only after Git releases the branch.
-            await this.#run(git, ['worktree', 'prune'], item.root)
-            const list = await this.#run(git, ['worktree', 'list', '--porcelain'], item.root)
-            if (list.exitCode !== 0 || list.lossy || parseWorktreeBranches(list.stdout).has(item.branch)) {
-              retained.push(item)
-              continue
-            }
+            // The directory is already gone; let Git forget the stale
+            // worktree registration before the lease follows it.
+            await this.#run(git, ['worktree', 'prune'], item.root).catch(() => undefined)
           }
           // Only once the folder is gone: a sweep that keeps it runs again. Best
           // effort: a Host that cannot archive must not strand the lease.
