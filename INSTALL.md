@@ -20,7 +20,7 @@ An install from a web address, or one with the older name `@norman-else/dsh-clau
 
 ## Remove
 
-In DSH, open **Plugins**, select **Claude Link**, and click **Uninstall**. The Claude transcripts, the plugin data in `$DSH_HOME/plugins/dsh-claude`, and the Git worktrees that the plugin made stay on the disk.
+In DSH, open **Plugins**, select **Claude Link**, and click **Uninstall**. The Claude transcripts, the plugin data in `$DSH_HOME/plugins/dsh-claude`, and the Git worktrees that the plugin made stay on the disk. A Claude Code that still runs ends about a minute later: let DSH run until then.
 
 Plugin 0.1.57 and earlier also copied a preset to `$DSH_HOME/.agent-presets/claude`. Host 0.1.7 and later do not read it, so you can delete that folder. For a DSH that you start with a command, this line deletes it, but keeps a preset that you changed. Run it before you remove the plugin:
 
