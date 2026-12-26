@@ -1,9 +1,9 @@
 import { Context } from "@deepseek-ai/cordis";
 import { EffortLevel, McpSdkServerConfigWithInstance, Options, Query, SDKUserMessage, SlashCommand } from "@anthropic-ai/claude-agent-sdk";
 import z from "@deepseek-ai/schemastery";
+import { LookupFunction } from "node:net";
 import { EventEmitter } from "node:events";
 import { PassThrough, Writable } from "node:stream";
-import { LookupFunction } from "node:net";
 import { SubprocessRuntime } from "@deepseek-ai/dsh-subprocess";
 import "@deepseek-ai/dsh-llm";
 import { SessionEvent } from "@deepseek-ai/dsh-session";

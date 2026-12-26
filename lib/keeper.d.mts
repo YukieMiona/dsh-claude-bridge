@@ -10,6 +10,10 @@ interface KeeperOwner {
 }
 /** Linux stat field 22, in ticks since boot. The command can contain spaces and parentheses. */
 declare function processStart(pid: number): string | null;
+/** Whether `pid` still runs. An ended process that its parent has not collected
+ *  keeps its PID and its start time: in a container without an init process
+ *  that is each process whose parent ended, and it stays until the container ends. */
+declare function processRuns(pid: number): boolean;
 /** A missing start time cannot prove that a live PID changed hands. */
 declare function keeperOwnership(owner: KeeperOwner, host: KeeperOwner): 'ours' | 'gone' | 'busy' | 'unknown' | 'foreign';
 interface KeeperSpec {
@@ -44,5 +48,5 @@ interface KeeperInfo {
  *  the socket path is too long or cannot be bound. */
 declare function runKeeper(dir: string): void;
 //#endregion
-export { KEEPER_BUFFER_LINES, KEEPER_SOCKET_PATH_MAX, KeeperInfo, KeeperOwner, KeeperSpec, keeperOwnership, processStart, runKeeper };
+export { KEEPER_BUFFER_LINES, KEEPER_SOCKET_PATH_MAX, KeeperInfo, KeeperOwner, KeeperSpec, keeperOwnership, processRuns, processStart, runKeeper };
 //# sourceMappingURL=keeper.d.mts.map
