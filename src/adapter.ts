@@ -636,7 +636,9 @@ export class ClaudeCodeAdapter extends LlmAdapter {
     const held: { index: number; type: 'text' | 'reasoning'; text: string }[] = []
     function* closeHeld(keep: boolean): Generator<StreamChunk> {
       for (const { index, type, text } of held.splice(0)) {
-        yield { type: 'block-end', index, block: { type, text: keep ? text : '' } }
+        // Emptied thinking ends as text: providers skip an empty text block,
+        // and an empty reasoning block goes out as an empty thinking part.
+        yield { type: 'block-end', index, block: keep ? { type, text } : { type: 'text', text: '' } }
       }
     }
     let nextLive = 0

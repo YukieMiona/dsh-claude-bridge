@@ -969,6 +969,7 @@ describe('DSH stream mapping under the native renderer', () => {
     expect(settled.filter(block => 'text' in block && block.text)).toEqual([
       { type: 'reasoning', text: 'Report.' }, { type: 'text', text: 'Ready.' },
     ])
+    expect(settled).not.toContainEqual({ type: 'reasoning', text: '' })
   })
 
   it('drops retracted prose from the text buffer when no tool rows draw the turn', async () => {
