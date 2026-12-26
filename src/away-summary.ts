@@ -11,23 +11,26 @@
  *  the OpenCode Go route (go-route.ts) first. It is not the default, because it
  *  sends a wider slice of session text than a title to another provider.
  *
- *  The turn loads no settings file. A user settings `env` block overrides the
- *  endpoint and the `haiku` alias of the process environment, and on a host
- *  whose Claude Code goes through a magpie gateway the alias named a routing
- *  group that also serves other upstreams and the Anthropic API. So
- *  the route reads only the gateway address and its token from that file and
- *  asks for magpie's subscription model id; with no gateway, the CLI uses its
- *  own Claude sign-in. A gateway that does not know the id fails the recap,
- *  and nothing is sent elsewhere. */
-import { readFileSync } from 'node:fs'
-import { homedir, tmpdir } from 'node:os'
-import { join } from 'node:path'
+ *  The turn loads no settings file, so that no hook, plugin or rule of the
+ *  user runs in it. It takes the endpoint, the credentials and the proxy that
+ *  a conversation ends up with: the process environment without the
+ *  credentials of the Host, with those of the user settings over it. Without
+ *  them the session text would go to another provider than the one the user
+ *  set up; with a credential of the Host it would go to that account.
+ *
+ *  Behind a gateway the `haiku` alias can name a routing group that also
+ *  serves other upstreams. So the recap then asks for magpie's subscription
+ *  model id. A gateway that does not know the id fails the recap, and nothing
+ *  is sent elsewhere. */
+import { tmpdir } from 'node:os'
 import { query as claudeQuery, type Options as ClaudeOptions, type Query } from '@anthropic-ai/claude-agent-sdk'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
+import { userSettingsEnv } from './claude-proxy.ts'
 import { RECAP_RECORD_TYPE, type RecapRouteChoice } from './constants.ts'
 import { redactText } from './events.ts'
 import { attemptController, goRoute } from './go-route.ts'
 import { SESSION_TITLE_GO_MODEL, SESSION_TITLE_MODEL } from './session-title.ts'
+import { scrubClaudeSpawnEnv } from './spawn.ts'
 import { SCHEDULED_TURN_ALREADY_SHOWN } from './supervisor.ts'
 
 /** Lines the plugin writes in place of an answer; they report no work. */
@@ -58,45 +61,35 @@ export interface RecapRoute {
  *  `auto/` group ids may pick another provider. */
 export const GATEWAY_RECAP_MODEL = 'claude/claude-haiku-5-5'
 
-/** Variables that pick the endpoint, credentials or model of a Claude Code
- *  turn. The recap sets its own and drops the rest. */
-const ROUTE_VARIABLE = /^(?:ANTHROPIC_|CLAUDE_CODE_USE_|AWS_BEARER_TOKEN_BEDROCK$)/u
+/** Variables that pick the endpoint, the credentials or the proxy of a Claude Code turn. */
+const ROUTE_VARIABLE = /^(?:ANTHROPIC_|AWS_|AZURE_|GOOGLE_|VERTEX_|CLOUD_ML_REGION$|CLAUDE_CODE_(?:USE_|SKIP_\w+_AUTH$|OAUTH_TOKEN$)|(?:HTTPS?|NO)_PROXY$|(?:https?|no)_proxy$)/u
+/** Those of them that put another model behind an alias. */
+const MODEL_VARIABLE = /^ANTHROPIC_(?:MODEL$|SMALL_FAST_MODEL|DEFAULT_)/u
 
-function userSettingsEnv(file: string): Record<string, unknown> {
-  try {
-    const parsed: unknown = JSON.parse(readFileSync(file, 'utf8'))
-    const env = parsed !== null && typeof parsed === 'object' ? (parsed as { env?: unknown }).env : undefined
-    return env !== null && typeof env === 'object' && !Array.isArray(env) ? env as Record<string, unknown> : {}
-  } catch {
-    return {}
-  }
+/** Whether the turn goes to a gateway: not to the API itself, nor to a cloud
+ *  provider, which Claude Code takes first. */
+function throughGateway(env: Readonly<Record<string, string | undefined>>): boolean {
+  if (['BEDROCK', 'VERTEX', 'FOUNDRY'].some(name => env[`CLAUDE_CODE_USE_${name}`])) return false
+  return Boolean(env.ANTHROPIC_BASE_URL) && !/^https:\/\/api\.anthropic\.com(?:[:/]|$)/u.test(env.ANTHROPIC_BASE_URL!)
 }
 
-/** The routes tried in order: the Claude subscription, after the OpenCode Go
+/** The routes tried in order: the user's own Claude setup, after the OpenCode Go
  *  route when that is the choice and its key is set up here. */
 export function recapRoutes(
   choice: RecapRouteChoice,
-  settingsFile = join(homedir(), '.claude', 'settings.json'),
+  settingsFile?: string,
   base: NodeJS.ProcessEnv = process.env,
 ): RecapRoute[] {
-  const env: Record<string, string | undefined> = { OPENVIKING_MEMORY_ENABLED: '0' }
-  for (const [name, value] of Object.entries(base)) {
-    if (!ROUTE_VARIABLE.test(name)) env[name] = value
-  }
-  const go = choice === 'opencode-go' ? goRoute(SESSION_TITLE_GO_MODEL, env) : undefined
+  const settings = Object.entries(userSettingsEnv(settingsFile)).filter(([name]) => ROUTE_VARIABLE.test(name))
+  const env: Record<string, string | undefined> = { ...scrubClaudeSpawnEnv(base), ...Object.fromEntries(settings), OPENVIKING_MEMORY_ENABLED: '0' }
+  const go = choice === 'opencode-go' ? goRoute(SESSION_TITLE_GO_MODEL, base) : undefined
   if (choice === 'opencode-go' && go === undefined) {
     console.warn('dsh-claude: recaps are set to OpenCode Go, but CLAUDE_GO_KEY_FILE gives no key; Claude writes this one')
   }
   const first = go === undefined ? [] : [go]
-  const settings = userSettingsEnv(settingsFile)
-  const gateway = settings.ANTHROPIC_BASE_URL
-  if (typeof gateway !== 'string' || gateway.length === 0) return [...first, { model: AWAY_RECAP_MODEL, env }]
-  env.ANTHROPIC_BASE_URL = gateway
-  for (const name of ['ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY'] as const) {
-    const value = settings[name]
-    if (typeof value === 'string') env[name] = value
-  }
-  return [...first, { model: GATEWAY_RECAP_MODEL, env }]
+  if (!throughGateway(env)) return [...first, { model: AWAY_RECAP_MODEL, env }]
+  const pinned = Object.fromEntries(Object.entries(env).filter(([name]) => !MODEL_VARIABLE.test(name)))
+  return [...first, { model: GATEWAY_RECAP_MODEL, env: pinned }]
 }
 
 interface LooseEvent {
