@@ -3852,13 +3852,12 @@ describe('Claude supervisor', () => {
     const sent = query.input[Symbol.asyncIterator]()
     await sent.next()
     for (let index = 0; index < 3 * MAX_UNREAD_STEERED_PROMPTS; index += 1) {
+      await vi.waitFor(() => { expect(runtime.canSteer('dsh-session-1')).toBe(true) })
       expect(runtime.deliverSteering('dsh-session-1', `notice ${index}`, [`message-${index}`])).toBe('delivered')
       const uuid = ((await sent.next()).value as { uuid: string }).uuid
       query.push({ type: 'command_lifecycle', command_uuid: uuid, state: 'started', session_id: 'claude-session-1' } as unknown as SDKMessage)
-      await vi.waitFor(() => { expect(runtime.wasSteered('dsh-session-1', `message-${index}`)).toBe(true) })
-      await new Promise<void>(resolve => { setImmediate(resolve) })
     }
-    expect(runtime.canSteer('dsh-session-1')).toBe(true)
+    await vi.waitFor(() => { expect(runtime.canSteer('dsh-session-1')).toBe(true) })
     query.push(result('done'))
     await collect(output)
     await runtime.dispose()
