@@ -50,16 +50,31 @@ export function processStart(pid: number): string | null {
   }
 }
 
+/** Whether `pid` still runs. An ended process that its parent has not collected
+ *  keeps its PID and its start time: in a container without an init process
+ *  that is each process whose parent ended, and it stays until the container ends. */
+export function processRuns(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+  } catch (error) {
+    // EPERM: it exists, under another user.
+    if ((error as NodeJS.ErrnoException).code !== 'EPERM') return false
+  }
+  try {
+    const stat = readFileSync(`/proc/${String(pid)}/stat`, 'utf8')
+    return !['Z', 'X'].includes(stat.charAt(stat.lastIndexOf(')') + 2))
+  } catch {
+    return true
+  }
+}
+
 /** A missing start time cannot prove that a live PID changed hands. */
 export function keeperOwnership(owner: KeeperOwner, host: KeeperOwner): 'ours' | 'gone' | 'busy' | 'unknown' | 'foreign' {
   if (owner.home !== host.home) return 'foreign'
   if (!Number.isSafeInteger(owner.pid) || owner.pid <= 0) return 'unknown'
   if (owner.pid === host.pid && owner.start === host.start) return 'ours'
-  try {
-    process.kill(owner.pid, 0)
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'ESRCH' ? 'gone' : 'unknown'
-  }
+  if (!processRuns(owner.pid)) return 'gone'
   const start = processStart(owner.pid)
   if (!owner.start || !start) return 'unknown'
   return owner.start === start ? 'busy' : 'gone'

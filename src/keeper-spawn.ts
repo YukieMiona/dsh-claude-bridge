@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { PassThrough, Writable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 import { attachKeeper, dropKeeperSpec, keeperHost, keeperSocketPath, readKeeperInfo, writeKeeperSpec, type KeeperConnection } from './keeper-client.ts'
-import { keeperOwnership, processStart, type KeeperInfo, type KeeperSpec } from './keeper.ts'
+import { keeperOwnership, processRuns, processStart, type KeeperInfo, type KeeperSpec } from './keeper.ts'
 import type { ClaudeProcess } from './spawn.ts'
 
 interface PromptWriteTiming {
@@ -121,7 +121,7 @@ export function startKeeper(
       if (info.exit !== null || info.sessionId !== spec.sessionId || !keeperAlive(info)) continue
       const status = info.owner === undefined ? 'unknown' : keeperOwnership(info.owner, owner)
       if (status === 'foreign') continue
-      if (info.claudePid !== undefined && !alive(info.claudePid)) continue
+      if (info.claudePid !== undefined && !processRuns(info.claudePid)) continue
       if (status !== 'busy' && (info.endedBy != null || ending.has(other))) continue
       const owned = status === 'busy' || (status === 'ours' && info.attached === true)
       if (!owned && (status === 'unknown' || !hasAdoptRecord(other))) {
@@ -259,21 +259,10 @@ function isAdoptRecord(value: unknown): value is KeeperAdoptRecord {
 const ending = new Set<string>()
 
 function keeperAlive(info: KeeperInfo): boolean {
-  if (!alive(info.pid)) return false
+  if (!processRuns(info.pid)) return false
   if (!info.keeperStart) return true
   const start = processStart(info.pid)
   return start === null || start === info.keeperStart
-}
-
-function alive(pid: number): boolean {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return false
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch (error) {
-    // EPERM: it exists, under another user.
-    return (error as NodeJS.ErrnoException).code === 'EPERM'
-  }
 }
 
 /** Keepers an unloaded Host left running for this one, newest first. A keeper
@@ -311,7 +300,7 @@ export function detachedKeepers(root = defaultKeeperRoot()): Array<{
     const dir = join(root, name)
     const info = readKeeperInfo(dir)
     if (info === undefined || info.exit !== null || !keeperAlive(info)) continue
-    if (info.claudePid !== undefined && !alive(info.claudePid)) continue
+    if (info.claudePid !== undefined && !processRuns(info.claudePid)) continue
     const file = handoffFile(dir, info)
     if (file === undefined) continue
     let record: unknown
@@ -344,7 +333,7 @@ export function endedKeeperRecords(root = defaultKeeperRoot()): Array<{ readonly
   for (const name of names) {
     const dir = join(root, name)
     const info = readKeeperInfo(dir)
-    if (info === undefined || (info.exit === null && keeperAlive(info) && (info.claudePid === undefined || alive(info.claudePid)))) continue
+    if (info === undefined || (info.exit === null && keeperAlive(info) && (info.claudePid === undefined || processRuns(info.claudePid)))) continue
     if (info.owner !== undefined && info.owner.home !== keeperHost().home) continue
     let record: unknown
     try {
