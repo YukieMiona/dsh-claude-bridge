@@ -2,7 +2,14 @@ import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node
 import { connect, type Socket } from 'node:net'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
-import type { KeeperInfo, KeeperSpec } from './keeper.ts'
+import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
+import { processStart, type KeeperInfo, type KeeperOwner, type KeeperSpec } from './keeper.ts'
+
+const hostStart = processStart(process.pid)
+
+export function keeperHost(): KeeperOwner {
+  return { pid: process.pid, start: hostStart, home: dshHomePath() }
+}
 
 /**
  * The plugin's side of a keeper (keeper.ts): write its spec, start it, and
@@ -17,6 +24,8 @@ export interface KeeperHello {
   /** Lines the keeper sends again on this attach. */
   readonly buffered: number
   readonly dropped: number
+  /** User frames written to stdin. Absent on older keepers. */
+  readonly forwarded?: readonly string[]
   /** The proxy Claude started with, null for none ({@link KeeperConnection.rememberProxy}).
    *  Undefined from a keeper that was told none. It can hold a password. */
   readonly proxy?: string | null
@@ -28,6 +37,8 @@ export interface KeeperConnection {
   write(line: string, onForwarded?: (elapsedMs: number) => void): boolean
   /** Every stdout line up to `n` is used; the keeper may drop them. */
   ack(n: number): void
+  /** The idle snapshot supersedes the last turn's receipts. */
+  idle?(): void
   /** End Claude (SIGTERM, then SIGKILL after 5 s), or with SIGKILL at once. */
   kill(atOnce?: boolean): void
   /** Have the keeper tell each later client which proxy Claude started with. */
@@ -76,8 +87,10 @@ export function attachKeeper(sockPath: string, timeoutMs: number, dir?: string):
       }
       // 'error' can fire more than once on a failed connect; fail is idempotent.
       sock.on('error', fail)
+      sock.once('close', fail)
+      sock.setTimeout(Math.max(1, deadline - Date.now()), fail)
       sock.once('connect', () => {
-        sock.write(`${JSON.stringify({ t: 'hello' })}\n`)
+        sock.write(`${JSON.stringify({ t: 'hello', owner: keeperHost() })}\n`)
       })
       const lines = createInterface({ input: sock, crlfDelay: Infinity })
       // readline passes the socket's errors on; the socket handlers own them.
@@ -91,11 +104,19 @@ export function attachKeeper(sockPath: string, timeoutMs: number, dir?: string):
           connection.deliver(message)
           return
         }
+        if (settled) return
+        if (message.t === 'busy') {
+          settled = true
+          sock.destroy()
+          reject(new Error('dsh-claude: keeper busy or attached to another Host'))
+          return
+        }
         if (message.t !== 'hello') {
           early.push(message)
           return
         }
         settled = true
+        sock.setTimeout(0)
         sock.off('error', fail)
         sock.on('error', () => {})
         connection = new KeeperBound(sock, {
@@ -103,6 +124,7 @@ export function attachKeeper(sockPath: string, timeoutMs: number, dir?: string):
           claudePid: typeof message.claudePid === 'number' ? message.claudePid : undefined,
           buffered: Number(message.buffered ?? 0),
           dropped: Number(message.dropped ?? 0),
+          ...(Array.isArray(message.forwarded) && message.forwarded.every(id => typeof id === 'string') ? { forwarded: message.forwarded } : {}),
           ...(typeof message.proxy === 'string' || message.proxy === null ? { proxy: message.proxy } : {}),
         })
         resolve(connection)
@@ -180,6 +202,10 @@ class KeeperBound implements KeeperConnection {
 
   ack(n: number): void {
     if (!this.#sock.destroyed) this.#sock.write(`${JSON.stringify({ t: 'ack', n })}\n`)
+  }
+
+  idle(): void {
+    if (!this.#sock.destroyed && !this.#sock.writableEnded) this.#sock.write('{"t":"idle"}\n')
   }
 
   kill(atOnce = false): void {

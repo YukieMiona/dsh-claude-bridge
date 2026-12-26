@@ -20,7 +20,7 @@
  * Host, and must not resolve anything next to it.
  */
 import { spawn } from 'node:child_process'
-import { appendFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createServer, type Socket } from 'node:net'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -34,13 +34,62 @@ const EXIT_LINGER_MS = 3_000
 /** SIGTERM to SIGKILL, on a kill message and at the orphan end. */
 const KILL_ESCALATION_MS = 5_000
 
+export interface KeeperOwner {
+  readonly pid: number
+  readonly start: string | null
+  readonly home: string
+}
+
+/** Linux stat field 22, in ticks since boot. The command can contain spaces and parentheses. */
+export function processStart(pid: number): string | null {
+  try {
+    const stat = readFileSync(`/proc/${String(pid)}/stat`, 'utf8')
+    return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19] ?? null
+  } catch {
+    return null
+  }
+}
+
+/** Whether `pid` still runs. An ended process that its parent has not collected
+ *  keeps its PID and its start time: in a container without an init process
+ *  that is each process whose parent ended, and it stays until the container ends. */
+export function processRuns(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+  } catch (error) {
+    // EPERM: it exists, under another user.
+    if ((error as NodeJS.ErrnoException).code !== 'EPERM') return false
+  }
+  try {
+    const stat = readFileSync(`/proc/${String(pid)}/stat`, 'utf8')
+    if (!['Z', 'X'].includes(stat.charAt(stat.lastIndexOf(')') + 2))) return true
+    // Only its first thread ended when others are left.
+    return readdirSync(`/proc/${String(pid)}/task`).length > 1
+  } catch {
+    return true
+  }
+}
+
+/** A missing start time cannot prove that a live PID changed hands. */
+export function keeperOwnership(owner: KeeperOwner, host: KeeperOwner): 'ours' | 'gone' | 'busy' | 'unknown' | 'foreign' {
+  if (owner.home !== host.home) return 'foreign'
+  if (!Number.isSafeInteger(owner.pid) || owner.pid <= 0) return 'unknown'
+  if (owner.pid === host.pid && owner.start === host.start) return 'ours'
+  if (!processRuns(owner.pid)) return 'gone'
+  const start = processStart(owner.pid)
+  if (!owner.start || !start) return 'unknown'
+  return owner.start === start ? 'busy' : 'gone'
+}
+
 export interface KeeperSpec {
   readonly command: string
   readonly args: readonly string[]
   readonly cwd: string
   readonly env: Readonly<Record<string, string>>
   readonly sessionId: string
-  /** End Claude after this long with nobody attached and no output. Absent: never. */
+  readonly owner?: KeeperOwner
+  /** End after this much silence or three such intervals without a Host. */
   readonly orphanMs?: number
   /** Socket path; absent means `<dir>/keeper.sock`. */
   readonly sock?: string
@@ -48,6 +97,9 @@ export interface KeeperSpec {
 
 /** What `keeper.json` records, for the boot that finds this keeper. */
 export interface KeeperInfo {
+  readonly owner?: KeeperOwner
+  readonly attached?: boolean
+  readonly keeperStart?: string | null
   readonly pid: number
   readonly claudePid: number | undefined
   readonly sessionId: string
@@ -100,6 +152,7 @@ export function runKeeper(dir: string): void {
   let endedBy: KeeperInfo['endedBy'] = null
   let exit: { code: number | null; signal: string | null } | undefined
   const startedAt = Date.now()
+  const keeperStart = processStart(process.pid)
 
   // A keeper that dies leaves Claude with pipes nobody can reach, so it stays
   // up while Claude runs (oh-my-claude: an ECONNRESET from a socket the Host
@@ -108,11 +161,7 @@ export function runKeeper(dir: string): void {
     log(`uncaughtException: ${error.stack ?? String(error)}`)
     if (exit !== undefined) {
       endedBy = 'keeper-crash'
-      try {
-        writeInfo()
-      } catch {
-        // The log line is the record.
-      }
+      writeInfo()
       process.exit(70)
     }
   })
@@ -124,6 +173,9 @@ export function runKeeper(dir: string): void {
   let client: Socket | undefined
   /** Stdout lines sent or waiting, not acknowledged yet, by number, in order. */
   const unacked = new Map<number, string>()
+  // A Host can die between recording a prompt and sending its SDK frame.
+  // Keep only the IDs that reached this child's stdin since the last idle record.
+  const forwarded = new Set<string>()
   /** stderr and exit messages waiting while nobody is attached. */
   const buffer: string[] = []
   let lastOut = 0
@@ -133,11 +185,27 @@ export function runKeeper(dir: string): void {
   let proxy: string | null | undefined
   let dropped = 0
   let orphanTimer: ReturnType<typeof setTimeout> | undefined
+  let orphanDeadline: ReturnType<typeof setTimeout> | undefined
+  const clearOrphan = (): void => {
+    clearTimeout(orphanTimer)
+    clearTimeout(orphanDeadline)
+    orphanTimer = orphanDeadline = undefined
+  }
   const attached = (): boolean => client !== undefined && !client.destroyed
 
+  let owner = spec.owner
   function writeInfo(): void {
-    const info: KeeperInfo = { pid: process.pid, claudePid: child.pid, sessionId: spec.sessionId, startedAt, exit: exit ?? null, endedBy }
-    writeFileSync(infoPath, JSON.stringify(info))
+    const info: KeeperInfo = {
+      pid: process.pid, keeperStart, claudePid: child.pid, sessionId: spec.sessionId, startedAt, exit: exit ?? null, endedBy,
+      ...(owner === undefined ? {} : { owner }), attached: attached(),
+    }
+    try {
+      writeFileSync(`${infoPath}.tmp`, JSON.stringify(info), { mode: 0o600 })
+      renameSync(`${infoPath}.tmp`, infoPath)
+    } catch (error) {
+      // A full disk cannot prevent hello, exit delivery or signal escalation.
+      log(`cannot write keeper info: ${String((error as NodeJS.ErrnoException).code)}`)
+    }
   }
 
   const escalate = (): void => {
@@ -150,22 +218,23 @@ export function runKeeper(dir: string): void {
     }, KILL_ESCALATION_MS).unref()
   }
 
-  // Nobody attached and Claude silent for orphanMs: the Host that started
-  // this keeper is gone for good. Closing stdin ends a stream-json CLI cleanly;
-  // SIGTERM and SIGKILL catch one that does not.
-  const endOrphan = (): void => {
-    if (attached() || exit !== undefined) return
-    log(`orphan: nobody attached and no output for ${String(spec.orphanMs)} ms, ending claude`)
+  const endOrphan = (reason: string): void => {
+    if (attached() || exit !== undefined || endedBy !== null) return
+    clearOrphan()
+    log(`orphan: ${reason}, ending claude`)
     endedBy = 'orphan'
     child.stdin.end()
     setTimeout(() => {
       if (exit === undefined) escalate()
     }, KILL_ESCALATION_MS).unref()
+    writeInfo()
   }
   const armOrphan = (): void => {
-    clearTimeout(orphanTimer)
-    if (spec.orphanMs !== undefined && spec.orphanMs > 0 && !attached() && exit === undefined) {
-      orphanTimer = setTimeout(endOrphan, spec.orphanMs)
+    clearOrphan()
+    if (spec.orphanMs !== undefined && spec.orphanMs > 0 && !attached() && exit === undefined && endedBy === null) {
+      // Ten minutes of silence or thirty minutes without a Host, whichever comes first.
+      orphanTimer = setTimeout(endOrphan, spec.orphanMs, 'no output')
+      orphanDeadline = setTimeout(endOrphan, 3 * spec.orphanMs, 'reconnect deadline')
     }
   }
 
@@ -182,10 +251,11 @@ export function runKeeper(dir: string): void {
     buffer.push(line)
   }
   const sendOut = (text: string): void => {
+    if (endedBy === 'client' || endedBy === 'orphan' || exit !== undefined) return
     lastOut += 1
     const line = `${JSON.stringify({ t: 'out', line: text, n: lastOut })}\n`
     if (attached()) client!.write(line)
-    else armOrphan()
+    else orphanTimer?.refresh()
     if (unacked.size >= KEEPER_BUFFER_LINES) {
       const oldest = unacked.keys().next().value
       if (oldest !== undefined) unacked.delete(oldest)
@@ -197,7 +267,7 @@ export function runKeeper(dir: string): void {
     if (exit !== undefined) return
     exit = { code, signal }
     endedBy ??= 'child'
-    clearTimeout(orphanTimer)
+    clearOrphan()
     log(why)
     writeInfo()
     send({ t: 'exit', code, signal })
@@ -211,8 +281,15 @@ export function runKeeper(dir: string): void {
   child.stderr.on('error', error => { log(`stderr error: ${error.message}`) })
   createInterface({ input: child.stdout, crlfDelay: Infinity }).on('line', sendOut)
   createInterface({ input: child.stderr, crlfDelay: Infinity }).on('line', line => { send({ t: 'err', line }) })
-  // 'close', not 'exit': 'exit' fires before the pipes drain, and the turn's
-  // last result line would be lost.
+  // Release the session at exit. Drain the last result until close, but a
+  // descendant that inherited a pipe cannot hold the keeper open forever.
+  child.once('exit', (code, signal) => {
+    endedBy ??= 'child'
+    writeInfo()
+    setTimeout(() => {
+      if (exit === undefined) reportExit(code, signal, 'child exited with a pipe still open')
+    }, EXIT_LINGER_MS).unref()
+  })
   child.on('close', (code, signal) => { reportExit(code, signal, `childExit code=${String(code)} signal=${String(signal)}`) })
 
   log(`start pid=${String(process.pid)} claudePid=${String(child.pid)}`)
@@ -220,18 +297,18 @@ export function runKeeper(dir: string): void {
   armOrphan()
 
   const server = createServer(sock => {
-    // One client at a time: a new Host replaces the old one.
-    if (client !== undefined && !client.destroyed) client.destroy()
-    client = sock
-    clearTimeout(orphanTimer)
+    // Never join a partial frame from a lost connection to a new Host's input.
+    let pendingInput = ''
     sock.on('error', () => {})
-    log(`attach unacked=${String(unacked.size)} buffered=${String(buffer.length)} dropped=${String(dropped)}`)
-    sock.on('close', () => {
+    const release = (): void => {
       if (client !== sock) return
       client = undefined
       log(`detach unacked=${String(unacked.size)} buffered=${String(buffer.length)}`)
       armOrphan()
-    })
+      writeInfo()
+    }
+    sock.on('end', release)
+    sock.on('close', release)
     const reader = createInterface({ input: sock, crlfDelay: Infinity })
     // readline passes socket errors on (ECONNRESET from a Host that died).
     reader.on('error', () => {})
@@ -243,8 +320,34 @@ export function runKeeper(dir: string): void {
         return
       }
       if (!isRecord(message)) return
+      if (client !== sock) {
+        if (message.t !== 'hello' || sock.writableEnded) return
+        const next = message.owner
+        if (!isRecord(next) || typeof next.home !== 'string' || typeof next.pid !== 'number'
+          || !(typeof next.start === 'string' || next.start === null)) {
+          sock.end('{"t":"busy"}\n')
+          return
+        }
+        // The keeper serializes claims. Recheck here: a scan can predate a
+        // different Host's claim, even if that Host disconnected since then.
+        const host = { pid: next.pid, home: next.home, start: next.start }
+        const status = owner === undefined ? 'ours' : keeperOwnership(owner, host)
+        // After exit, a late reader can collect the status before the first socket closes.
+        // A Claude that exited by itself ('child') may still drain a pipe that a
+        // descendant holds: its last lines and its status wait for this Host.
+        const inUse = exit === undefined && (attached() || endedBy === 'client' || endedBy === 'orphan')
+        if (inUse || (status !== 'ours' && status !== 'gone')) {
+          sock.end('{"t":"busy"}\n')
+          return
+        }
+        client = sock
+        owner = host
+        clearOrphan()
+        writeInfo()
+        log(`attach unacked=${String(unacked.size)} buffered=${String(buffer.length)} dropped=${String(dropped)}`)
+      }
       if (message.t === 'hello') {
-        sock.write(`${JSON.stringify({ t: 'hello', pid: process.pid, claudePid: child.pid, buffered: unacked.size + buffer.length, dropped, ...(proxy === undefined ? {} : { proxy }) })}\n`)
+        sock.write(`${JSON.stringify({ t: 'hello', pid: process.pid, claudePid: child.pid, forwarded: [...forwarded], buffered: unacked.size + buffer.length, dropped, ...(proxy === undefined ? {} : { proxy }) })}\n`)
         if (dropped > 0) sock.write(`${JSON.stringify({ t: 'err', line: `keeper: ${String(dropped)} output lines dropped while detached` })}\n`)
         for (const line of unacked.values()) sock.write(line)
         for (const line of buffer) sock.write(line)
@@ -254,9 +357,22 @@ export function runKeeper(dir: string): void {
       } else if (message.t === 'ack' && typeof message.n === 'number') {
         // Everything up to n is used: the client reads in order.
         if (client === sock) for (const n of [...unacked.keys()]) if (n <= message.n) unacked.delete(n)
+      } else if (message.t === 'idle') {
+        forwarded.clear()
       } else if (message.t === 'in' && typeof message.line === 'string') {
-        if (exit === undefined) {
-          child.stdin.write(message.line)
+        if (exit === undefined && endedBy === null) {
+          const frames = (pendingInput + message.line).split('\n')
+          pendingInput = frames.pop()!
+          for (const line of frames) {
+            child.stdin.write(`${line}\n`)
+            if (!line.includes('"uuid"')) continue
+            try {
+              const frame: unknown = JSON.parse(line)
+              if (isRecord(frame) && frame.type === 'user' && typeof frame.uuid === 'string') forwarded.add(frame.uuid)
+            } catch {
+              // A non-JSON line has no SDK prompt ID.
+            }
+          }
           // A submission timestamp, not a receipt from the CLI. Never enqueue for replay.
           if (typeof message.probe === 'number' && Number.isSafeInteger(message.probe) && !sock.destroyed) {
             const atMs = Number(process.hrtime.bigint() / 1_000_000n)
@@ -271,6 +387,7 @@ export function runKeeper(dir: string): void {
           endedBy = 'client'
           if (message.atOnce === true) child.kill('SIGKILL')
           else escalate()
+          writeInfo()
         }
       }
     })
